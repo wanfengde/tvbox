@@ -37,7 +37,7 @@ class Spider(Spider):
             'Referer': self.host + '/',
         }
         # 不收录的分类：涉及未成年暗示 / 偷拍 / 换脸 / 泄露类
-        self.block_type_ids = {'57', '58', '71', '72', '73', '517'}
+        self.block_type_ids = {'57', '58', '72', '73', '517'}
         self.block_words = ('萝莉', '幼女', '未成年', '偷拍', '换脸', '童颜')
         self.fallback_classes = [
             ('63', 'AI短剧'), ('45', '视频一区'), ('49', '国产精品'),
