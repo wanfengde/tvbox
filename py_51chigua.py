@@ -91,7 +91,7 @@ class Spider(Spider):
             from urllib.parse import urlparse
             rsp = session.get(
                 url, headers=dict(self.headers, Range='bytes=0-4095'),
-                timeout=15, verify=False, stream=True,
+                timeout=(5, 10), verify=False, stream=True,
                 proxies=session.proxies or None)
             data = next(rsp.iter_content(4096), b'')
             ctype = rsp.headers.get('Content-Type', '').lower()
@@ -117,27 +117,25 @@ class Spider(Spider):
     def _fetch(self, url):
         if not url.startswith('http'):
             url = urljoin(self.host + '/', url.lstrip('/'))
+        # session 优先短超时快速失败；壳 fetch 无超时控制，放最后兜底
+        try:
+            session = self._get_session()
+            if session is not None:
+                rsp = session.get(url, headers=self.headers, timeout=(5, 10),
+                                  verify=False,
+                                  proxies=session.proxies or None)
+                rsp.encoding = 'utf-8'
+                if rsp.text and len(rsp.text) > 500:
+                    return rsp.text
+        except Exception:
+            pass
         try:
             rsp = self.fetch(url, headers=self.headers)
             text = rsp.text if hasattr(rsp, 'text') else str(rsp)
-            if text:
-                return text
-        except Exception:
-            pass
-        try:
-            session = self._get_session()
-            rsp = session.get(url, headers=self.headers, timeout=20,
-                              proxies=session.proxies or None)
-            rsp.encoding = 'utf-8'
-            return rsp.text
-        except Exception:
-            pass
-        try:
-            from urllib.request import Request, urlopen
-            req = Request(url, headers=self.headers)
-            return urlopen(req, timeout=20).read().decode('utf-8', 'ignore')
+            return text or ''
         except Exception:
             return ''
+
 
     @staticmethod
     def _clean(text):
