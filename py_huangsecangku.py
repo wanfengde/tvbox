@@ -1,0 +1,304 @@
+# -*- coding: utf-8 -*-
+# 黄色仓库 - OK影视/TVBox Python 爬虫源
+# 站点 https://hscku2.com HTML 解析：分类 /category/{cate}/{pg}，搜索 /search/{wd}/{pg}
+# 详情 /video/{id}/，播放取 article-videos 的 data-cdnline + data-url 拼 m3u8
+# 换域名时不用改代码：在配置的 ext 里填新域名即可，如 "ext": "https://新域名"
+import html
+import json
+import re
+import sys
+from urllib.parse import quote, urljoin
+
+sys.path.append('..')
+from base.spider import Spider
+
+
+class Spider(Spider):
+    def getName(self):
+        return '黄色仓库'
+
+    def init(self, extend=''):
+        self.host = 'https://hscku2.com'
+        try:
+            ext = (extend or '').strip()
+            if ext.startswith('{'):
+                ext = json.loads(ext).get('host', '')
+            if ext.startswith('http'):
+                self.host = ext.rstrip('/')
+        except Exception:
+            pass
+        self.headers = {
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 '
+                          '(KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36',
+            'Referer': self.host + '/',
+        }
+        self.block_words = ('萝莉', '幼女', '未成年', '童颜', '少女', '学生',
+                            '偷拍', '监控', '门事件', '换脸', '强奸', '迷奸',
+                            'AI去衣', '去衣', '私拍流出', '私密视频流出', '视频泄密')
+        self.classes = [
+            ('cate4', '桃花朵朵开'),
+            ('cate5', '人间水蜜桃'),
+            ('cate6', '蜜桃心选周榜'),
+            ('cate7', '蜜桃成熟时'),
+            ('cate8', '桃之夭夭第三期'),
+            ('cate9', '新年特辑 (ps:祝大家马年大吉）'),
+            ('cate10', '女神精选'),
+            ('cate11', '日本AV（中文字幕）'),
+            ('cate12', '蜜液低语'),
+            ('cate13', '桃色微醺夜'),
+            ('cate14', '三级剧情（港韩经典）'),
+            ('cate15', '探花精选'),
+            ('cate17', '网黄合集'),
+            ('cate18', '饼干姐姐'),
+            ('cate19', '台北娜娜'),
+            ('cate20', '桥本香菜'),
+            ('cate21', '玩偶姐姐'),
+            ('cate22', '黑猫露娜酱（小水水闺蜜）'),
+            ('cate23', 'kittykum'),
+            ('cate24', 'kitty'),
+            ('cate25', '樱空桃桃'),
+            ('cate26', 'ONLY FANS'),
+            ('cate27', 'Naomiii'),
+            ('cate28', '行简（抖音御姐）'),
+            ('cate29', '小水水'),
+            ('cate30', '苏畅'),
+            ('cate31', '阿朱'),
+            ('cate32', '御梦子'),
+            ('cate33', 'hongkong doll'),
+            ('cate34', '柚子猫'),
+            ('cate35', 'cola酱'),
+            ('cate36', '辛尤里'),
+            ('cate37', '兔子米菲'),
+            ('cate38', '米胡桃'),
+            ('cate39', '狐不妖'),
+            ('cate40', '鸡教练'),
+            ('cate41', 'NicoLove'),
+            ('cate42', '下面有根棒棒糖'),
+            ('cate44', '金主调教（精盆之物）'),
+            ('cate46', '骚浪反差婊'),
+            ('cate47', 'SM调教'),
+            ('cate48', '熟女少妇'),
+            ('cate49', '绿帽/偷情'),
+            ('cate50', '足交'),
+            ('cate51', '肛交'),
+            ('cate52', '百合女同'),
+            ('cate54', '孕妇'),
+            ('cate55', '自慰潮吹'),
+            ('cate56', '车震/野战'),
+            ('cate57', '黑料吃瓜'),
+            ('cate58', '口爆吞精'),
+            ('cate59', 'TS人妖'),
+            ('cate60', '男上加男'),
+            ('cate62', '乱伦合集'),
+            ('cate63', '兄妹乱伦'),
+            ('cate64', '父女乱伦'),
+            ('cate65', '母子乱伦'),
+            ('cate66', '姐弟乱伦'),
+            ('cate67', '乱交群P'),
+            ('cate70', '制服诱惑'),
+            ('cate71', '女神尤物'),
+            ('cate73', '白虎MM'),
+            ('cate77', '主播研究所（播你所愿）'),
+            ('cate78', 'ASMR精选'),
+            ('cate79', 'Yoonying'),
+            ('cate80', '椰椰拿铁'),
+            ('cate81', '璐璐哄睡屋'),
+            ('cate82', 'yuuu'),
+            ('cate83', 'ポメ子-波美子'),
+            ('cate84', '高画質'),
+            ('cate85', '阿郁的小黑猫'),
+            ('cate87', '小编精选'),
+            ('cate88', 'FC2 无码'),
+            ('cate89', '韩国影片'),
+            ('cate90', '伦理'),
+            ('cate91', '素人'),
+            ('cate92', '无码影片'),
+            ('cate93', '中文字幕'),
+            ('cate95', '巨乳'),
+            ('cate96', '人妻少妇'),
+            ('cate97', 'AV解说'),
+            ('cate98', 'VR'),
+            ('cate99', '无套内射'),
+            ('cate100', '重口调教'),
+            ('cate101', '波多野結衣'),
+            ('cate102', '三上优雅'),
+            ('cate103', '深田咏美'),
+            ('cate104', '松本一香'),
+            ('cate105', '河北彩花'),
+            ('cate106', '瀬戸环奈'),
+            ('cate107', '森泽佳奈'),
+            ('cate108', '枫可怜 (田中柠檬)'),
+            ('cate110', '传媒合集'),
+            ('cate111', '蜜桃传媒'),
+            ('cate112', '麻豆传媒'),
+            ('cate113', '台湾swag'),
+            ('cate114', '大象传媒'),
+            ('cate115', '糖心传媒'),
+            ('cate116', '91制片厂'),
+            ('cate117', '乌托邦'),
+            ('cate118', '爱神传媒'),
+            ('cate119', '性世界传媒'),
+            ('cate120', '精东传媒'),
+            ('cate121', '果冻传媒'),
+            ('cate122', '星空无限传媒'),
+            ('cate123', '香蕉视频'),
+            ('cate124', '爱豆传媒'),
+            ('cate125', '天美传媒'),
+            ('cate127', '里番'),
+            ('cate128', '动态日漫'),
+            ('cate129', '泡面番'),
+            ('cate130', '国产同人'),
+            ('cate131', '元神启动'),
+            ('cate132', '斗破苍穹'),
+            ('cate133', '斗罗大陆'),
+            ('cate134', '完美世界'),
+            ('cate135', '超清3D动漫'),
+            ('cate136', 'Cosplay'),
+            ('cate137', '其他'),
+            ('cate139', '欧美精选'),
+            ('cate140', '啄木鸟'),
+            ('cate141', '黑人巨屌'),
+            ('cate142', '洋马品鉴'),
+            ('cate144', '调教'),
+            ('cate145', '戶外'),
+            ('cate146', '菲律宾'),
+            ('cate147', '泰國'),
+            ('cate148', '印度'),
+            ('cate149', '肛交'),
+            ('cate150', '群交'),
+            ('cate151', '老北鼻'),
+            ('cate152', '杂交'),
+            ('cate153', '69式'),
+            ('cate154', '综合'),
+            ('cate157', 'SM教學頻道'),
+            ('cate158', '中指通一下'),
+            ('cate159', '小哥哥艾理'),
+            ('cate160', 'Dr.She許藍方'),
+            ('cate161', '1G.老濕'),
+            ('cate162', '系统认知方法论'),
+            ('cate163', '挖掘你的聊天天赋'),
+            ('cate164', '约会黄金法则'),
+            ('cate165', '男生恋商提升课'),
+            ('cate166', '男女徵信社'),
+            ('cate167', '薇傲的性趣'),
+            ('cate168', '一三蜜桃說 Dr.Yishan'),
+            ('cate169', 'Carrie雨千'),
+            ('cate170', '全部'),
+            ('cate172', '糖芯女郎'),
+            ('cate173', 'JVID精选'),
+            ('cate174', '抖阴风'),
+            ('cate175', '嫩穴动漫'),
+            ('cate176', '蜜桃甄选'),
+            ('cate178', '熟女淫妻'),
+            ('cate179', '独家黑料'),
+            ('cate180', '网红直播'),
+            ('cate181', '探花专家'),
+            ('cate182', '特殊性癖'),
+            ('cate184', '国产重口'),
+            ('cate186', '高潮秘籍'),
+            ('cate187', '欧版千人斩'),
+            ('cate188', '歐美群交Party'),
+        ]
+
+    def isVideoFormat(self, url):
+        return bool(re.search(r'\.(m3u8|mp4)(\?|$)', url or ''))
+
+    def manualVideoCheck(self):
+        return False
+
+    def destroy(self):
+        pass
+
+    def _fetch(self, url):
+        if not url.startswith('http'):
+            url = urljoin(self.host + '/', url.lstrip('/'))
+        try:
+            rsp = self.fetch(url, headers=self.headers)
+            text = rsp.text if hasattr(rsp, 'text') else str(rsp)
+            if text:
+                return text
+        except Exception:
+            pass
+        try:
+            import requests
+            rsp = requests.get(url, headers=self.headers, timeout=20)
+            rsp.encoding = 'utf-8'
+            return rsp.text
+        except Exception:
+            pass
+        try:
+            from urllib.request import Request, urlopen
+            req = Request(url, headers=self.headers)
+            return urlopen(req, timeout=20).read().decode('utf-8', 'ignore')
+        except Exception:
+            return ''
+
+    def _blocked(self, name):
+        return any(w in (name or '') for w in self.block_words)
+
+    def _parse_list(self, page):
+        items, seen = [], set()
+        pattern = re.compile(
+            r'href="/video/(\d+)/" title="([^"]*)"[\s\S]*?data-original="([^"]+)"')
+        for m in pattern.finditer(page or ''):
+            vid, title = m.group(1), html.unescape(m.group(2)).strip()
+            if vid in seen or not title or self._blocked(title):
+                continue
+            seen.add(vid)
+            items.append({'vod_id': vid, 'vod_name': title,
+                          'vod_pic': html.unescape(m.group(3)), 'vod_remarks': ''})
+        return items
+
+    def homeContent(self, filter):
+        return {'class': [{'type_id': t, 'type_name': n} for t, n in self.classes],
+                'filters': {}}
+
+    def homeVideoContent(self):
+        return {'list': self._parse_list(self._fetch('/category/cate170/1'))[:40]}
+
+    def categoryContent(self, tid, pg, filter, extend):
+        pg = int(pg or 1)
+        items = self._parse_list(self._fetch('/category/%s/%s' % (tid, pg)))
+        return {'list': items, 'page': pg,
+                'pagecount': pg + 1 if len(items) >= 10 else pg,
+                'limit': len(items) or 20, 'total': (pg + 1) * (len(items) or 20)}
+
+    def detailContent(self, array):
+        vid = str(array[0])
+        m = re.search(r'(\d+)', vid)
+        vid = m.group(1) if m else vid
+        page = self._fetch('/video/%s/' % vid)
+        if not page:
+            return {'list': []}
+        tm = re.search(r'<title>([^<]+)</title>', page)
+        title = html.unescape(tm.group(1)).strip() if tm else ''
+        title = re.sub(r'\s*-\s*黄色仓库\s*$', '', title)
+        pm = re.search(r'property="og:image" content="([^"]+)"', page)
+        play = ''
+        mm = re.search(r'id="article-videos"[\s\S]*?data-url="([^"]+)"[^>]*'
+                       r'data-cdnlin[ek]="([^"]+)"', page)
+        if mm:
+            u = html.unescape(mm.group(1))
+            play = u if u.startswith('http') else mm.group(2).rstrip('/') + u
+        vod = {'vod_id': vid, 'vod_name': title,
+               'vod_pic': html.unescape(pm.group(1)) if pm else '',
+               'type_name': '黄色仓库', 'vod_year': '', 'vod_remarks': '',
+               'vod_content': '', 'vod_play_from': '黄色仓库',
+               'vod_play_url': ('正片$' + play) if play else ''}
+        return {'list': [vod]}
+
+    def searchContent(self, key, quick, pg='1'):
+        pg = int(pg or 1)
+        items = self._parse_list(self._fetch('/search/%s/%s' % (quote(key), pg)))
+        return {'list': items, 'page': pg,
+                'pagecount': pg + 1 if len(items) >= 10 else pg,
+                'limit': len(items) or 20, 'total': len(items)}
+
+    def playerContent(self, flag, id, vipFlags):
+        play_id = str(id)
+        if '.m3u8' in play_id or '.mp4' in play_id:
+            return {'parse': 0, 'playUrl': '', 'url': play_id, 'header': self.headers}
+        return {'parse': 1, 'playUrl': '', 'url': play_id, 'header': self.headers}
+
+    def localProxy(self, param):
+        return None
