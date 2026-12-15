@@ -256,7 +256,7 @@ class Spider(Spider):
             from urllib.parse import urlparse
             rsp = session.get(
                 url, headers=dict(self.headers, Range='bytes=0-4095'),
-                timeout=(4, 8), verify=False, stream=True,
+                timeout=(5, 10), verify=False, stream=True,
                 proxies=session.proxies or None)
             data = next(rsp.iter_content(4096), b'')
             ctype = rsp.headers.get('Content-Type', '').lower()
@@ -285,7 +285,7 @@ class Spider(Spider):
         try:
             session = self._get_session()
             if session is not None:
-                rsp = session.get(url, headers=self.headers, timeout=(4, 8),
+                rsp = session.get(url, headers=self.headers, timeout=(5, 10),
                                   verify=False,
                                   proxies=session.proxies or None)
                 rsp.encoding = 'utf-8'
@@ -293,12 +293,7 @@ class Spider(Spider):
                     return rsp.text
         except Exception:
             pass
-        try:
-            rsp = self.fetch(url, headers=self.headers)
-            text = rsp.text if hasattr(rsp, 'text') else str(rsp)
-            return text or ''
-        except Exception:
-            return ''
+        return ''
 
     @staticmethod
     def _clean(text):

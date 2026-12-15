@@ -151,7 +151,7 @@ class Spider(Spider):
     def _fetch(self, url):
         if not url.startswith('http'):
             url = urljoin(self.host + '/', url.lstrip('/'))
-        # session 优先短超时快速失败；壳 fetch 无超时控制，放最后兜底
+        # 按模板只用 session 取页；壳 fetch 无超时会挂起，不用
         try:
             session = self._get_session()
             if session is not None:
@@ -163,12 +163,7 @@ class Spider(Spider):
                     return rsp.text
         except Exception:
             pass
-        try:
-            rsp = self.fetch(url, headers=self.headers)
-            text = rsp.text if hasattr(rsp, 'text') else str(rsp)
-            return text or ''
-        except Exception:
-            return ''
+        return ''
 
 
     @staticmethod
