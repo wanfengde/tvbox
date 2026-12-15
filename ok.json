@@ -389,6 +389,21 @@
         "type": "rect",
         "ratio": 1.78
       }
+    },
+    {
+      "key": "91",
+      "name": "91",
+      "type": 3,
+      "api": "https://raw.githubusercontent.com/wanfengde/tvbox/main/py_91.py",
+      "ext": "https://91porn.com",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+      "changeable": 1,
+      "style": {
+        "type": "rect",
+        "ratio": 1.78
+      }
     }
   ],
   "parses": [],
