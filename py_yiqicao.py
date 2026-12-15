@@ -118,14 +118,35 @@ class Spider(Spider):
         except Exception:
             return ''
 
-    def _play_result(self, url):
+    def _play_headers(self, referer=''):
+        h = dict(self.headers)
+        if referer:
+            h['Referer'] = referer
+        h['Accept'] = '*/*'
+        h['Sec-Fetch-Dest'] = 'empty'
+        h['Sec-Fetch-Mode'] = 'cors'
+        h['Sec-Fetch-Site'] = 'cross-site'
+        return h
+
+    def _play_result(self, url, referer=''):
+        headers = self._play_headers(referer)
         verified = self._probe_media(url)
         if verified:
             return {'parse': 0, 'playUrl': '', 'url': verified,
-                    'header': json.dumps(self.headers)}
-        # 未通过真直链门禁：不冒充直链，交壳嗅探
-        return {'parse': 1, 'playUrl': '', 'url': str(url or ''),
-                'header': json.dumps(self.headers)}
+                    'header': json.dumps(headers)}
+        # 详情页直出的真 m3u8，但本机探活失败（CDN 对程序请求不友好）：
+        # 优先走 localProxy 由壳内 session 带头取清单/分片，无代理时直给
+        # parse:0 + 完整请求头，不再 parse:1 交嗅探（嗅探拿不到播放地址）。
+        try:
+            proxy = self.getProxyUrl()
+        except Exception:
+            proxy = ''
+        if proxy:
+            return {'parse': 0, 'playUrl': '',
+                    'url': proxy + '&type=hls&url=' + quote(str(url), safe=''),
+                    'header': json.dumps(headers)}
+        return {'parse': 0, 'playUrl': '', 'url': str(url or ''),
+                'header': json.dumps(headers)}
 
     def _fetch(self, url):
         if not url.startswith('http'):
@@ -206,7 +227,8 @@ class Spider(Spider):
             if u not in seen:
                 seen.add(u)
                 urls.append(u)
-        eps = ['%s$%s' % ('播放' if i == 1 else '播放%d' % i, u)
+        detail_url = self.host + '/video/play/%s-1-1.html' % vid
+        eps = ['%s$%s@@%s' % ('播放' if i == 1 else '播放%d' % i, u, detail_url)
                for i, u in enumerate(urls, 1)]
         return {'list': [{
             'vod_id': vid, 'vod_name': title,
@@ -225,10 +247,44 @@ class Spider(Spider):
 
     def playerContent(self, flag, id, vipFlags):
         play_id = str(id)
+        referer = ''
+        if '@@' in play_id:
+            play_id, referer = play_id.split('@@', 1)
         if self._is_media(play_id):
-            return self._play_result(play_id)
+            return self._play_result(play_id, referer)
         return {'parse': 1, 'playUrl': '', 'url': play_id,
-                'header': json.dumps(self.headers)}
+                'header': json.dumps(self._play_headers(referer))}
 
     def localProxy(self, param):
-        return None
+        # type=hls: 带头取 m3u8 并把分片/key 重写为本地代理；type=ts: 带头取分片
+        try:
+            ptype = (param or {}).get('type', '')
+            url = (param or {}).get('url', '')
+            if not url:
+                return None
+            session = self._get_session()
+            headers = self._play_headers(self.host + '/')
+            rsp = session.get(url, headers=headers, timeout=25,
+                              proxies=session.proxies or None)
+            if ptype == 'hls':
+                text = rsp.text
+                proxy = ''
+                try:
+                    proxy = self.getProxyUrl()
+                except Exception:
+                    pass
+                out = []
+                for line in text.splitlines():
+                    ls = line.strip()
+                    if ls.startswith('#EXT-X-KEY') and 'URI="' in ls and proxy:
+                        line = re.sub(r'URI="([^"]+)"',
+                                      lambda m: 'URI="%s&type=ts&url=%s"' % (
+                                          proxy, quote(urljoin(url, m.group(1)), safe='')),
+                                      line)
+                    elif ls and not ls.startswith('#') and proxy:
+                        line = proxy + '&type=ts&url=' + quote(urljoin(url, ls), safe='')
+                    out.append(line)
+                return [200, 'application/vnd.apple.mpegurl', '\n'.join(out)]
+            return [200, rsp.headers.get('Content-Type', 'video/mp2t'), rsp.content]
+        except Exception:
+            return None
