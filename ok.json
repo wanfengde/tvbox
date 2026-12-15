@@ -374,6 +374,21 @@
         "type": "rect",
         "ratio": 1.78
       }
+    },
+    {
+      "key": "51chigua",
+      "name": "51吃瓜",
+      "type": 3,
+      "api": "https://raw.githubusercontent.com/wanfengde/tvbox/main/py_51chigua.py",
+      "ext": "https://51cg1.com",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+      "changeable": 1,
+      "style": {
+        "type": "rect",
+        "ratio": 1.78
+      }
     }
   ],
   "parses": [],
