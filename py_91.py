@@ -125,7 +125,7 @@ class Spider(Spider):
 
     def homeVideoContent(self):
         items = self._parse_list(self._fetch(
-            '/v.php?category=hot&viewtype=basic&page=1'))
+            '/v.php?category=top&viewtype=basic&page=1'))
         return {'list': items[:40]}
 
     def categoryContent(self, tid, pg, filter, extend):
