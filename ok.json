@@ -378,8 +378,8 @@
     {
       "key": "51chigua",
       "name": "51吃瓜",
-      "type": 1,
-      "api": "https://naixxzy.com/api.php/provide/vod/",
+      "type": 3,
+      "api": "https://cdn.jsdmirror.com/gh/wanfengde/tvbox@main/py_51chigua.py",
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 0,
@@ -388,6 +388,58 @@
         "type": "rect",
         "ratio": 1.78
       },
+      "ext": "https://51cg1.com"
+    },
+    {
+      "key": "91",
+      "name": "91",
+      "type": 3,
+      "api": "https://cdn.jsdmirror.com/gh/wanfengde/tvbox@main/py_91.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+      "changeable": 1,
+      "style": {
+        "type": "rect",
+        "ratio": 1.78
+      },
+      "ext": "https://91porn.com"
+    },
+    {
+      "key": "yiqicao",
+      "name": "一起草🍥",
+      "type": 3,
+      "api": "https://cdn.jsdmirror.com/gh/wanfengde/tvbox@main/py_yiqicao.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+      "changeable": 1,
+      "style": {
+        "type": "rect",
+        "ratio": 1.78
+      },
+      "ext": "https://17c.tw"
+    },
+    {
+      "key": "huangsecangku",
+      "name": "黄色仓库",
+      "type": 3,
+      "api": "https://cdn.jsdmirror.com/gh/wanfengde/tvbox@main/py_huangsecangku.py",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+      "changeable": 1,
+      "style": {
+        "type": "rect",
+        "ratio": 1.78
+      },
+      "ext": "https://hscku2.com"
+    },
+    {
+      "key": "51chigua_direct",
+      "name": "51吃瓜·直连",
+      "type": 1,
+      "api": "https://naixxzy.com/api.php/provide/vod/",
       "categories": [
         "精品国产",
         "精品日韩",
@@ -419,13 +471,7 @@
         "角色扮演",
         "福利姬",
         "漫画连载"
-      ]
-    },
-    {
-      "key": "91",
-      "name": "91",
-      "type": 1,
-      "api": "https://apidanaizi.com/api.php/provide/vod/",
+      ],
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 0,
@@ -433,7 +479,13 @@
       "style": {
         "type": "rect",
         "ratio": 1.78
-      },
+      }
+    },
+    {
+      "key": "91_direct",
+      "name": "91·直连",
+      "type": 1,
+      "api": "https://apidanaizi.com/api.php/provide/vod/",
       "categories": [
         "视频一区",
         "视频二区",
@@ -469,13 +521,7 @@
         "野外露出",
         "视频五区",
         "AI短剧"
-      ]
-    },
-    {
-      "key": "yiqicao",
-      "name": "一起草🍥",
-      "type": 1,
-      "api": "https://xyezy.com/api.php/provide/vod/",
+      ],
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 0,
@@ -483,7 +529,13 @@
       "style": {
         "type": "rect",
         "ratio": 1.78
-      },
+      }
+    },
+    {
+      "key": "yiqicao_direct",
+      "name": "一起草🍥·直连",
+      "type": 1,
+      "api": "https://xyezy.com/api.php/provide/vod/",
       "categories": [
         "国产视频",
         "中文字幕",
@@ -511,13 +563,7 @@
         "AI剧情",
         "小说",
         "漫画"
-      ]
-    },
-    {
-      "key": "huangsecangku",
-      "name": "黄色仓库",
-      "type": 1,
-      "api": "https://dadiapi.com/api.php/provide/vod/",
+      ],
       "searchable": 1,
       "quickSearch": 1,
       "filterable": 0,
@@ -525,7 +571,13 @@
       "style": {
         "type": "rect",
         "ratio": 1.78
-      },
+      }
+    },
+    {
+      "key": "huangsecangku_direct",
+      "name": "黄色仓库·直连",
+      "type": 1,
+      "api": "https://dadiapi.com/api.php/provide/vod/",
       "categories": [
         "日韩无码",
         "欧美精品",
@@ -553,7 +605,15 @@
         "小川阿佐美",
         "三上悠亚",
         "长泽梓"
-      ]
+      ],
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+      "changeable": 1,
+      "style": {
+        "type": "rect",
+        "ratio": 1.78
+      }
     }
   ],
   "parses": [],
