@@ -10,7 +10,7 @@ import html
 import json
 import re
 import sys
-from urllib.parse import quote, unquote, urljoin
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 sys.path.append('..')
 from base.spider import Spider
@@ -36,6 +36,12 @@ class Spider(Spider):
                           '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
             'Referer': self.host + '/',
         }
+        try:
+            import requests
+            self.session = requests.Session()
+            self.session.headers.update(self.headers)
+        except Exception:
+            self.session = None
         # 不收录的分类：涉及未成年暗示 / 偷拍 / 换脸 / 泄露类
         self.block_type_ids = {'57', '58', '72', '73', '517'}
         self.block_words = ('萝莉', '幼女', '未成年', '偷拍', '换脸', '童颜')
@@ -59,6 +65,59 @@ class Spider(Spider):
     def destroy(self):
         pass
 
+
+    def _get_session(self):
+        session = getattr(self, 'session', None)
+        if session is None:
+            try:
+                import requests
+                session = requests.Session()
+                session.headers.update(self.headers)
+            except Exception:
+                session = None
+            self.session = session
+        return session
+
+    def _is_media(self, url):
+        from urllib.parse import urlparse
+        url = str(url or '')
+        return urlparse(url).scheme in ('http', 'https') and bool(
+            re.search(r'\.(?:m3u8|mp4)(?:$|[?#])', urlparse(url).path, re.I))
+
+    def _probe_media(self, url):
+        # 真直链门禁：m3u8 必须返回 #EXTM3U，mp4 必须为视频响应/ ftyp
+        if not self._is_media(url):
+            return ''
+        session = self._get_session()
+        if session is None:
+            return ''
+        try:
+            from urllib.parse import urlparse
+            rsp = session.get(
+                url, headers=dict(self.headers, Range='bytes=0-4095'),
+                timeout=15, verify=False, stream=True,
+                proxies=session.proxies or None)
+            data = next(rsp.iter_content(4096), b'')
+            ctype = rsp.headers.get('Content-Type', '').lower()
+            final = rsp.url
+            rsp.close()
+            if not rsp.ok:
+                return ''
+            if re.search(r'\.m3u8(?:$|[?#])', urlparse(final).path, re.I):
+                return final if b'#EXTM3U' in data else ''
+            return final if ('video/' in ctype or b'ftyp' in data[4:12]) else ''
+        except Exception:
+            return ''
+
+    def _play_result(self, url):
+        verified = self._probe_media(url)
+        if verified:
+            return {'parse': 0, 'playUrl': '', 'url': verified,
+                    'header': json.dumps(self.headers)}
+        # 未通过真直链门禁：不冒充直链，交壳嗅探
+        return {'parse': 1, 'playUrl': '', 'url': str(url or ''),
+                'header': json.dumps(self.headers)}
+
     def _fetch(self, url):
         if not url.startswith('http'):
             url = urljoin(self.host + '/', url.lstrip('/'))
@@ -71,8 +130,9 @@ class Spider(Spider):
         except Exception:
             pass
         try:
-            import requests
-            rsp = requests.get(url, headers=self.headers, timeout=20)
+            session = self._get_session()
+            rsp = session.get(url, headers=self.headers, timeout=20,
+                              proxies=session.proxies or None)
             rsp.encoding = 'utf-8'
             return rsp.text
         except Exception:
@@ -160,8 +220,8 @@ class Spider(Spider):
         }
 
     # ---------- 详情 ----------
-    def detailContent(self, array):
-        vid = str(array[0])
+    def detailContent(self, ids):
+        vid = str(ids[0] if isinstance(ids, (list, tuple)) else ids)
         m = re.search(r'(\d+)', vid)
         vid = m.group(1) if m else vid
         page = self._fetch('/voddetail/%s/' % vid)
@@ -238,9 +298,8 @@ class Spider(Spider):
     # ---------- 播放 ----------
     def playerContent(self, flag, id, vipFlags):
         play_id = str(id)
-        if '.m3u8' in play_id or '.mp4' in play_id:
-            return {'parse': 0, 'playUrl': '', 'url': play_id,
-                    'header': self.headers}
+        if self._is_media(play_id):
+            return self._play_result(play_id)
         page = self._fetch(play_id)
         url = ''
         m = re.search(r'player_aaaa\s*=\s*(\{.*?\})\s*</script>', page, re.S)
@@ -262,12 +321,11 @@ class Spider(Spider):
             if mm:
                 url = mm.group(0).replace('\\/', '/')
         if url:
-            return {'parse': 0, 'playUrl': '', 'url': url,
-                    'header': self.headers}
+            return self._play_result(url)
         # 解析不到直链时交给壳嗅探播放页
         return {'parse': 1, 'playUrl': '',
                 'url': urljoin(self.host + '/', play_id.lstrip('/')),
-                'header': self.headers}
+                'header': json.dumps(self.headers)}
 
     def localProxy(self, param):
         return [200, 'text/plain', '']
