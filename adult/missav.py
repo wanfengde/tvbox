@@ -43,7 +43,7 @@ class Spider(Spider):
 
     def init(self, extend=""):
         self.name = "MissAV"
-        self.hosts = ["https://missav.ai", "https://missav.ws", "https://missav.live"]
+        self.hosts = ["https://missav.world", "https://missav.ai", "https://missav.ws", "https://missav.live"]
         self.host = type(self)._HOST or self.hosts[0]
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
@@ -98,6 +98,30 @@ class Spider(Spider):
     def _parse_list(self, page_html):
         items = []
         seen = set()
+        card = re.compile(
+            r'href="(?:https?://[^"/]+)?(?:/dm\d+)?/cn/([a-z0-9][a-z0-9\-]*)" alt="\1"\s*>\s*<video')
+        for m in card.finditer(page_html):
+            slug = m.group(1)
+            if slug in seen:
+                continue
+            body = page_html[m.start():m.start() + 2500]
+            pic = ""
+            pm = re.search(r'data-src="(https://[^"]+cover[^"]*)"', body)
+            if pm:
+                pic = pm.group(1)
+            title = slug.upper()
+            am = re.search(r'<img[^>]*alt="([^"]*)"', body, re.S)
+            if am and am.group(1).strip():
+                title = (slug.upper() + " " + html_lib.unescape(am.group(1)).strip())[:80]
+            dur = ""
+            dm = re.search(r"(\d+:\d{2}(?::\d{2})?)", body)
+            if dm:
+                dur = dm.group(1)
+            seen.add(slug)
+            items.append({"vod_id": slug, "vod_name": title,
+                          "vod_pic": pic, "vod_remarks": dur or slug.upper()})
+        if items:
+            return items
         pattern = re.compile(
             r'<a[^>]+href="(?:https?://[^"/]+)?(?:/dm\d+)?/cn/([a-z0-9][a-z0-9\-]*\d[a-z0-9\-]*)"[^>]*>(.*?)</a>',
             re.S | re.I)
