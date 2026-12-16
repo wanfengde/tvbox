@@ -556,6 +556,21 @@
         "type": "rect",
         "ratio": 1.78
       }
+    },
+    {
+      "key": "meiridasai",
+      "name": "每日大赛",
+      "type": 3,
+      "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@16e74c6d5e0a98a6de5794b01a428e24a73fe546/py_meiridasai.py",
+      "ext": "https://d3gbed2ley04jq.onpexuig.cc",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+      "changeable": 1,
+      "style": {
+        "type": "rect",
+        "ratio": 1.78
+      }
     }
   ],
   "parses": [],
