@@ -1,0 +1,22 @@
+{
+ "sites": [
+  {
+   "key": "MissAV",
+   "name": "MissAV",
+   "type": 3,
+   "api": "https://raw.githubusercontent.com/wanfengde/tvbox/main/adult/missav.py",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 0
+  },
+  {
+   "key": "XXOO",
+   "name": "XXOO",
+   "type": 3,
+   "api": "https://raw.githubusercontent.com/wanfengde/tvbox/main/adult/xxoo.py",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 0
+  }
+ ]
+}
