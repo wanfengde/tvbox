@@ -140,6 +140,47 @@ class Spider(Spider):
     def _blocked(self, name):
         return any(w in (name or '') for w in self.block_words)
 
+
+    # 封面图床为 AES-CBC 加密内容（binary/octet-stream），直出不显示，走 localProxy 解密
+    IMG_KEY = b'f5d965df75336270'
+    IMG_IV = b'97b60394abc2fbe1'
+
+    def _proxy_pic(self, pic):
+        pic = (pic or '').replace('pic.tukqxb.cn//', 'pic.tukqxb.cn/')
+        if not pic.startswith('http'):
+            return pic
+        try:
+            proxy = self.getProxyUrl()
+        except Exception:
+            proxy = ''
+        if proxy:
+            return proxy + '&type=img&url=' + quote(pic, safe='')
+        return pic
+
+    def _decrypt_img(self, data):
+        try:
+            try:
+                from Crypto.Cipher import AES
+                dec = AES.new(self.IMG_KEY, AES.MODE_CBC, self.IMG_IV).decrypt(data)
+            except ImportError:
+                try:
+                    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                    d = Cipher(algorithms.AES(self.IMG_KEY), modes.CBC(self.IMG_IV)).decryptor()
+                    dec = d.update(data) + d.finalize()
+                except ImportError:
+                    return None
+            if dec[:3] == b'\xff\xd8\xff':
+                end = dec.rfind(b'\xff\xd9')
+                return dec[:end + 2] if end != -1 else dec
+            if dec[:8] == b'\x89PNG\r\n\x1a\n' or dec[:4] == b'GIF8' or dec[:4] == b'RIFF':
+                pad = dec[-1]
+                return dec[:-pad] if 0 < pad <= 16 else dec
+            return None
+        except Exception:
+            return None
+
+
+
     def _parse_list(self, page_html):
         items, seen = [], set()
         pattern = re.compile(
@@ -153,7 +194,7 @@ class Spider(Spider):
             items.append({
                 'vod_id': vid,
                 'vod_name': title,
-                'vod_pic': pic,
+                'vod_pic': self._proxy_pic(pic),
                 'vod_remarks': '',
             })
         return items
@@ -223,7 +264,7 @@ class Spider(Spider):
         vod = {
             'vod_id': vid,
             'vod_name': title,
-            'vod_pic': pic,
+            'vod_pic': self._proxy_pic(pic),
             'type_name': '每日大赛',
             'vod_year': '',
             'vod_remarks': '',
@@ -252,4 +293,29 @@ class Spider(Spider):
                 'header': json.dumps(self.headers)}
 
     def localProxy(self, param):
-        return None
+        try:
+            if (param or {}).get('type') != 'img':
+                return [404, 'text/plain', '', {}]
+            url = (param or {}).get('url', '')
+            if not url:
+                return [404, 'text/plain', '', {}]
+            session = self._get_session()
+            rsp = session.get(url, headers=self.headers, timeout=(5, 10),
+                              verify=False, proxies=session.proxies or None)
+            content = rsp.content or b''
+            if not content:
+                return [404, 'text/plain', '', {}]
+            if content[:3] != b'\xff\xd8\xff' and content[:8] != b'\x89PNG\r\n\x1a\n':
+                content = self._decrypt_img(content) or b''
+            if not content:
+                return [404, 'text/plain', '', {}]
+            ctype = 'image/jpeg'
+            if content[:8] == b'\x89PNG\r\n\x1a\n':
+                ctype = 'image/png'
+            elif content[:4] == b'GIF8':
+                ctype = 'image/gif'
+            elif content[:4] == b'RIFF' and content[8:12] == b'WEBP':
+                ctype = 'image/webp'
+            return [200, ctype, content, {}]
+        except Exception:
+            return [404, 'text/plain', '', {}]
