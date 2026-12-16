@@ -4,7 +4,7 @@
    "key": "MissAV",
    "name": "MissAV",
    "type": 3,
-   "api": "https://raw.githubusercontent.com/wanfengde/tvbox/main/adult/missav.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/missav.py",
    "searchable": 1,
    "quickSearch": 1,
    "filterable": 0
@@ -13,7 +13,7 @@
    "key": "XXOO",
    "name": "XXOO",
    "type": 3,
-   "api": "https://raw.githubusercontent.com/wanfengde/tvbox/main/adult/xxoo.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/xxoo.py",
    "searchable": 1,
    "quickSearch": 1,
    "filterable": 0
