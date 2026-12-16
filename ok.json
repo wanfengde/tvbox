@@ -561,7 +561,7 @@
       "key": "meiridasai",
       "name": "每日大赛",
       "type": 3,
-      "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@16e74c6d5e0a98a6de5794b01a428e24a73fe546/py_meiridasai.py",
+      "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@145ed2cc14f75fa9fada5fee5391aab0f2673251/py_meiridasai.py",
       "ext": "https://d3gbed2ley04jq.onpexuig.cc",
       "searchable": 1,
       "quickSearch": 1,
