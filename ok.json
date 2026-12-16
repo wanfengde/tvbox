@@ -540,6 +540,21 @@
         "type": "rect",
         "ratio": 1.78
       }
+    },
+    {
+      "key": "missav",
+      "name": "MissAV",
+      "type": 3,
+      "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@7e735554a08166aa402f153d424613691951cfac/py_missav.py",
+      "ext": "https://missav.world",
+      "searchable": 1,
+      "quickSearch": 1,
+      "filterable": 0,
+      "changeable": 1,
+      "style": {
+        "type": "rect",
+        "ratio": 1.78
+      }
     }
   ],
   "parses": [],
