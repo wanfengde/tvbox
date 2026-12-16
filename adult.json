@@ -442,8 +442,8 @@
    }
   },
   {
-   "key": "missav",
-   "name": "MissAV",
+   "key": "missav_old",
+   "name": "MissAV旧版",
    "type": 3,
    "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@7e735554a08166aa402f153d424613691951cfac/py_missav.py",
    "ext": "https://missav.world",
