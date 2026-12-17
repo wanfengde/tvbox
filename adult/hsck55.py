@@ -1,0 +1,228 @@
+# -*- coding: utf-8 -*-
+# 黄色仓库3（55ck.net 入口）- TVBox Python 爬虫源（2026-12-17）
+# 55ck.net 是入口域名，302 跳到轮换的实际域名；源先解析重定向再调
+# 实际域名的 MacCMS 采集 API /api.php/provide/vod/。
+# 父分类（1/2/3/4）API 直查为空，合并其子分类列表返回。
+import json
+import re
+from urllib.parse import quote, urlparse
+
+import requests
+from base.spider import Spider
+
+BLOCK_WORDS = ("萝莉", "学生", "少女", "未成年", "幼女", "萝", "初中", "高中",
+               "校服", "强奸", "乱伦", "迷奸", "偷拍")
+
+
+class Spider(Spider):
+    _HOST_CACHE = ""
+
+    def getName(self):
+        return "黄色仓库3"
+
+    def init(self, extend=""):
+        self.name = "黄色仓库3"
+        self.entry = "https://55ck.net"
+        self.fallback = "https://444.015hsck.cc"
+        self.host = ""
+        ext = (extend or "").strip()
+        if ext.startswith("{"):
+            try:
+                ext = json.loads(ext).get("host", "")
+            except Exception:
+                ext = ""
+        if ext.startswith("http"):
+            self.host = ext.rstrip("/")
+        self.headers = {
+            "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-S918B) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/120.0.6099.230 Mobile Safari/537.36",
+            "Accept": "application/json,text/html,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        }
+        self.session = requests.Session()
+        self.session.headers.update(self.headers)
+        self.classes = [
+            ("1", "日韩AV"), ("2", "国产系列"), ("3", "欧美"),
+            ("4", "成人动漫"), ("8", "无码中文字幕"), ("9", "有码中文字幕"),
+            ("10", "日本无码"), ("7", "日本有码"), ("26", "骑兵破解"),
+            ("15", "国产视频"), ("21", "欧美高清"), ("22", "动漫剧情"),
+        ]
+        # 父分类 -> 子分类（API 直查父分类为空，合并子分类）
+        self.parent_subs = {
+            "1": ["7", "8", "9", "10"],
+            "2": ["15", "26"],
+            "3": ["21"],
+            "4": ["22"],
+        }
+
+    def _resolve_host(self):
+        if self.host:
+            return self.host
+        if type(self)._HOST_CACHE:
+            self.host = type(self)._HOST_CACHE
+            return self.host
+        host = ""
+        try:
+            r = self.session.get(self.entry + "/", headers=self.headers,
+                                 timeout=(3, 8), allow_redirects=True,
+                                 proxies=self.session.proxies or None)
+            final = urlparse(r.url)
+            if final.scheme and final.netloc and "55ck" not in final.netloc:
+                host = "%s://%s" % (final.scheme, final.netloc)
+        except Exception:
+            host = ""
+        self.host = host or self.fallback
+        type(self)._HOST_CACHE = self.host
+        return self.host
+
+    def _api(self, params):
+        host = self._resolve_host()
+        url = host + "/api.php/provide/vod/?" + params
+        for _ in range(2):
+            try:
+                r = self.session.get(url, headers=self.headers,
+                                     timeout=(3, 8),
+                                     proxies=self.session.proxies or None)
+                if r.status_code == 200:
+                    data = r.json()
+                    if isinstance(data, dict) and "list" in data:
+                        return data
+            except Exception:
+                continue
+        return {}
+
+    def _blocked(self, title):
+        low = (title or "").lower()
+        return any(w in low for w in BLOCK_WORDS)
+
+    def _items(self, data):
+        items = []
+        for v in (data or {}).get("list") or []:
+            title = str(v.get("vod_name") or "").strip()
+            if not title or self._blocked(title):
+                continue
+            items.append({
+                "vod_id": str(v.get("vod_id") or ""),
+                "vod_name": title[:100],
+                "vod_pic": str(v.get("vod_pic") or ""),
+                "vod_remarks": str(v.get("vod_remarks") or ""),
+                "_sort": str(v.get("vod_time") or v.get("vod_id") or ""),
+            })
+        return items
+
+    def _strip(self, items):
+        for it in items:
+            it.pop("_sort", None)
+        return items
+
+    def homeContent(self, filter):
+        return {"class": [{"type_id": c, "type_name": n}
+                           for c, n in self.classes],
+                "filters": {}}
+
+    def homeVideoContent(self):
+        try:
+            data = self._api("ac=detail&pg=1")
+            return {"list": self._strip(self._items(data))}
+        except Exception:
+            return {"list": []}
+
+    def categoryContent(self, tid, pg, filter, extend):
+        pg = int(pg or 1)
+        tid = str(tid)
+        subs = self.parent_subs.get(tid)
+        if subs:
+            items = []
+            pagecount = pg
+            total = 0
+            for sub in subs:
+                data = self._api("ac=detail&t=%s&pg=%d" % (sub, pg))
+                items.extend(self._items(data))
+                pagecount = max(pagecount, int(data.get("pagecount") or pg))
+                total += int(data.get("total") or 0)
+            seen = set()
+            merged = []
+            for it in sorted(items, key=lambda x: x["_sort"], reverse=True):
+                if it["vod_id"] in seen:
+                    continue
+                seen.add(it["vod_id"])
+                merged.append(it)
+            merged = self._strip(merged)
+            return {"page": pg, "pagecount": pagecount,
+                    "limit": len(merged), "total": total, "list": merged}
+        data = self._api("ac=detail&t=%s&pg=%d" % (tid, pg))
+        items = self._strip(self._items(data))
+        return {"page": int(data.get("page") or pg),
+                "pagecount": int(data.get("pagecount") or pg),
+                "limit": int(data.get("limit") or len(items)),
+                "total": int(data.get("total") or len(items)),
+                "list": items}
+
+    def searchContent(self, key, quick, pg=1):
+        pg = int(pg or 1)
+        if self._blocked(key):
+            return {"page": pg, "pagecount": pg, "limit": 0,
+                    "total": 0, "list": []}
+        data = self._api("ac=detail&wd=%s&pg=%d" % (quote(key), pg))
+        items = self._strip(self._items(data))
+        return {"page": int(data.get("page") or pg),
+                "pagecount": int(data.get("pagecount") or pg),
+                "limit": int(data.get("limit") or len(items)),
+                "total": int(data.get("total") or len(items)),
+                "list": items}
+
+    def detailContent(self, ids):
+        vid = ids[0] if isinstance(ids, (list, tuple)) else ids
+        data = self._api("ac=detail&ids=%s" % quote(str(vid)))
+        lst = (data or {}).get("list") or []
+        if not lst:
+            return {"list": []}
+        v = lst[0]
+        title = str(v.get("vod_name") or "").strip()
+        if self._blocked(title):
+            return {"list": []}
+        play_from = str(v.get("vod_play_from") or "播放")
+        play_url = str(v.get("vod_play_url") or "")
+        # 规范多线路：$$$ 分线路、# 分集；单集直链补集名
+        lines = []
+        for line in play_url.split("$$$"):
+            eps = []
+            for ep in line.split("#"):
+                ep = ep.strip()
+                if not ep:
+                    continue
+                eps.append(ep if "$" in ep else "播放$" + ep)
+            lines.append("#".join(eps))
+        vod = {
+            "vod_id": str(v.get("vod_id") or vid),
+            "vod_name": title[:100],
+            "vod_pic": str(v.get("vod_pic") or ""),
+            "vod_remarks": str(v.get("vod_remarks") or ""),
+            "vod_content": re.sub(r"<[^>]+>", "",
+                                  str(v.get("vod_content") or ""))[:500],
+            "vod_play_from": play_from,
+            "vod_play_url": "$$$".join(lines),
+        }
+        return {"list": [vod]}
+
+    def _probe_media(self, url):
+        if not str(url).startswith("http"):
+            return False
+        try:
+            r = self.session.get(url, headers={**self.headers,
+                                               "Range": "bytes=0-4095"},
+                                 timeout=(3, 8), stream=True,
+                                 proxies=self.session.proxies or None)
+            data = next(r.iter_content(4096), b"")
+            return bool(r.ok and b"#EXTM3U" in data)
+        except Exception:
+            return False
+
+    def playerContent(self, flag, id, vipFlags):
+        ok = self._probe_media(id)
+        return {"parse": 0 if ok else 1, "url": id,
+                "header": json.dumps(self.headers)}
+
+    def isVideoFormat(self, url):
+        return any(x in str(url).lower() for x in (".m3u8", ".mp4", ".ts"))
