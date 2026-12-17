@@ -179,7 +179,7 @@ class Spider(Spider):
         cached = type(self)._CACHE.get(cache_key)
         if cached and time.time() - cached[0] < 300:
             return cached[1]
-        for _ in range(2):
+        for _ in range(3):
             try:
                 r = self.session.post(self.api + path, json={"params": self._enc(obj or {})},
                                       headers=self.headers, timeout=6,

@@ -15,6 +15,7 @@ from base.spider import Spider
 
 
 class Spider(Spider):
+    _PAGE_CACHE = {}
     def getName(self):
         return '一起草'
 
@@ -152,6 +153,9 @@ class Spider(Spider):
     def _fetch(self, url):
         if not url.startswith('http'):
             url = urljoin(self.host + '/', url.lstrip('/'))
+        cached = type(self)._PAGE_CACHE.get(url)
+        if cached and time.time() - cached[0] < 300:
+            return cached[1]
         # 按模板只用 session 取页；壳 fetch 无超时会挂起，不用
         for attempt in range(3):
             try:
@@ -162,6 +166,7 @@ class Spider(Spider):
                                       proxies=session.proxies or None)
                     rsp.encoding = 'utf-8'
                     if rsp.text and len(rsp.text) > 500:
+                        type(self)._PAGE_CACHE[url] = (time.time(), rsp.text)
                         return rsp.text
             except Exception:
                 pass

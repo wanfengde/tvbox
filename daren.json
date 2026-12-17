@@ -4,7 +4,7 @@
    "key": "MissAV",
    "name": "MissAV",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@7e735554a08166aa402f153d424613691951cfac/py_missav.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/missav.py",
    "searchable": 1,
    "quickSearch": 1,
    "filterable": 0
@@ -163,7 +163,7 @@
    "key": "huangsecangku",
    "name": "黄色仓库",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@1735ca4461ad7bc775affc1434abcbb217e87621/py_huangsecangku.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/huangsecangku.py",
    "searchable": 1,
    "quickSearch": 1,
    "filterable": 0,

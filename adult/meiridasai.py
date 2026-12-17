@@ -8,6 +8,7 @@ import html
 import json
 import re
 import sys
+import time
 from urllib.parse import quote, urljoin, urlparse
 
 sys.path.append('..')
@@ -134,6 +135,7 @@ def _img_aes_cbc_decrypt(data, key, iv):
 
 
 class Spider(Spider):
+    _PAGE_CACHE = {}
     def getName(self):
         return '每日大赛'
 
@@ -236,18 +238,24 @@ class Spider(Spider):
     def _fetch(self, url):
         if not url.startswith('http'):
             url = urljoin(self.host + '/', url.lstrip('/'))
-        # 按模板只用 session 取页；壳 fetch 无超时会挂起，不用
-        try:
-            session = self._get_session()
-            if session is not None:
-                rsp = session.get(url, headers=self.headers, timeout=(5, 10),
-                                  verify=False,
-                                  proxies=session.proxies or None)
-                rsp.encoding = 'utf-8'
-                if rsp.text and len(rsp.text) > 500:
-                    return rsp.text
-        except Exception:
-            pass
+        cached = type(self)._PAGE_CACHE.get(url)
+        if cached and time.time() - cached[0] < 300:
+            return cached[1]
+        for attempt in range(3):
+            try:
+                session = self._get_session()
+                if session is not None:
+                    rsp = session.get(url, headers=self.headers, timeout=(3, 8),
+                                      verify=False,
+                                      proxies=session.proxies or None)
+                    rsp.encoding = 'utf-8'
+                    if rsp.text and len(rsp.text) > 500:
+                        type(self)._PAGE_CACHE[url] = (time.time(), rsp.text)
+                        return rsp.text
+            except Exception:
+                pass
+            if attempt < 2:
+                time.sleep(0.5)
         return ''
 
 

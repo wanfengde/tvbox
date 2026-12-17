@@ -1,260 +1,235 @@
-import html as html_lib
+# -*- coding: utf-8 -*-
+# MissAV - OK影视/TVBox Python 爬虫源
+# 站点 https://missav.world/cn（missav.ws/ai 被 Cloudflare 403，此镜像可达）
+# 分类 /cn/<cat>?page=<pg>  详情 /cn/<code>（packed 脚本含 uuid，拼 surrit CDN playlist.m3u8）
+# 搜索 /cn/search/<wd>?page=<pg>
+# 换域名不用改代码：配置 ext 填新域名，如 "ext": "https://新域名"
+import html
 import json
 import re
-import ssl
+import sys
 import time
-from urllib.parse import quote, unquote, urljoin
-import requests
+from urllib.parse import quote, urlparse
+
+sys.path.append('..')
 from base.spider import Spider
-from requests.adapters import HTTPAdapter
-
-_CIPHERS = "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:DHE-RSA-AES128-SHA:DHE-RSA-AES256-SHA:AES128-SHA:AES256-SHA"
-
-
-class _CFAdapter(HTTPAdapter):
-    def __init__(self, *args, **kwargs):
-        self.ssl_context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
-        try:
-            self.ssl_context.check_hostname = False
-            self.ssl_context.verify_mode = ssl.CERT_NONE
-        except Exception:
-            pass
-        try:
-            self.ssl_context.set_ciphers(_CIPHERS)
-        except Exception:
-            pass
-        try:
-            self.ssl_context.set_ecdh_curve("prime256v1")
-        except Exception:
-            pass
-        super().__init__(*args, **kwargs)
-
-    def init_poolmanager(self, *args, **kwargs):
-        kwargs["ssl_context"] = self.ssl_context
-        return super().init_poolmanager(*args, **kwargs)
 
 
 class Spider(Spider):
-    _HOST = None
-    _CACHE = {}
-
+    _PAGE_CACHE = {}
     def getName(self):
-        return "MissAV"
+        return 'MissAV'
 
-    def init(self, extend=""):
-        self.name = "MissAV"
-        self.hosts = ["https://missav.world", "https://missav.ai", "https://missav.ws", "https://missav.live"]
-        self.host = type(self)._HOST or self.hosts[0]
-        self.headers = {
-            "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9",
-            "Accept-Encoding": "gzip, deflate, br",
-            "Upgrade-Insecure-Requests": "1",
-            "Sec-Fetch-Dest": "document",
-            "Sec-Fetch-Mode": "navigate",
-            "Sec-Fetch-Site": "none",
-            "Sec-Fetch-User": "?1",
-            "Referer": self.host + "/",
-        }
-        self.session = requests.Session()
-        self.session.headers.update(self.headers)
-        self.cf_session = requests.Session()
-        self.cf_session.headers.update(self.headers)
+    def init(self, extend=''):
+        self.host = 'https://missav.world'
         try:
-            self.cf_session.mount("https://", _CFAdapter())
+            ext = (extend or '').strip()
+            if ext.startswith('{'):
+                ext = json.loads(ext).get('host', '')
+            if ext.startswith('http'):
+                self.host = ext.rstrip('/')
         except Exception:
-            self.cf_session = self.session
+            pass
+        self.headers = {
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 '
+                          '(KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,'
+                      'image/avif,image/webp,*/*;q=0.8',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'Referer': self.host + '/',
+            'Origin': self.host,
+            'Upgrade-Insecure-Requests': '1',
+            'Sec-Fetch-Dest': 'document',
+            'Sec-Fetch-Mode': 'navigate',
+            'Sec-Fetch-Site': 'same-origin',
+            'Sec-Fetch-User': '?1',
+            'sec-ch-ua': '"Chromium";v="120", "Android WebView";v="120"',
+            'sec-ch-ua-mobile': '?1',
+            'sec-ch-ua-platform': '"Android"',
+        }
+        try:
+            import requests
+            self.session = requests.Session()
+            self.session.headers.update(self.headers)
+        except Exception:
+            self.session = None
+        self.block_words = ('萝莉', '幼女', '未成年', '童颜', '少女', '学生',
+                            '偷拍', '监控', '门事件', '换脸', '强奸', '迷奸',
+                            'AI去衣', '去衣', '私拍流出', '私密视频流出', '视频泄密')
         self.classes = [
-            {"type_id": "new", "type_name": "最近更新"},
-            {"type_id": "release", "type_name": "新作上市"},
-            {"type_id": "chinese-subtitle", "type_name": "中文字幕"},
-            {"type_id": "uncensored-leak", "type_name": "无码流出"},
-            {"type_id": "today-hot", "type_name": "今日热门"},
-            {"type_id": "actresses", "type_name": "女优"},
-            {"type_id": "genres", "type_name": "类型"},
+            ('new', '最近更新'), ('release', '新作上市'),
+            ('chinese-subtitle', '中文字幕'), ('uncensored-leak', '无码流出'),
+            ('today-hot', '今日热门'), ('weekly-hot', '本週热门'),
+            ('monthly-hot', '本月热门'), ('fc2', 'FC2'),
+            ('siro', 'SIRO'), ('luxu', 'LUXU'), ('gana', 'GANA'),
+            ('scute', 'S-CUTE'), ('ara', 'ARA'), ('heyzo', 'HEYZO'),
+            ('tokyohot', '东京热'), ('1pondo', '一本道'),
+            ('10musume', '10musume'), ('gachinco', 'Gachinco'),
+            ('xxxav', 'XXX-AV'), ('marriedslash', '人妻斩'),
+            ('naughty4610', '顽皮4610'), ('naughty0930', '顽皮0930'),
+            ('madou', '麻豆传媒'), ('twav', 'TWAV'), ('furuke', 'Furuke'),
+            ('klive', '韩国直播'), ('clive', '中国直播'),
         ]
 
-    def _get(self, path):
-        cached = type(self)._CACHE.get(path)
+    def _fetch(self, url):
+        if self.session is None:
+            return ''
+        cached = type(self)._PAGE_CACHE.get(url)
         if cached and time.time() - cached[0] < 300:
             return cached[1]
-        hosts = [self.host] + [h for h in self.hosts if h != self.host]
-        for host in hosts:
-            for sess in (self.session, self.cf_session):
-                try:
-                    r = sess.get(host + path, headers=self.headers, timeout=8,
-                                 verify=False, proxies=self.session.proxies or None)
-                    if r.status_code == 200 and "Just a moment" not in r.text[:600] and len(r.text) > 3000:
-                        self.host = host
-                        type(self)._HOST = host
-                        type(self)._CACHE[path] = (time.time(), r.text)
-                        return r.text
-                except Exception:
-                    pass
+        for attempt in range(3):
+            try:
+                r = self.session.get(url, headers=self.headers, timeout=(3, 8),
+                                     verify=False,
+                                     proxies=self.session.proxies or None)
+                r.encoding = 'utf-8'
+                if r.status_code == 200 and r.text:
+                    type(self)._PAGE_CACHE[url] = (time.time(), r.text)
+                    return r.text
+            except Exception:
+                pass
+            if attempt < 2:
                 time.sleep(0.5)
-        return ""
+        return ''
 
-    def _parse_list(self, page_html):
+    def _blocked(self, title):
+        return any(w in (title or '') for w in self.block_words)
+
+    def _cards(self, page_html):
         items = []
         seen = set()
-        card = re.compile(
-            r'href="(?:https?://[^"/]+)?(?:/dm\d+)?/cn/([a-z0-9][a-z0-9\-]*)" alt="\1"\s*>\s*<video')
-        for m in card.finditer(page_html):
-            slug = m.group(1)
-            if slug in seen:
-                continue
+        pat = re.compile(
+            r'href="(?:https?://[^"/]+)?/cn/([a-z0-9][a-z0-9\-]*)" alt="\1"\s*>'
+            r'\s*<video')
+        for m in pat.finditer(page_html):
+            code = m.group(1)
             body = page_html[m.start():m.start() + 2500]
-            pic = ""
-            pm = re.search(r'data-src="(https://[^"]+cover[^"]*)"', body)
-            if pm:
-                pic = pm.group(1)
-            title = slug.upper()
-            am = re.search(r'<img[^>]*alt="([^"]*)"', body, re.S)
-            if am and am.group(1).strip():
-                title = (slug.upper() + " " + html_lib.unescape(am.group(1)).strip())[:80]
-            dur = ""
-            dm = re.search(r"(\d+:\d{2}(?::\d{2})?)", body)
-            if dm:
-                dur = dm.group(1)
-            seen.add(slug)
-            items.append({"vod_id": slug, "vod_name": title,
-                          "vod_pic": pic, "vod_remarks": dur or slug.upper()})
-        if items:
-            return items
-        pattern = re.compile(
-            r'<a[^>]+href="(?:https?://[^"/]+)?(?:/dm\d+)?/cn/([a-z0-9][a-z0-9\-]*\d[a-z0-9\-]*)"[^>]*>(.*?)</a>',
-            re.S | re.I)
-        for slug, inner in pattern.findall(page_html):
-            if slug in seen or slug in ("new", "release", "search", "actresses", "genres", "makers"):
+            if code in seen or code in ('new', 'release', 'search'):
                 continue
-            title = ""
-            m = re.search(r'alt="([^"]+)"', inner) or re.search(r'title="([^"]+)"', inner)
-            if m:
-                title = html_lib.unescape(m.group(1)).strip()
-            if not title:
-                text = re.sub(r"<[^>]+>", " ", inner)
-                title = html_lib.unescape(re.sub(r"\s+", " ", text)).strip()
-            pic = ""
-            m = re.search(r'data-src="([^"]+)"', inner) or re.search(r'<img[^>]+src="(https?://[^"]+)"', inner)
-            if m:
-                pic = html_lib.unescape(m.group(1))
-            if not pic:
-                pic = "https://d.surrit.com/" + slug + "/cover-t.jpg"
-            seen.add(slug)
-            items.append({"vod_id": slug, "vod_name": title or slug.upper(),
-                          "vod_pic": pic, "vod_remarks": slug.upper()})
+            seen.add(code)
+            pic = re.search(r'data-src="(https://[^"]+cover[^"]*)"', body)
+            alt = re.search(r'<img[^>]*alt="([^"]*)"', body, re.S)
+            dur = re.search(r'(\d+:\d{2}(?::\d{2})?)', body)
+            title = html.unescape(alt.group(1)).strip() if alt else code
+            if self._blocked(title):
+                continue
+            items.append({
+                'vod_id': code,
+                'vod_name': (code.upper() + ' ' + title)[:80],
+                'vod_pic': pic.group(1) if pic else '',
+                'vod_remarks': dur.group(1) if dur else '',
+            })
         return items
 
-    def _pagecount(self, page_html, pg, count):
-        pages = [int(x) for x in re.findall(r"[?&]page=(\d+)", page_html)]
-        if pages:
-            return max(pages)
-        return pg + 1 if count >= 30 else pg
+    def _pagecount(self, page_html, pg):
+        pages = [int(x) for x in re.findall(r'[?&]page=(\d+)', page_html)]
+        return max(pages) if pages else pg
 
     def homeContent(self, filter):
-        return {"class": self.classes, "list": [], "filters": {}}
+        return {'class': [{'type_id': c, 'type_name': n}
+                           for c, n in self.classes],
+                'filters': {}}
 
     def homeVideoContent(self):
-        return {"list": []}
+        items = self._cards(self._fetch(self.host + '/cn/new'))
+        return {'list': items}
 
     def categoryContent(self, tid, pg, filter, extend):
-        pg = int(pg) if str(pg).isdigit() else 1
-        tid = str(tid)
-        if tid.startswith("actress:") or tid.startswith("genre:"):
-            kind, name = tid.split(":", 1)
-            base = "/cn/actresses/" if kind == "actress" else "/cn/genres/"
-            path = base + quote(name) + ("?page=" + str(pg) if pg > 1 else "")
-            page_html = self._get(path)
-            items = self._parse_list(page_html)
-            return {"page": pg, "pagecount": self._pagecount(page_html, pg, len(items)),
-                    "limit": len(items) or 30, "total": 0, "list": items}
-        if tid in ("actresses", "genres"):
-            page_html = self._get("/cn/" + tid)
-            items = []
-            seen = set()
-            kind = "actress" if tid == "actresses" else "genre"
-            for name in re.findall(r'href="(?:https?://[^"/]+)?(?:/dm\d+)?/cn/' + tid + r'/([^"/]+)"', page_html):
-                name = unquote(name)
-                if name not in seen:
-                    seen.add(name)
-                    items.append({"vod_id": kind + ":" + name, "vod_name": name,
-                                  "vod_pic": "", "vod_tag": "folder"})
-            return {"page": 1, "pagecount": pg, "limit": len(items) or 30,
-                    "total": len(items), "list": items}
-        path = "/cn/" + tid + ("?page=" + str(pg) if pg > 1 else "")
-        page_html = self._get(path)
-        items = self._parse_list(page_html)
-        return {"page": pg, "pagecount": self._pagecount(page_html, pg, len(items)),
-                "limit": len(items) or 30, "total": 0, "list": items}
+        pg = int(pg or 1)
+        url = '%s/cn/%s?page=%d' % (self.host, tid, pg)
+        page_html = self._fetch(url)
+        items = self._cards(page_html)
+        return {'page': pg, 'pagecount': self._pagecount(page_html, pg),
+                'limit': len(items), 'total': len(items), 'list': items}
 
-    def _extract_m3u8(self, page_html):
-        m = re.search(r"'m3u8(.*?)video", page_html, re.S)
-        if m:
-            parts = m.group(1).split("|")[::-1]
-            for i, part in enumerate(parts):
-                if part in ("http", "https") and len(parts) >= i + 8:
-                    return "%s://%s.%s/%s-%s-%s-%s-%s/playlist.m3u8" % tuple(parts[i:i + 8])
-        m = re.search(r"https?://[^\s\"'<>]+\.m3u8(?:\?[^\s\"'<>]*)?", page_html.replace("\\/", "/"))
-        if m:
-            return html_lib.unescape(m.group(0))
-        m = re.search(r"https?:[\\/]+surrit\.com[\\/]+([a-f0-9-]+)[\\/]+", page_html)
-        if m:
-            return "https://surrit.com/" + m.group(1) + "/playlist.m3u8"
-        return ""
+    def searchContent(self, key, quick, pg=1):
+        pg = int(pg or 1)
+        url = '%s/cn/search/%s?page=%d' % (self.host, quote(key), pg)
+        page_html = self._fetch(url)
+        items = self._cards(page_html)
+        return {'page': pg, 'pagecount': self._pagecount(page_html, pg),
+                'limit': len(items), 'total': len(items), 'list': items}
+
+    def _play_url(self, page_html):
+        m = re.search(r"'((?:[0-9a-f]+\|){4}[0-9a-f]+)\|", page_html)
+        uuid = None
+        pm = re.search(r"'((?:[^'|]+\|){5,}[^']*)'\.split\('\|'\)", page_html)
+        if pm:
+            if True:
+                parts = pm.group(1).split('|')
+                # words: m3u8|u5|u4|u3|u2|u1|domain|surrit|https|...
+                if len(parts) >= 6 and all(
+                        re.fullmatch(r'[0-9a-f]+', p) for p in parts[1:6]):
+                    uuid = '-'.join(reversed(parts[1:6]))
+                    domain = parts[7] + '.' + parts[6] if len(parts) > 7 else ''
+                    if domain and '.' in domain:
+                        return 'https://%s/%s/playlist.m3u8' % (domain, uuid)
+        m2 = re.search(r'https://[a-z0-9.\-]*surrit[a-z0-9.\-]*/'
+                       r'([0-9a-f\-]{36})/playlist\.m3u8', page_html)
+        if m2:
+            return m2.group(0)
+        if uuid:
+            return 'https://surrit.mrstcdn.store/%s/playlist.m3u8' % uuid
+        return ''
 
     def detailContent(self, ids):
-        slug = str(ids[0] if isinstance(ids, list) else ids).strip("/")
-        if slug.startswith("http"):
-            slug = slug.rstrip("/").split("/")[-1]
-        page_html = self._get("/cn/" + slug)
-        title = slug.upper()
-        m = re.search(r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', page_html)
-        if m:
-            title = html_lib.unescape(m.group(1)).strip()
-        pic = "https://d.surrit.com/" + slug + "/cover-t.jpg"
-        m = re.search(r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', page_html)
-        if m:
-            pic = html_lib.unescape(m.group(1))
-        actors = []
-        for name in re.findall(r'href="(?:https?://[^"/]+)?(?:/dm\d+)?/cn/actresses/([^"/]+)"', page_html):
-            name = unquote(name)
-            if name not in actors:
-                actors.append(name)
-        m3u8 = self._extract_m3u8(page_html)
-        vod = {"vod_id": slug, "vod_name": title, "vod_pic": pic,
-               "vod_actor": ",".join(actors[:10]), "vod_remarks": slug.upper(),
-               "vod_play_from": "MissAV",
-               "vod_play_url": "播放$" + m3u8 if m3u8 else ""}
-        return {"list": [vod] if m3u8 else []}
+        code = ids[0] if isinstance(ids, (list, tuple)) else ids
+        page_html = self._fetch('%s/cn/%s' % (self.host, code))
+        play = self._play_url(page_html)
+        title_m = re.search(r'<h1[^>]*>(.*?)</h1>', page_html, re.S)
+        title = re.sub(r'<[^>]+>', '', title_m.group(1)).strip() \
+            if title_m else code
+        pic = re.search(r'(https://[^"]+/%s/cover-n\.jpg)' % re.escape(code),
+                        page_html)
+        vod = {
+            'vod_id': code,
+            'vod_name': html.unescape(title)[:100],
+            'vod_pic': pic.group(1) if pic else '',
+            'vod_play_from': 'MissAV',
+            'vod_play_url': '播放$' + play if play else '',
+        }
+        return {'list': [vod]}
 
-    def searchContent(self, key, quick, pg="1"):
-        pg = int(pg) if str(pg).isdigit() else 1
-        path = "/cn/search/" + quote(str(key)) + ("?page=" + str(pg) if pg > 1 else "")
-        page_html = self._get(path)
-        items = self._parse_list(page_html)
-        return {"page": pg, "pagecount": self._pagecount(page_html, pg, len(items)),
-                "limit": len(items) or 30, "total": 0, "list": items}
+    def _is_media(self, url):
+        return urlparse(url).scheme in ('http', 'https') and bool(
+            re.search(r'\.(?:m3u8|mp4)(?:$|[?#])', urlparse(url).path, re.I))
 
     def _probe_media(self, url):
-        if not str(url).startswith("http"):
-            return False
+        if not self._is_media(url) or self.session is None:
+            return ''
         try:
-            r = self.session.get(url, headers={**self.headers, "Range": "bytes=0-4095"},
-                                 timeout=12, verify=False, stream=True,
-                                 proxies=self.session.proxies or None)
-            data = next(r.iter_content(4096), b"")
-            return bool(r.ok and b"#EXTM3U" in data)
+            r = self.session.get(
+                url, headers=dict(self.headers, Range='bytes=0-4095'),
+                timeout=(5, 10), verify=False, stream=True,
+                proxies=self.session.proxies or None)
+            data = next(r.iter_content(4096), b'')
+            if not r.ok:
+                return ''
+            if '.m3u8' in urlparse(r.url).path:
+                return r.url if b'#EXTM3U' in data else ''
+            ctype = r.headers.get('Content-Type', '').lower()
+            return r.url if 'video/' in ctype or b'ftyp' in data[4:12] else ''
         except Exception:
-            return False
+            return ''
 
     def playerContent(self, flag, id, vipFlags):
-        ok = self._probe_media(id)
-        return {"parse": 0 if ok else 1, "url": id, "header": json.dumps(self.headers)}
-
-
-    def localProxy(self, params):
-        return [404, "text/plain", "not found"]
+        url = id
+        if not self._is_media(url):
+            page_html = self._fetch('%s/cn/%s' % (self.host, id))
+            url = self._play_url(page_html)
+        probed = self._probe_media(url)
+        # CDN 对机房 IP 有 CF 防护，探活失败仍直给 m3u8+请求头，真机可播
+        return {'parse': 0, 'url': probed or url,
+                'header': json.dumps(self.headers)}
 
     def isVideoFormat(self, url):
-        return any(x in str(url).lower() for x in (".m3u8", ".mp4", ".ts"))
+        return self._is_media(url)
+
+    def manualVideoCheck(self):
+        return False
+
+    def localProxy(self, param):
+        return None
+
+    def destroy(self):
+        pass

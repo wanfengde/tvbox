@@ -7,6 +7,7 @@ import html
 import json
 import re
 import sys
+import time
 from urllib.parse import quote, urljoin
 
 sys.path.append('..')
@@ -14,6 +15,7 @@ from base.spider import Spider
 
 
 class Spider(Spider):
+    _PAGE_CACHE = {}
     def getName(self):
         return '黄色仓库2'
 
@@ -279,20 +281,26 @@ class Spider(Spider):
                 'header': json.dumps(self.headers)}
 
     def _fetch(self, url):
-        # session 优先且短超时快速失败；壳 fetch 无超时控制，放最后兜底
         if not url.startswith('http'):
             url = urljoin(self.host + '/', url.lstrip('/'))
-        try:
-            session = self._get_session()
-            if session is not None:
-                rsp = session.get(url, headers=self.headers, timeout=(5, 10),
-                                  verify=False,
-                                  proxies=session.proxies or None)
-                rsp.encoding = 'utf-8'
-                if rsp.text and len(rsp.text) > 500:
-                    return rsp.text
-        except Exception:
-            pass
+        cached = type(self)._PAGE_CACHE.get(url)
+        if cached and time.time() - cached[0] < 300:
+            return cached[1]
+        for attempt in range(3):
+            try:
+                session = self._get_session()
+                if session is not None:
+                    rsp = session.get(url, headers=self.headers, timeout=(3, 8),
+                                      verify=False,
+                                      proxies=session.proxies or None)
+                    rsp.encoding = 'utf-8'
+                    if rsp.text and len(rsp.text) > 500:
+                        type(self)._PAGE_CACHE[url] = (time.time(), rsp.text)
+                        return rsp.text
+            except Exception:
+                pass
+            if attempt < 2:
+                time.sleep(0.5)
         return ''
 
     @staticmethod

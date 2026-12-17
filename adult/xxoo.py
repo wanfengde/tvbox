@@ -50,9 +50,9 @@ class Spider(Spider):
         cached = type(self)._CACHE.get(path)
         if cached and time.time() - cached[0] < 300:
             return cached[1]
-        for attempt in range(2):
+        for attempt in range(3):
             try:
-                r = self.session.get(self.host + path, headers=self.headers, timeout=10,
+                r = self.session.get(self.host + path, headers=self.headers, timeout=(3, 8),
                                      proxies=self.session.proxies or None)
                 if r.status_code == 200 and len(r.text) > 3000:
                     type(self)._CACHE[path] = (time.time(), r.text)

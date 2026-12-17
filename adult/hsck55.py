@@ -5,6 +5,7 @@
 # 父分类（1/2/3/4）API 直查为空，合并其子分类列表返回。
 import json
 import re
+import time
 from urllib.parse import quote, urlparse
 
 import requests
@@ -16,6 +17,7 @@ BLOCK_WORDS = ("萝莉", "学生", "少女", "未成年", "幼女", "萝", "初�
 
 class Spider(Spider):
     _HOST_CACHE = ""
+    _API_CACHE = {}
 
     def getName(self):
         return "黄色仓库3"
@@ -64,10 +66,12 @@ class Spider(Spider):
             return self.host
         host = ""
         try:
+            # 只读重定向头拿实际域名，不下载入口首页（快且不污染 session）
             r = self.session.get(self.entry + "/", headers=self.headers,
-                                 timeout=(3, 8), allow_redirects=True,
+                                 timeout=(3, 8), allow_redirects=False,
                                  proxies=self.session.proxies or None)
-            final = urlparse(r.url)
+            loc = r.headers.get("Location", "") or r.url
+            final = urlparse(loc)
             if final.scheme and final.netloc and "55ck" not in final.netloc:
                 host = "%s://%s" % (final.scheme, final.netloc)
         except Exception:
@@ -77,9 +81,12 @@ class Spider(Spider):
         return self.host
 
     def _api(self, params):
+        cached = type(self)._API_CACHE.get(params)
+        if cached and time.time() - cached[0] < 300:
+            return cached[1]
         host = self._resolve_host()
         url = host + "/api.php/provide/vod/?" + params
-        for _ in range(2):
+        for _ in range(3):
             try:
                 r = self.session.get(url, headers=self.headers,
                                      timeout=(3, 8),
@@ -87,6 +94,7 @@ class Spider(Spider):
                 if r.status_code == 200:
                     data = r.json()
                     if isinstance(data, dict) and "list" in data:
+                        type(self)._API_CACHE[params] = (time.time(), data)
                         return data
             except Exception:
                 continue
