@@ -19,6 +19,15 @@
    "filterable": 0
   },
   {
+   "key": "XVideos",
+   "name": "XVideos",
+   "type": 3,
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/xvideos_mirror.py",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 0
+  },
+  {
    "key": "jiujiusese",
    "name": "久久瑟瑟",
    "type": 3,
