@@ -65,6 +65,35 @@ class Spider(Spider):
     def _blocked(self, title):
         return any(w in title for w in BLOCK_WORDS)
 
+    def _proxy_pic(self, pic):
+        # 图床响应头不规范（octet-stream/attachment 等）壳不显示，走 localProxy 转发改头；
+        # 路径里任意域名后的双斜杠压成单斜杠（不动 https:// 和查询串）
+        pic = (pic or "").strip()
+        m = re.match(r"^(https?://[^/?#]+)([^?#]*)(.*)$", pic, re.S)
+        if m:
+            pic = m.group(1) + re.sub(r"/+", "/", m.group(2)) + m.group(3)
+        if not pic.startswith("http"):
+            return pic
+        try:
+            proxy = self.getProxyUrl()
+        except Exception:
+            proxy = ""
+        if proxy:
+            return proxy + "&type=img&url=" + quote(pic, safe="")
+        return pic
+
+    @staticmethod
+    def _img_ctype(content):
+        if content[:3] == b"\xff\xd8\xff":
+            return "image/jpeg"
+        if content[:8] == b"\x89PNG\r\n\x1a\n":
+            return "image/png"
+        if content[:4] == b"GIF8":
+            return "image/gif"
+        if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+            return "image/webp"
+        return "image/jpeg"
+
     def _parse_list(self, page_html):
         items = []
         seen = set()
@@ -84,7 +113,7 @@ class Spider(Spider):
                 remarks = html_lib.unescape(m.group(1)).strip()
             seen.add(vid)
             items.append({"vod_id": vid, "vod_name": title,
-                          "vod_pic": pic, "vod_remarks": remarks})
+                          "vod_pic": self._proxy_pic(pic), "vod_remarks": remarks})
         return items
 
     def homeContent(self, filter):
@@ -129,7 +158,7 @@ class Spider(Spider):
                     play_urls.append("线路%d$%s" % (idx, url))
         if not play_urls:
             return {"list": []}
-        vod = {"vod_id": vid, "vod_name": title, "vod_pic": pic,
+        vod = {"vod_id": vid, "vod_name": title, "vod_pic": self._proxy_pic(pic),
                "vod_play_from": "XXOO", "vod_play_url": "#".join(play_urls)}
         return {"list": [vod]}
 
@@ -160,7 +189,23 @@ class Spider(Spider):
         return {"parse": 0 if ok else 1, "url": id, "header": json.dumps(self.headers)}
 
     def localProxy(self, params):
-        return [404, "text/plain", "not found"]
+        try:
+            if (params or {}).get("type") != "img":
+                return [404, "text/plain", "", {}]
+            url = (params or {}).get("url", "")
+            if not url.startswith("http"):
+                return [404, "text/plain", "", {}]
+            headers = {"User-Agent": self.headers.get("User-Agent", ""),
+                       "Referer": self.host + "/",
+                       "Accept": "image/avif,image/webp,image/*,*/*;q=0.8"}
+            rsp = self.session.get(url, headers=headers, timeout=(5, 15),
+                                   proxies=self.session.proxies or None)
+            content = rsp.content or b""
+            if not rsp.ok or not content:
+                return [404, "text/plain", "", {}]
+            return [200, self._img_ctype(content), content, {}]
+        except Exception:
+            return [404, "text/plain", "", {}]
 
     def isVideoFormat(self, url):
         return any(x in str(url).lower() for x in (".m3u8", ".mp4", ".ts"))
