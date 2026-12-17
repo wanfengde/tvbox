@@ -1,0 +1,223 @@
+# -*- coding: utf-8 -*-
+# MissAV - OK影视/TVBox Python 爬虫源
+# 站点 https://missav.world/cn（missav.ws/ai 被 Cloudflare 403，此镜像可达）
+# 分类 /cn/<cat>?page=<pg>  详情 /cn/<code>（packed 脚本含 uuid，拼 surrit CDN playlist.m3u8）
+# 搜索 /cn/search/<wd>?page=<pg>
+# 换域名不用改代码：配置 ext 填新域名，如 "ext": "https://新域名"
+import html
+import json
+import re
+import sys
+from urllib.parse import quote, urlparse
+
+sys.path.append('..')
+from base.spider import Spider
+
+
+class Spider(Spider):
+    def getName(self):
+        return 'MissAV'
+
+    def init(self, extend=''):
+        self.host = 'https://missav.world'
+        try:
+            ext = (extend or '').strip()
+            if ext.startswith('{'):
+                ext = json.loads(ext).get('host', '')
+            if ext.startswith('http'):
+                self.host = ext.rstrip('/')
+        except Exception:
+            pass
+        self.headers = {
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-S918B) AppleWebKit/537.36 '
+                          '(KHTML, like Gecko) Chrome/120.0.6099.230 Mobile Safari/537.36',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,'
+                      'image/avif,image/webp,*/*;q=0.8',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'Referer': self.host + '/',
+            'Origin': self.host,
+            'Upgrade-Insecure-Requests': '1',
+            'Sec-Fetch-Dest': 'document',
+            'Sec-Fetch-Mode': 'navigate',
+            'Sec-Fetch-Site': 'same-origin',
+            'Sec-Fetch-User': '?1',
+            'sec-ch-ua': '"Chromium";v="120", "Android WebView";v="120"',
+            'sec-ch-ua-mobile': '?1',
+            'sec-ch-ua-platform': '"Android"',
+        }
+        try:
+            import requests
+            self.session = requests.Session()
+            self.session.headers.update(self.headers)
+        except Exception:
+            self.session = None
+        self.block_words = ('萝莉', '幼女', '未成年', '童颜', '少女', '学生',
+                            '偷拍', '监控', '门事件', '换脸', '强奸', '迷奸',
+                            'AI去衣', '去衣', '私拍流出', '私密视频流出', '视频泄密')
+        self.classes = [
+            ('new', '最近更新'), ('release', '新作上市'),
+            ('chinese-subtitle', '中文字幕'), ('uncensored-leak', '无码流出'),
+            ('today-hot', '今日热门'), ('weekly-hot', '本週热门'),
+            ('monthly-hot', '本月热门'), ('fc2', 'FC2'),
+            ('siro', 'SIRO'), ('luxu', 'LUXU'), ('gana', 'GANA'),
+            ('scute', 'S-CUTE'), ('ara', 'ARA'), ('heyzo', 'HEYZO'),
+            ('tokyohot', '东京热'), ('1pondo', '一本道'),
+            ('10musume', '10musume'), ('gachinco', 'Gachinco'),
+            ('xxxav', 'XXX-AV'), ('marriedslash', '人妻斩'),
+            ('naughty4610', '顽皮4610'), ('naughty0930', '顽皮0930'),
+            ('madou', '麻豆传媒'), ('twav', 'TWAV'), ('furuke', 'Furuke'),
+            ('klive', '韩国直播'), ('clive', '中国直播'),
+        ]
+
+    def _fetch(self, url):
+        if self.session is None:
+            return ''
+        try:
+            r = self.session.get(url, headers=self.headers, timeout=(3, 6),
+                                 verify=False,
+                                 proxies=self.session.proxies or None)
+            r.encoding = 'utf-8'
+            return r.text if r.status_code == 200 else ''
+        except Exception:
+            return ''
+
+    def _blocked(self, title):
+        return any(w in (title or '') for w in self.block_words)
+
+    def _cards(self, page_html):
+        items = []
+        seen = set()
+        pat = re.compile(
+            r'href="(?:https?://[^"/]+)?/cn/([a-z0-9][a-z0-9\-]*)" alt="\1"\s*>'
+            r'\s*<video')
+        for m in pat.finditer(page_html):
+            code = m.group(1)
+            body = page_html[m.start():m.start() + 2500]
+            if code in seen or code in ('new', 'release', 'search'):
+                continue
+            seen.add(code)
+            pic = re.search(r'data-src="(https://[^"]+cover[^"]*)"', body)
+            alt = re.search(r'<img[^>]*alt="([^"]*)"', body, re.S)
+            dur = re.search(r'(\d+:\d{2}(?::\d{2})?)', body)
+            title = html.unescape(alt.group(1)).strip() if alt else code
+            if self._blocked(title):
+                continue
+            items.append({
+                'vod_id': code,
+                'vod_name': (code.upper() + ' ' + title)[:80],
+                'vod_pic': pic.group(1) if pic else '',
+                'vod_remarks': dur.group(1) if dur else '',
+            })
+        return items
+
+    def _pagecount(self, page_html, pg):
+        pages = [int(x) for x in re.findall(r'[?&]page=(\d+)', page_html)]
+        return max(pages) if pages else pg
+
+    def homeContent(self, filter):
+        return {'class': [{'type_id': c, 'type_name': n}
+                           for c, n in self.classes],
+                'filters': {}}
+
+    def homeVideoContent(self):
+        return {'list': []}
+
+    def categoryContent(self, tid, pg, filter, extend):
+        pg = int(pg or 1)
+        url = '%s/cn/%s?page=%d' % (self.host, tid, pg)
+        page_html = self._fetch(url)
+        items = self._cards(page_html)
+        return {'page': pg, 'pagecount': self._pagecount(page_html, pg),
+                'limit': len(items), 'total': len(items), 'list': items}
+
+    def searchContent(self, key, quick, pg=1):
+        pg = int(pg or 1)
+        url = '%s/cn/search/%s?page=%d' % (self.host, quote(key), pg)
+        page_html = self._fetch(url)
+        items = self._cards(page_html)
+        return {'page': pg, 'pagecount': self._pagecount(page_html, pg),
+                'limit': len(items), 'total': len(items), 'list': items}
+
+    def _play_url(self, page_html):
+        m = re.search(r"'((?:[0-9a-f]+\|){4}[0-9a-f]+)\|", page_html)
+        uuid = None
+        pm = re.search(r"'((?:[^'|]+\|){5,}[^']*)'\.split\('\|'\)", page_html)
+        if pm:
+            if True:
+                parts = pm.group(1).split('|')
+                # words: m3u8|u5|u4|u3|u2|u1|domain|surrit|https|...
+                if len(parts) >= 6 and all(
+                        re.fullmatch(r'[0-9a-f]+', p) for p in parts[1:6]):
+                    uuid = '-'.join(reversed(parts[1:6]))
+                    domain = parts[7] + '.' + parts[6] if len(parts) > 7 else ''
+                    if domain and '.' in domain:
+                        return 'https://%s/%s/playlist.m3u8' % (domain, uuid)
+        m2 = re.search(r'https://[a-z0-9.\-]*surrit[a-z0-9.\-]*/'
+                       r'([0-9a-f\-]{36})/playlist\.m3u8', page_html)
+        if m2:
+            return m2.group(0)
+        if uuid:
+            return 'https://surrit.mrstcdn.store/%s/playlist.m3u8' % uuid
+        return ''
+
+    def detailContent(self, ids):
+        code = ids[0] if isinstance(ids, (list, tuple)) else ids
+        page_html = self._fetch('%s/cn/%s' % (self.host, code))
+        play = self._play_url(page_html)
+        title_m = re.search(r'<h1[^>]*>(.*?)</h1>', page_html, re.S)
+        title = re.sub(r'<[^>]+>', '', title_m.group(1)).strip() \
+            if title_m else code
+        pic = re.search(r'(https://[^"]+/%s/cover-n\.jpg)' % re.escape(code),
+                        page_html)
+        vod = {
+            'vod_id': code,
+            'vod_name': html.unescape(title)[:100],
+            'vod_pic': pic.group(1) if pic else '',
+            'vod_play_from': 'MissAV',
+            'vod_play_url': '播放$' + play if play else '',
+        }
+        return {'list': [vod]}
+
+    def _is_media(self, url):
+        return urlparse(url).scheme in ('http', 'https') and bool(
+            re.search(r'\.(?:m3u8|mp4)(?:$|[?#])', urlparse(url).path, re.I))
+
+    def _probe_media(self, url):
+        if not self._is_media(url) or self.session is None:
+            return ''
+        try:
+            r = self.session.get(
+                url, headers=dict(self.headers, Range='bytes=0-4095'),
+                timeout=(3, 6), verify=False, stream=True,
+                proxies=self.session.proxies or None)
+            data = next(r.iter_content(4096), b'')
+            if not r.ok:
+                return ''
+            if '.m3u8' in urlparse(r.url).path:
+                return r.url if b'#EXTM3U' in data else ''
+            ctype = r.headers.get('Content-Type', '').lower()
+            return r.url if 'video/' in ctype or b'ftyp' in data[4:12] else ''
+        except Exception:
+            return ''
+
+    def playerContent(self, flag, id, vipFlags):
+        url = id
+        if not self._is_media(url):
+            page_html = self._fetch('%s/cn/%s' % (self.host, id))
+            url = self._play_url(page_html)
+        probed = self._probe_media(url)
+        # CDN 对机房 IP 有 CF 防护，探活失败仍直给 m3u8+请求头，真机可播
+        return {'parse': 0, 'url': probed or url,
+                'header': json.dumps(self.headers)}
+
+    def isVideoFormat(self, url):
+        return self._is_media(url)
+
+    def manualVideoCheck(self):
+        return False
+
+    def localProxy(self, param):
+        return None
+
+    def destroy(self):
+        pass

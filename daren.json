@@ -4,7 +4,7 @@
    "key": "MissAV",
    "name": "MissAV",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@7e735554a08166aa402f153d424613691951cfac/py_missav.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/missav_fast.py",
    "searchable": 1,
    "quickSearch": 1,
    "filterable": 0
@@ -13,7 +13,7 @@
    "key": "XVideos",
    "name": "XVideos",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/xvideos.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/xvideos2.py",
    "searchable": 1,
    "quickSearch": 1,
    "filterable": 0
