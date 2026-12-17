@@ -355,3 +355,406 @@ class Spider(BaseSpider):
 
 # --- System Signature ---
 #‍​​‌‌​​‌​​​‌‌​​​​​​‌‌​​​‌​​‌‌​​​​​​‌‌​‌‌​​​‌‌​​‌‌​​‌‌​​​‌​​‌‌​‌​​​​‌‌​​‌‌​​‌‌‌​​‌‍
+
+# ===== 兼容垫片（2026-12-18）：壳不提供 self.net/proxyUrl/lxml 时用 requests 兜底，内容逻辑不动 =====
+try:
+    import time as _compat_time
+    import json as _compat_json
+    import re as _compat_re
+    from concurrent.futures import ThreadPoolExecutor as _CompatPool
+
+    class _CompatSession(object):
+        def __init__(self, net):
+            self._net = net
+            self._cookies = {}
+
+        def req(self, url, options=None):
+            opts = dict(options or {})
+            opts["_session_cookies"] = self._cookies
+            resp = self._net.req(url, opts)
+            try:
+                for k, v in (resp.get("_cookies") or {}).items():
+                    self._cookies[k] = v
+            except Exception:
+                pass
+            return resp
+
+        def close(self):
+            self._cookies = {}
+
+    class _CompatNet(object):
+        _cache = {}
+
+        def __init__(self):
+            self._session = None
+            self._cookies = {}
+
+        def _do(self, url, options):
+            import requests as _rq
+            opts = dict(options or {})
+            headers = dict(opts.get("headers") or {})
+            timeout_ms = opts.get("timeout") or 8000
+            try:
+                timeout = max(1.0, float(timeout_ms) / 1000.0)
+            except Exception:
+                timeout = 8.0
+            method = str(opts.get("method") or "GET").upper()
+            data = opts.get("data", opts.get("body"))
+            if data is None and method != "GET":
+                data = opts.get("json")
+            params = opts.get("params")
+            cookies = dict(self._cookies)
+            cookies.update(opts.get("_session_cookies") or {})
+            if isinstance(opts.get("cookie"), dict):
+                cookies.update(opts["cookie"])
+            kwargs = {"headers": headers, "timeout": (3, timeout),
+                      "verify": False, "allow_redirects": opts.get("redirect", True) is not False}
+            if params:
+                kwargs["params"] = params
+            if cookies:
+                kwargs["cookies"] = cookies
+            if data is not None:
+                if opts.get("postType") == "json" or isinstance(data, (dict, list)):
+                    kwargs["json"] = data
+                else:
+                    kwargs["data"] = data
+            sess = _rq.Session()
+            try:
+                sess.proxies = {}
+            except Exception:
+                pass
+            r = sess.request(method, url, **kwargs)
+            try:
+                for c in r.cookies:
+                    self._cookies[c.name] = c.value
+            except Exception:
+                pass
+            hdrs = dict(r.headers)
+            raw = r.content or b""
+            if opts.get("buffer"):
+                content = raw
+            else:
+                enc = opts.get("charset") or opts.get("encoding") or r.encoding or "utf-8"
+                try:
+                    content = raw.decode(enc, "replace")
+                except Exception:
+                    content = raw.decode("utf-8", "replace")
+            return {"code": r.status_code, "content": content, "error": "",
+                    "headers": hdrs, "url": r.url,
+                    "_cookies": dict(self._cookies)}
+
+        def req(self, url, options=None):
+            try:
+                return self._do(url, options)
+            except Exception as e:
+                return {"code": 0, "content": b"" if (options or {}).get("buffer") else "",
+                        "error": str(e), "headers": {}, "url": url, "_cookies": {}}
+
+        def json(self, url, options=None):
+            resp = self.req(url, options)
+            content = resp.get("content")
+            if isinstance(content, bytes):
+                content = content.decode("utf-8", "replace")
+            return _compat_json.loads(content)
+
+        def cached(self, key, options, fn):
+            ttl_ms = (options or {}).get("ttl") or 300000
+            now = _compat_time.time()
+            hit = _CompatNet._cache.get(key)
+            if hit and now - hit[0] < float(ttl_ms) / 1000.0:
+                return hit[1]
+            val = fn()
+            _CompatNet._cache[key] = (now, val)
+            return val
+
+        def peek(self, key):
+            hit = _CompatNet._cache.get(key)
+            return hit[1] if hit else None
+
+        def clearCache(self, key=None):
+            if key is None:
+                _CompatNet._cache.clear()
+            else:
+                _CompatNet._cache.pop(key, None)
+
+        def sleep(self, ms):
+            try:
+                _compat_time.sleep(max(0.0, float(ms) / 1000.0))
+            except Exception:
+                pass
+
+        def batch(self, reqs, concurrency=4):
+            reqs = list(reqs or [])
+            def one(item):
+                if isinstance(item, dict):
+                    return self.req(item.get("url", ""), item.get("options"))
+                return self.req(str(item), None)
+            if not reqs:
+                return []
+            with _CompatPool(max_workers=max(1, min(int(concurrency or 4), 8))) as pool:
+                return list(pool.map(one, reqs))
+
+        def map(self, items, fn, concurrency=4):
+            items = list(items or [])
+            if not items:
+                return []
+            def one(pair):
+                i, it = pair
+                try:
+                    return fn(it, i)
+                except Exception:
+                    return None
+            with _CompatPool(max_workers=max(1, min(int(concurrency or 4), 8))) as pool:
+                return list(pool.map(one, list(enumerate(items))))
+
+        def getCookie(self, url):
+            return "; ".join("%s=%s" % kv for kv in self._cookies.items())
+
+        def session(self):
+            return _CompatSession(self)
+
+    # ---- lxml etree 兜底：html.parser 建树 + 常用 xpath 子集 ----
+    from html.parser import HTMLParser as _CompatHTMLParser
+
+    class _CompatNode(object):
+        _VOID = {"img", "br", "hr", "input", "meta", "link", "source", "area", "base", "col", "embed", "track", "wbr"}
+
+        def __init__(self, tag, attrs=None, parent=None):
+            self.tag = tag
+            self.attrib = dict(attrs or [])
+            self.parent = parent
+            self.children = []
+            self._texts = []
+            self.tail = ""
+
+        @property
+        def text(self):
+            return "".join(self._texts) if self._texts else None
+
+        def get(self, name, default=None):
+            return self.attrib.get(name, default)
+
+        def itertext(self):
+            if self._texts:
+                yield "".join(self._texts)
+            for c in self.children:
+                for t in c.itertext():
+                    yield t
+                if c.tail:
+                    yield c.tail
+
+        def _descendants(self):
+            for c in self.children:
+                yield c
+                for d in c._descendants():
+                    yield d
+
+        def xpath(self, expr):
+            return _compat_xpath(self, expr)
+
+    class _CompatTreeBuilder(_CompatHTMLParser):
+        def __init__(self):
+            _CompatHTMLParser.__init__(self, convert_charrefs=True)
+            self.root = _CompatNode("html")
+            self.stack = [self.root]
+
+        def handle_starttag(self, tag, attrs):
+            node = _CompatNode(tag, attrs, self.stack[-1])
+            self.stack[-1].children.append(node)
+            if tag not in _CompatNode._VOID:
+                self.stack.append(node)
+
+        def handle_startendtag(self, tag, attrs):
+            self.stack[-1].children.append(_CompatNode(tag, attrs, self.stack[-1]))
+
+        def handle_endtag(self, tag):
+            for i in range(len(self.stack) - 1, 0, -1):
+                if self.stack[i].tag == tag:
+                    del self.stack[i:]
+                    break
+
+        def handle_data(self, data):
+            if not data:
+                return
+            cur = self.stack[-1]
+            if cur.children:
+                cur.children[-1].tail += data
+            else:
+                cur._texts.append(data)
+
+    def _compat_pred(node, pred):
+        pred = pred.strip()
+        # or / and（顶层拆分）
+        for op in (" or ", " and "):
+            parts, depth, last = [], 0, 0
+            i = 0
+            while i < len(pred):
+                if pred[i] in "([":
+                    depth += 1
+                elif pred[i] in ")]":
+                    depth -= 1
+                elif depth == 0 and pred.startswith(op, i):
+                    parts.append(pred[last:i]); last = i + len(op); i = last; continue
+                i += 1
+            if parts:
+                parts.append(pred[last:])
+                vals = [_compat_pred(node, p) for p in parts]
+                return any(vals) if op == " or " else all(vals)
+        m = _compat_re.match(r"contains\(@([\w-]+),\s*['\"](.*?)['\"]\)$", pred)
+        if m:
+            return m.group(2) in (node.attrib.get(m.group(1)) or "")
+        m = _compat_re.match(r"starts-with\(@([\w-]+),\s*['\"](.*?)['\"]\)$", pred)
+        if m:
+            return (node.attrib.get(m.group(1)) or "").startswith(m.group(2))
+        m = _compat_re.match(r"contains\(text\(\),\s*['\"](.*?)['\"]\)$", pred)
+        if m:
+            return m.group(1) in "".join(node.itertext())
+        m = _compat_re.match(r"@([\w-]+)\s*=\s*['\"](.*?)['\"]$", pred)
+        if m:
+            return node.attrib.get(m.group(1)) == m.group(2)
+        m = _compat_re.match(r"@([\w-]+)$", pred)
+        if m:
+            return m.group(1) in node.attrib
+        if pred.startswith(".//"):
+            return len(_compat_xpath(node, pred)) > 0
+        if _compat_re.match(r"^[\w-]+$", pred):
+            return any(c.tag == pred for c in node.children)
+        return True
+
+    def _compat_xpath(context, expr):
+        expr = (expr or "").strip()
+        # following::tag[n]
+        m = _compat_re.match(r"following::([\w-]+)(?:\[(\d+)\])?$", expr)
+        if m:
+            root = context
+            while root.parent is not None:
+                root = root.parent
+            all_nodes = list(root._descendants())
+            try:
+                idx = all_nodes.index(context)
+            except ValueError:
+                idx = -1
+            found = [n for n in all_nodes[idx + 1:] if m.group(1) == "*" or n.tag == m.group(1)]
+            if m.group(2):
+                n = int(m.group(2)) - 1
+                return found[n:n + 1]
+            return found
+        # 拆步骤：// 与 /
+        steps = []
+        i = 0
+        axis = "child"
+        if expr.startswith(".//"):
+            axis = "desc"; i = 3
+        elif expr.startswith("//"):
+            axis = "desc"; i = 2
+        elif expr.startswith("./"):
+            i = 2
+        elif expr.startswith("/"):
+            i = 1
+        buf, depth = "", 0
+        while i < len(expr):
+            ch = expr[i]
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+            if ch == "/" and depth == 0:
+                steps.append((axis, buf)); buf = ""
+                if expr.startswith("//", i):
+                    axis = "desc"; i += 2
+                else:
+                    axis = "child"; i += 1
+                continue
+            buf += ch; i += 1
+        if buf:
+            steps.append((axis, buf))
+        current = [context]
+        for axis, step in steps:
+            step = step.strip()
+            if not step:
+                continue
+            m = _compat_re.match(r"^([\w*-]+)((?:\[.*\])?)$", step, _compat_re.S)
+            if not m:
+                return []
+            tag, preds_raw = m.group(1), m.group(2)
+            preds = _compat_re.findall(r"\[([^\]]*)\]", preds_raw)
+            nxt = []
+            for node in current:
+                cands = list(node._descendants()) if axis == "desc" else list(node.children)
+                for c in cands:
+                    if tag != "*" and c.tag != tag:
+                        continue
+                    if all(_compat_pred(c, p) for p in preds if not p.strip().isdigit()):
+                        nxt.append(c)
+            # 位置谓词 [n]
+            for p in preds:
+                if p.strip().isdigit():
+                    n = int(p.strip()) - 1
+                    nxt = nxt[n:n + 1]
+            current = nxt
+        return current
+
+    class _CompatEtree(object):
+        @staticmethod
+        def HTML(text):
+            if isinstance(text, bytes):
+                text = text.decode("utf-8", "replace")
+            parser = _CompatTreeBuilder()
+            try:
+                parser.feed(text or "")
+                parser.close()
+            except Exception:
+                pass
+            return parser.root
+
+    def _compat_install(spider):
+        try:
+            if getattr(spider, "net", None) is None:
+                spider.net = _CompatNet()
+        except Exception:
+            pass
+        try:
+            if not callable(getattr(spider, "proxyUrl", None)):
+                def _proxy_url(param, _s=spider):
+                    try:
+                        url = param.get("url", "") if isinstance(param, dict) else str(param)
+                        typ = param.get("type", "img") if isinstance(param, dict) else "img"
+                        getter = getattr(_s, "getProxyUrl", None)
+                        if callable(getter):
+                            base = getter()
+                            if base:
+                                from urllib.parse import quote as _q
+                                sep = "&" if "?" in base else "?"
+                                return base + sep + "type=" + str(typ) + "&url=" + _q(str(url), safe="")
+                        return url
+                    except Exception:
+                        return param.get("url", "") if isinstance(param, dict) else str(param)
+                spider.proxyUrl = _proxy_url
+        except Exception:
+            pass
+
+    if globals().get("etree", True) is None:
+        etree = _CompatEtree
+
+    _compat_orig_init = Spider.__init__ if "__init__" in Spider.__dict__ else None
+    _compat_orig_spider_init = Spider.init if "init" in Spider.__dict__ else None
+
+    def _compat_wrapped_init(self, *args, **kwargs):
+        _compat_install(self)
+        if _compat_orig_init is not None:
+            _compat_orig_init(self, *args, **kwargs)
+        _compat_install(self)
+
+    def _compat_wrapped_spider_init(self, *args, **kwargs):
+        _compat_install(self)
+        result = None
+        if _compat_orig_spider_init is not None:
+            result = _compat_orig_spider_init(self, *args, **kwargs)
+        _compat_install(self)
+        return result
+
+    Spider.__init__ = _compat_wrapped_init
+    Spider.init = _compat_wrapped_spider_init
+except Exception:
+    pass
+# ===== 兼容垫片结束 =====
