@@ -4,7 +4,7 @@
    "key": "MissAV",
    "name": "MissAV",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/missav2.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/missav3.py",
    "searchable": 1,
    "quickSearch": 1,
    "filterable": 0
