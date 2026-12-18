@@ -49,15 +49,26 @@ class Spider(Spider):
             self.session = None
         # 不收录的分类：涉及未成年暗示 / 偷拍 / 换脸 / 泄露类
         self.block_type_ids = {'57', '58', '72', '73', '517'}
-        self.block_words = ('萝莉', '幼女', '未成年', '偷拍', '换脸', '童颜')
+        self.block_words = ('萝莉', '童颜', '少女', '学生', '幼女', '未成年', '强奸', '偷拍', '换脸', '监控', '门事件', '去衣', '泄露', '流出', '人兽')
         self.fallback_classes = [
-            ('63', 'AI短剧'), ('45', '视频一区'), ('49', '国产精品'),
-            ('50', '日本无码'), ('52', '中文字幕'), ('53', '欧美极品'),
-            ('54', '动漫精品'), ('51', '精品日韩'), ('46', '视频二区'),
-            ('64', '网红主播'), ('62', '三级伦理'), ('59', '女优明星'),
+            ('45', '视频一区'), ('63', 'AI短剧'), ('49', '国产精品'),
+            ('50', '日本无码'), ('53', '欧美极品'), ('52', '中文字幕'),
+            ('54', '动漫精品'), ('55', '淫欲痴女'), ('51', '精品日韩'),
+            ('46', '视频二区'), ('61', '性感人妻'), ('64', '网红主播'),
+            ('62', '三级伦理'), ('56', 'SM变态'), ('59', '女优明星'),
             ('47', '视频三区'), ('66', '国产自拍'), ('68', '剧情解说'),
-            ('69', '制服诱惑'), ('202', '麻豆传媒'), ('205', '天美传媒'),
-            ('206', '果冻传媒'), ('208', '蜜桃传媒'), ('223', '星空传媒'),
+            ('71', '网曝黑料'), ('70', '同性世界'), ('69', '制服诱惑'),
+            ('67', '网曝吃瓜'), ('202', '麻豆传媒'), ('205', '天美传媒'),
+            ('206', '果冻传媒'), ('207', '91制片厂'), ('208', '蜜桃传媒'),
+            ('209', '精东影业'), ('210', '皇家华人'), ('223', '星空传媒'),
+            ('401', '夢乃愛華'), ('402', '波多野结衣'), ('404', '河北彩花'),
+            ('409', '桃乃木香奈'), ('412', '相澤南'), ('414', 'Miru'),
+            ('419', '木下日葵'), ('429', '明里紬'), ('301', '200GANA'),
+            ('302', '300MIUM'), ('308', '300MAAN'), ('309', '300NTK'),
+            ('313', '336KNB'), ('329', 'AARM'), ('345', 'DVAJ'),
+            ('326', 'MUDR'), ('501', '91沈先生'), ('502', '文轩探花'),
+            ('503', '千人斩'), ('509', '李寻欢探花'), ('513', '酒店'),
+            ('514', '小宝寻花'), ('515', '午夜寻花'), ('516', '91系列'),
         ]
 
     # ---------- 基础 ----------
@@ -497,149 +508,6 @@ try:
 except Exception:
     pass
 
-
-# ---- v4: 单请求锁定胜出域名 + 路径缓存去重 + 分类结果长缓存 ----
-# 真因: v3竞速层与各源原顺序试域名叠加成请求风暴(单分类最多几十请求),
-# 竞速忽略请求域名永远先打首选域名,WAF/checkpoint页(len>500)被误判成功,
-# 8秒deadline线程被放弃后仍在后台下载大页面抢带宽,胜出域名从不锁定。
-# 前几项有缓存能开,后面分类在风暴+限流+带宽竞争下逐个超时。
-# 修法: 无竞速无废弃线程;同路径30分钟缓存去重(外层循环不再放大);
-# 只打锁定胜出域名,失败才顺序换下一个(最多3个,总封顶9秒);
-# 内容校验剔除WAF页;分类结果非空长缓存;同源请求串行防并发风暴。
-import threading as _v4th
-import time as _v4time
-try:
-    import requests as _v4rq
-except Exception:
-    _v4rq = None
-Spider._V4_LOCK = _v4th.RLock()
-Spider._V4_CACHE = {}
-Spider._V4_FAIL = {}
-Spider._V4_RESULT = {}
-Spider._V4_GOOD = ''
-Spider._V4_BADHOST = {}
-
-def _v4_hosts(self):
-    hs = getattr(self, 'hosts', None) or getattr(self, 'HOSTS', None) or getattr(self, 'fallbacks', None) or []
-    hs = [str(h).rstrip('/') for h in hs if h]
-    h = getattr(self, 'host', '')
-    if h and str(h).rstrip('/') not in hs:
-        hs.append(str(h).rstrip('/'))
-    return hs
-
-def _v4_valid(r):
-    try:
-        if r is None or r.status_code != 200:
-            return False
-        c = r.content or b''
-        if len(c) < 500:
-            return False
-        low = c[:4000].lower()
-        for w in (b'checkpoint', b'just a moment', b'cf-challenge', b'verify you are human'):
-            if w in low:
-                return False
-        return True
-    except Exception:
-        return False
-
-def _v4_clone(cached):
-    r = _v4rq.Response()
-    r.status_code, r._content, r.url = cached[1], cached[2], cached[3]
-    r.headers.update(cached[4]); r.encoding = cached[5] or 'utf-8'
-    return r
-
-def _v4_get(self, sess, orig_get, url, kwargs):
-    m = re.match(r'^(https?://[^/]+)(/.*)?$', str(url), re.S)
-    hosts = _v4_hosts(self)
-    if not m or _v4rq is None or kwargs.get('stream') or m.group(1) not in hosts:
-        kw = dict(kwargs); kw.setdefault('timeout', (3, 8))
-        return orig_get(url, **kw)
-    path = m.group(2) or '/'
-    with Spider._V4_LOCK:
-        hit = Spider._V4_CACHE.get(path)
-        if hit and _v4time.time() - hit[0] < 1800:
-            return _v4_clone(hit)
-        if _v4time.time() - Spider._V4_FAIL.get(path, 0) < 20:
-            raise Exception('v4 recent fail cached')
-        good = Spider._V4_GOOD
-        order = ([good] if good in hosts else []) + [h for h in hosts if h != good]
-        headers0 = dict(kwargs.get('headers') or {})
-        deadline = _v4time.time() + 7
-        last_exc, last_r = None, None
-        order = [h for h in order if _v4time.time() - Spider._V4_BADHOST.get(h, 0) > 60] or order[:1]
-        for host in order[:3]:
-            left = deadline - _v4time.time()
-            if left < 1.5:
-                break
-            try:
-                hd = dict(headers0)
-                if 'Referer' in hd: hd['Referer'] = host + '/'
-                if 'Origin' in hd: hd['Origin'] = host
-                kw = dict(kwargs); kw['headers'] = hd
-                kw['timeout'] = (3, max(2, min(7, left - 1)))
-                r = orig_get(host + path, **kw)
-                if _v4_valid(r):
-                    Spider._V4_GOOD = host
-                    try:
-                        Spider._V4_CACHE[path] = (_v4time.time(), r.status_code, r.content, r.url, dict(r.headers), r.encoding)
-                    except Exception:
-                        pass
-                    return r
-                last_r = r
-                Spider._V4_BADHOST[host] = _v4time.time()
-            except Exception as e:
-                last_exc = e
-                Spider._V4_BADHOST[host] = _v4time.time()
-        Spider._V4_FAIL[path] = _v4time.time()
-        if last_r is not None:
-            return last_r
-        raise last_exc or Exception('v4 all hosts failed')
-
-def _v4_wrap_session(self, sess):
-    try:
-        if sess and not getattr(sess, '_v4_wrapped', False):
-            orig_get = sess.get
-            def get(url, **kwargs):
-                return _v4_get(self, sess, orig_get, url, kwargs)
-            sess.get = get
-            sess._v4_wrapped = True
-    except Exception:
-        pass
-    return sess
-
-_v4_orig_init = Spider.init
-def _v4_init(self, extend=''):
-    try:
-        r = _v4_orig_init(self, extend)
-    except TypeError:
-        r = _v4_orig_init(self)
-    _v4_wrap_session(self, getattr(self, 'session', None))
-    return r
-Spider.init = _v4_init
-
-for _v4_mname in ('_sess', '_get_session'):
-    if hasattr(Spider, _v4_mname):
-        _v4_orig_m = getattr(Spider, _v4_mname)
-        def _v4_make(orig):
-            def wrapped(self, *a, **k):
-                return _v4_wrap_session(self, orig(self, *a, **k))
-            return wrapped
-        setattr(Spider, _v4_mname, _v4_make(_v4_orig_m))
-
-def _v4_cached_category(orig):
-    def wrapped(self, tid, pg=1, *a, **k):
-        key = (str(tid), str(pg))
-        hit = Spider._V4_RESULT.get(key)
-        if hit and _v4time.time() - hit[0] < 1800:
-            return hit[1]
-        r = orig(self, tid, pg, *a, **k)
-        if isinstance(r, dict) and r.get('list'):
-            if len(r['list']) > 30:
-                r = dict(r); r['list'] = r['list'][:30]
-            Spider._V4_RESULT[key] = (_v4time.time(), r)
-        return r
-    return wrapped
-Spider.categoryContent = _v4_cached_category(Spider.categoryContent)
 
 # ---- v5 OK影视(FongMi)封面适配: 直连真图,Glide按魔数识别,不走localProxy ----
 def _v5_direct_pic(self, pic):

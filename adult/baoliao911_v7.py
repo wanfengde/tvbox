@@ -136,12 +136,12 @@ class Spider(Spider):
     _GOOD = ''
     IMG_KEY = b'f5d965df75336270'
     IMG_IV = b'97b60394abc2fbe1'
-    HOSTS = ['https://a1.deczifry.cc', 'https://uy.wbntinmk.cc', 'https://blw66.com']
-    CLASSES = [('jrgb', '今日大瓜'), ('mrds', '每日大赛'), ('ssdbl', '热点吃瓜'), ('fljq', '福利视频'), ('crlz', '网黄专辑'), ('bgzq', '反差爆料'), ('rmgb', '独家爆料'), ('whbl', '网红黑料'), ('mxhl', '明星吃瓜'), ('kpzj', '看片专辑'), ('sgpjs', '水果派解说')]
+    HOSTS = ['https://a1.lrfgxqvz.cc', 'https://a1.deczifry.cc', 'https://uy.wbntinmk.cc', 'https://blw66.com']
+    CLASSES = [('jrgb', '今日大瓜'), ('aidj', 'AI短剧'), ('mrds', '每日大赛'), ('ssdbl', '热点吃瓜'), ('blqw', '猎奇吃瓜'), ('hjsq', '海角社区'), ('crfys', '午夜剧场'), ('thjx', '探花经典'), ('fljq', '福利视频'), ('dmhv', '动漫天堂'), ('crlz', '网黄专辑'), ('bgzq', '反差爆料'), ('rmgb', '独家爆料'), ('whbl', '网红黑料'), ('zksr', 'SM专区'), ('slec', '影视床戏'), ('mxhl', '明星吃瓜'), ('kpzj', '看片专辑'), ('ntll', '男男女女'), ('sgpjs', '水果派解说'), ('rlph', '黑料排行'), ('mjmsjb', '世界杯黑料')]
     HOME_SLUG = 'jrgb'
     DETAIL_SUF = '/'
     REFERER = 'https://blw66.com/'
-    BLOCK = ('萝莉','幼女','未成年','童颜','少女','学生','校园','偷拍','偷窥','监控','乱伦','强奸','换脸','去衣','私拍流出','私密视频流出','视频泄密','广告','推广','点击下载','下载APP','官方入口','注册送')
+    BLOCK = ('萝莉','幼女','未成年','童颜','少女','学生','校园','偷拍','偷窥','监控','乱伦','强奸','换脸','去衣','私拍流出','私密视频流出','视频泄密','流出','泄露','人兽','门事件','广告','推广','点击下载','下载APP','官方入口','注册送')
     UA = ('Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 '
           '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36')
 
@@ -371,6 +371,8 @@ class Spider(Spider):
                 return {'list': []}
             tm = re.search(r'<title>(.*?)</title>', page, re.S)
             title = self._clean(tm.group(1)).split('|')[0].strip() if tm else ''
+            if any(w in title for w in self.BLOCK):
+                return {'list': []}
             pm = re.search(r'property="og:image"\s+content="([^"]+)"', page)
             pic = html.unescape(pm.group(1)) if pm else ''
             if not pic:
@@ -399,9 +401,16 @@ class Spider(Spider):
                  'pagecount': pg + 1 if len(items) >= 12 else pg,
                  'limit': len(items) or 12, 'total': len(items)}
 
+    @staticmethod
+    def _validate_media(url):
+        # 真直链门禁: 只放行 http(s) 的 m3u8/mp4, 不探活(秒开)
+        return bool(re.match(r'https?://[^\s]+\.(?:m3u8|mp4)(?:[?#]|$)', str(url or ''), re.I))
+
     def playerContent(self, flag, id, vipFlags=None):
         url = re.sub(r'[\s\x00-\x1f]+', '', str(id or ''))
-        url = url.replace('\\r', '').replace('\\n', '').replace('\/', '/')
+        url = url.replace('\\r', '').replace('\\n', '').replace('\\/', '/')
+        if not self._validate_media(url):
+            url = ''
         return {'parse': 0, 'playUrl': '', 'url': url,
                  'header': json.dumps({'User-Agent': self.UA, 'Referer': self.REFERER})}
 

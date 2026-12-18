@@ -58,16 +58,18 @@ class Spider(Spider):
             self.session = None
         self.block_words = ('萝莉', '幼女', '未成年', '童颜', '少女', '学生',
                             '偷拍', '监控', '门事件', '换脸', '强奸', '迷奸',
-                            'AI去衣', '去衣', '私拍流出', '私密视频流出', '视频泄密')
+                            'AI去衣', '去衣', '私拍流出', '私密视频流出', '视频泄密', '泄露', '人兽')
         self.classes = [
             ('new', '最近更新'), ('release', '新作上市'),
             ('chinese-subtitle', '中文字幕'), ('uncensored-leak', '无码流出'),
             ('today-hot', '今日热门'), ('weekly-hot', '本週热门'),
             ('monthly-hot', '本月热门'), ('fc2', 'FC2'),
             ('siro', 'SIRO'), ('luxu', 'LUXU'), ('gana', 'GANA'),
-            ('scute', 'S-CUTE'), ('ara', 'ARA'), ('heyzo', 'HEYZO'),
+            ('maan', 'PRESTIGE PREMIUM'), ('scute', 'S-CUTE'), ('ara', 'ARA'), ('heyzo', 'HEYZO'),
             ('tokyohot', '东京热'), ('1pondo', '一本道'),
-            ('10musume', '10musume'), ('gachinco', 'Gachinco'),
+            ('caribbeancom', 'Caribbeancom'), ('caribbeancompr', 'Caribbeancompr'),
+            ('10musume', '10musume'), ('pacopacomama', 'pacopacomama'),
+            ('gachinco', 'Gachinco'),
             ('xxxav', 'XXX-AV'), ('marriedslash', '人妻斩'),
             ('naughty4610', '顽皮4610'), ('naughty0930', '顽皮0930'),
             ('madou', '麻豆传媒'), ('twav', 'TWAV'), ('furuke', 'Furuke'),
@@ -88,7 +90,7 @@ class Spider(Spider):
         good = getattr(type(self), '_GOOD_HOST', '') or getattr(self, '_good_host', '')
         if good in hosts:
             hosts.remove(good); hosts.insert(0, good)
-        deadline = time.time() + 12
+        deadline = time.time() + 8
         for host in hosts:
             if time.time() > deadline:
                 break
@@ -120,12 +122,12 @@ class Spider(Spider):
         items = []
         seen = set()
         pat = re.compile(
-            r'href="(?:https?://[^"/]+)?/cn/([a-z0-9][a-z0-9\-]*)" alt="\1"\s*>'
+            r'href="(?:https?://[^"/]+)?/cn/([a-z0-9][a-z0-9\-_]*)" alt="\1"\s*>'
             r'\s*<video')
         for m in pat.finditer(page_html):
             code = m.group(1)
             body = page_html[m.start():m.start() + 2500]
-            if code in seen or code in ('new', 'release', 'search'):
+            if code in seen or code in ('new', 'release', 'search', 'vip'):
                 continue
             seen.add(code)
             pic = re.search(r'data-src="(https://[^"]+cover[^"]*)"', body)

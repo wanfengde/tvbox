@@ -136,12 +136,12 @@ class Spider(Spider):
     _GOOD = ''
     IMG_KEY = b'f5d965df75336270'
     IMG_IV = b'97b60394abc2fbe1'
-    HOSTS = ['https://a1.jbkjahkk.cc', 'https://b2.jbkjahkk.cc', 'https://og4mb.jbkjahkk.cc', 'https://heiliao.com']
+    HOSTS = ['https://a1.bgvehsqq.cc', 'https://a1.jbkjahkk.cc', 'https://heiliao.com', 'https://b2.jbkjahkk.cc']
     CLASSES = [('hlcg', '最新黑料'), ('jrrs', '今日热瓜'), ('jqrm', '热门黑料'), ('lsdg', '经典黑料'), ('whhl', '网红黑料'), ('mxcw', '明星丑闻'), ('djbl', '独家爆料'), ('fczq', '反差专区'), ('thzq', '探花专区'), ('whhj', '网黄合集'), ('yqby', '有求必应'), ('ysdj', '成人短剧'), ('ycsq', '原创社区'), ('ttsq', '推特社区'), ('shxw', '社会新闻'), ('gchl', '官场爆料'), ('qqqw', '全球奇闻'), ('hlbg', '黑料爆改'), ('syzy', '深夜综艺'), ('mrrb', '日榜黑料'), ('zbjx', '周榜精选'), ('ybrg', '月榜热瓜')]
     HOME_SLUG = 'hlcg'
     DETAIL_SUF = '/'
     REFERER = 'https://heiliao.com/'
-    BLOCK = ('萝莉','幼女','未成年','童颜','少女','学生','校园','偷拍','偷窥','监控','乱伦','强奸','换脸','去衣','私拍流出','私密视频流出','视频泄密','广告','推广','点击下载','下载APP','官方入口','注册送')
+    BLOCK = ('萝莉','幼女','未成年','童颜','少女','学生','校园','偷拍','偷窥','监控','乱伦','强奸','换脸','去衣','私拍流出','私密视频流出','视频泄密','流出','泄露','人兽','门事件','回家地址','我要爆料','赚钱福利','加入我们','使用帮助','了解黑料网','广告','推广','点击下载','下载APP','官方入口','注册送')
     UA = ('Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 '
           '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36')
 
@@ -224,12 +224,22 @@ class Spider(Spider):
 
     def _parse_list(self, page):
         items, seen = [], set()
-        pat = re.compile(r'href="(?:https?://[^"]*)?/archives/(\d+)/"[\s\S]{0,1200}?'
-                         r'z-image-loader-url="([^"]+)"[\s\S]{0,2500}?<h3[^>]*>([^<]+)</h3>')
-        for m in pat.finditer(page or ''):
+        # 卡片内 h3 标题在封面图之前, 旧正则会把标题串到下一条; 按卡片分段取
+        hrefs = list(re.finditer(r'href="(?:https?://[^"]*)?/archives/(\d+)/"', page or ''))
+        for i, m in enumerate(hrefs):
+            seg = page[m.start():(hrefs[i + 1].start() if i + 1 < len(hrefs) else m.start() + 2500)]
+            tm = re.search(r'<h3[^>]*>([^<]+)</h3>', seg)
+            pm = re.search(r'z-image-loader-url="([^"]+)"', seg)
+            if not tm and 'result-title' in seg:  # 搜索页 result-thumb/result-title 结构
+                tm = re.search(r'class="result-title"[^>]*>(?:<[^>]+>)*([^<]+)<', seg) or \
+                    re.search(r'<img[^>]+alt="([^"]+)"', seg)
+                if not pm:
+                    pm = re.search(r'<img[^>]+src="(https?://[^"]+)"', seg)
+            if not tm:
+                continue
             vid = m.group(1)
-            pic = html.unescape(m.group(2) or '')
-            title = self._clean(m.group(3))
+            pic = html.unescape(pm.group(1)) if pm else ''
+            title = self._clean(tm.group(1))
             if vid in seen or not title or any(w in title for w in self.BLOCK):
                 continue
             seen.add(vid)
@@ -377,6 +387,8 @@ class Spider(Spider):
                 return {'list': []}
             tm = re.search(r'<title>(.*?)</title>', page, re.S)
             title = self._clean(tm.group(1)).split('|')[0].strip() if tm else ''
+            if any(w in title for w in self.BLOCK):
+                return {'list': []}
             pm = re.search(r'property="og:image"\s+content="([^"]+)"', page)
             pic = html.unescape(pm.group(1)) if pm else ''
             if not pic:
@@ -398,16 +410,23 @@ class Spider(Spider):
     def searchContent(self, key, quick=False, pg=1):
         pg = self._pg(pg)
         try:
-            items = self._parse_list(self._fetch('/index/search?keyword=%s&page=%s' % (quote(str(key or '')), pg)))
+            items = self._parse_list(self._fetch('/search/%s/%s' % (quote(str(key or '')), '' if pg == 1 else '%s/' % pg)))
         except Exception:
             items = []
         return {'list': items, 'page': pg,
                  'pagecount': pg + 1 if len(items) >= 12 else pg,
                  'limit': len(items) or 12, 'total': len(items)}
 
+    @staticmethod
+    def _validate_media(url):
+        # 真直链门禁: 只放行 http(s) 的 m3u8/mp4, 不探活(秒开)
+        return bool(re.match(r'https?://[^\s]+\.(?:m3u8|mp4)(?:[?#]|$)', str(url or ''), re.I))
+
     def playerContent(self, flag, id, vipFlags=None):
         url = re.sub(r'[\s\x00-\x1f]+', '', str(id or ''))
-        url = url.replace('\\r', '').replace('\\n', '').replace('\/', '/')
+        url = url.replace('\\r', '').replace('\\n', '').replace('\\/', '/')
+        if not self._validate_media(url):
+            url = ''
         return {'parse': 0, 'playUrl': '', 'url': url,
                  'header': json.dumps({'User-Agent': self.UA, 'Referer': self.REFERER})}
 

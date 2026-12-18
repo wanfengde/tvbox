@@ -1,33 +1,48 @@
 # -*- coding: utf-8 -*-
-# 奥斯卡 MacCMS py包装: type1的ac=list无封面,改videolist带vod_pic适配OK影视
-import json, re, time
+# 奥斯卡 MacCMS 采集API py包装: ac=videolist 带 vod_pic/vod_play_url, 适配 OK影视
+# 分类为 API 全量非底线类(底线类已剔除, 父分类 videolist 为空不显示); home 硬编码秒开
+import html, json, re, time
 import requests
 from base.spider import Spider
-BLOCK=("萝莉","学生","少女","未成年","幼女","萝","初中","高中","校服","强奸","乱伦","迷奸","偷拍")
+BLOCK=("萝莉","童颜","少女","学生","幼女","未成年","强奸","偷拍","换脸","监控","门事件","去衣","泄露","流出","人兽")
+def _s(v):
+    return "" if v is None else str(v).strip()
 class Spider(Spider):
     def getName(self): return "奥斯卡"
     def init(self, extend=""):
         self.api="https://aosikazy.com/api.php/provide/vod/"
-        self.classes=[[20, "国产视频"], [21, "中文字幕"], [22, "国产传媒"], [23, "日本有码"], [24, "日本无码"], [25, "欧美无码"], [27, "制服诱惑"], [28, "国产主播"], [29, "激情动漫"], [32, "女优明星"], [35, "网曝黑料"], [37, "伦理三级"], [38, "AV解说"], [39, "SM调教"], [41, "极品媚黑"], [42, "女同性恋"], [43, "网红头条"], [45, "人妖系列"], [46, "韩国主播"], [47, "VR视角"]]
-        self.headers={"User-Agent":"Mozilla/5.0 (Linux; Android 13) Chrome/120.0 Mobile Safari/537.36"}
+        try:
+            ext=(extend or "").strip()
+            if ext.startswith("{"):
+                ext=json.loads(ext).get("api","") or json.loads(ext).get("host","")
+            if ext.startswith("http") and "api.php" in ext:
+                self.api=ext.rstrip("/")+"/"
+        except Exception:
+            pass
+        self.classes=[[20, '国产视频'], [21, '中文字幕'], [22, '国产传媒'], [23, '日本有码'], [24, '日本无码'], [25, '欧美无码'], [27, '制服诱惑'], [28, '国产主播'], [29, '激情动漫'], [31, '抖阴视频'], [32, '女优明星'], [35, '网曝黑料'], [37, '伦理三级'], [38, 'AV解说'], [39, 'SM调教'], [41, '极品媚黑'], [42, '女同性恋'], [43, '网红头条'], [45, '人妖系列'], [46, '韩国主播'], [47, 'VR视角']]
+        self.headers={"User-Agent":"Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"}
+        self.session=requests.Session()
+        self.session.headers.update(self.headers)
         self._cache={}
     def _get(self, params):
         key=json.dumps(params,sort_keys=True)
         now=time.time()
-        if key in self._cache and now-self._cache[key][0]<300: return self._cache[key][1]
+        hit=self._cache.get(key)
+        if hit and now-hit[0]<300: return hit[1]
         try:
-            r=requests.get(self.api,params=params,headers=self.headers,timeout=(2,6),verify=False)
+            r=self.session.get(self.api,params=params,headers=self.headers,timeout=(3,8),verify=False)
             j=r.json()
+            if not isinstance(j,dict): return {}
         except Exception:
             return {}
         self._cache[key]=(now,j); return j
     def _items(self, lst):
         out=[]
         for v in lst or []:
-            name=str(v.get("vod_name") or "")
-            if any(b in name for b in BLOCK): continue
-            out.append({"vod_id":str(v.get("vod_id") or ""),"vod_name":name,
-                        "vod_pic":str(v.get("vod_pic") or ""),"vod_remarks":str(v.get("vod_remarks") or "")})
+            name=re.sub(r'\s*">\s*$',"",html.unescape(re.sub(r"<[^>]+>","",_s(v.get("vod_name")))).strip())
+            if not name or any(b in name for b in BLOCK): continue
+            out.append({"vod_id":_s(v.get("vod_id")),"vod_name":name,
+                        "vod_pic":_s(v.get("vod_pic")),"vod_remarks":_s(v.get("vod_remarks"))})
         return out
     def homeContent(self, filter):
         return {"class":[{"type_id":str(i),"type_name":c} for i,c in self.classes],"filters":{},"list":[]}
@@ -37,15 +52,13 @@ class Spider(Spider):
     def categoryContent(self, tid, pg, filter, extend):
         try: pg=max(1,int(pg))
         except Exception: pg=1
-        # tid为分类名时映射序号: 先查class列表
         t=str(tid)
         if not t.isdigit():
-            j0=self._get({"ac":"list"})
-            for c in j0.get("class") or []:
-                if c.get("type_name")==t: t=str(c.get("type_id")); break
+            for i,c in self.classes:
+                if c==t: t=str(i); break
         j=self._get({"ac":"videolist","t":t,"pg":pg})
         lst=self._items(j.get("list"))
-        return {"page":pg,"pagecount":int(j.get("pagecount") or 1),"limit":len(lst) or 30,
+        return {"page":pg,"pagecount":int(j.get("pagecount") or pg),"limit":len(lst) or 30,
                 "total":int(j.get("total") or len(lst)),"list":lst}
     def detailContent(self, ids):
         vid=ids[0] if isinstance(ids,list) and ids else str(ids)
@@ -53,21 +66,41 @@ class Spider(Spider):
         lst=j.get("list") or []
         if not lst: return {"list":[]}
         v=lst[0]
-        return {"list":[{"vod_id":str(v.get("vod_id") or vid),"vod_name":str(v.get("vod_name") or ""),
-            "vod_pic":str(v.get("vod_pic") or ""),"type_name":str(v.get("type_name") or ""),
-            "vod_content":re.sub(r"<[^>]+>","",str(v.get("vod_content") or "")),
-            "vod_play_from":str(v.get("vod_play_from") or "播放"),
-            "vod_play_url":str(v.get("vod_play_url") or "")}]}
+        return {"list":[{"vod_id":_s(v.get("vod_id")) or str(vid),
+            "vod_name":html.unescape(re.sub(r"<[^>]+>","",_s(v.get("vod_name")))).strip(),
+            "vod_pic":_s(v.get("vod_pic")),"type_name":_s(v.get("type_name")),
+            "vod_remarks":_s(v.get("vod_remarks")),
+            "vod_content":re.sub(r"<[^>]+>","",_s(v.get("vod_content"))),
+            "vod_play_from":_s(v.get("vod_play_from")) or "播放",
+            "vod_play_url":_s(v.get("vod_play_url"))}]}
     def searchContent(self, key, quick, pg="1"):
         try: pg=max(1,int(pg))
         except Exception: pg=1
         j=self._get({"ac":"videolist","wd":key,"pg":pg})
         lst=self._items(j.get("list"))
-        return {"page":pg,"pagecount":int(j.get("pagecount") or 1),"limit":len(lst) or 30,
+        return {"page":pg,"pagecount":int(j.get("pagecount") or pg),"limit":len(lst) or 30,
                 "total":int(j.get("total") or len(lst)),"list":lst}
+    def _is_media(self, url):
+        return bool(re.match(r"https?://",url or "")) and bool(re.search(r"\.(?:m3u8|mp4)(?:$|[?#])",url or "",re.I))
+    def _probe_media(self, url):
+        # 真直链门禁(实测用): m3u8 须返回 #EXTM3U, mp4 须视频响应; 播放去探活不调用
+        if not self._is_media(url): return ""
+        try:
+            rsp=self.session.get(url,headers=dict(self.headers,Range="bytes=0-4095"),
+                                 timeout=(2,3),verify=False,stream=True)
+            data=next(rsp.iter_content(4096),b"")
+            ctype=rsp.headers.get("Content-Type","").lower(); final=rsp.url; rsp.close()
+            if not rsp.ok: return ""
+            if re.search(r"\.m3u8(?:$|[?#])",final,re.I):
+                return final if b"#EXTM3U" in data else ""
+            return final if ("video/" in ctype or b"ftyp" in data[4:12]) else ""
+        except Exception:
+            return ""
     def playerContent(self, flag, id, vipFlags):
-        url=str(id or "").strip()
-        return {"parse":0,"playUrl":"","url":url,"header":{"User-Agent":self.headers["User-Agent"]}}
+        url=re.sub(r"[\s\x00-\x1f]+","",str(id or "")).replace("\\/","/")
+        # API 直链已实测为真 m3u8, parse:0 直给去探活; 非媒体地址交壳嗅探
+        return {"parse":0 if self._is_media(url) else 1,"playUrl":"","url":url,
+                "header":json.dumps(self.headers)}
     def localProxy(self, param):
         return [404,"text/plain","",{}]
 

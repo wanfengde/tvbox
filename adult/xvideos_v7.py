@@ -82,6 +82,12 @@ class Spider(Spider):
             ('Arab-159', '阿拉伯'), ('ASMR-229', 'ASMR'),
             ('AI-239', 'AI'), ('Mature-38', '成熟'),
             ('Stockings-28', '丝袜'), ('Lingerie-83', '内衣'),
+            ('Solo_and_Masturbation-33', '自慰'), ('Interracial-27', '跨种族'),
+            ('Brunette-25', '棕发'), ('Blonde-20', '金发'),
+            ('Ass-14', '臀部'), ('Big_Ass-24', '大臀'), ('Big_Cock-34', '大屌'),
+            ('Gangbang-69', '群交'), ('Squirting-56', '潮吹'),
+            ('Oiled-22', '油光'), ('Femdom-235', '女王'), ('Cuckold-237', '绿帽'),
+            ('Bi_Sexual-62', '双性'), ('bbw-51', 'BBW'), ('Gapes-167', 'Gapes'),
         ]
 
     def _fetch_one(self, host, path):
@@ -95,7 +101,7 @@ class Spider(Spider):
                 session.proxies = dict(self.session.proxies or {})
             except Exception:
                 pass
-            r = session.get(host + path, headers=headers, timeout=(2, 4),
+            r = session.get(host + path, headers=headers, timeout=(2, 3),
                             verify=False,
                             proxies=session.proxies or None)
             r.encoding = 'utf-8'
@@ -119,8 +125,8 @@ class Spider(Spider):
         hosts = list(self.hosts)
         if self._good_host in hosts:
             hosts.remove(self._good_host); hosts.insert(0, self._good_host)
-        deadline = time.time() + 7
-        for host in hosts:
+        deadline = time.time() + 6
+        for host in hosts[:3]:
             if time.time() > deadline:
                 break
             text = self._fetch_one(host, path)
@@ -229,19 +235,19 @@ class Spider(Spider):
         for name, label in (('setVideoHLS', 'HLS'), ('setVideoUrlHigh', '高清'),
                             ('setVideoUrlLow', '标清')):
             m = re.search(name + r"\('([^']+)'\)", page_html)
-            if m and m.group(1).startswith('http'):
+            if m and m.group(1).startswith('http') and m.group(1) not in [u for _, u in out]:
                 out.append((label, m.group(1)))
+        if not out:  # 新版播放器兜底: JSON-LD contentUrl 直链
+            m = re.search(r'"contentUrl":\s*"(https://[^"]+\.(?:mp4|m3u8)[^"]*)"', page_html)
+            if m:
+                out.append(('播放', html.unescape(m.group(1))))
         return out
 
     def detailContent(self, ids):
         href = ids[0] if isinstance(ids, (list, tuple)) else ids
         url = href if str(href).startswith('http') else self.host + str(href)
         page_html = self._fetch(url)
-        plays = self._play_urls(page_html)
-        if not plays:  # 偶发取到空页/限流：清缓存重取一次
-            type(self)._PAGE_CACHE.pop(urlparse(url).path, None)
-            page_html = self._fetch(url)
-            plays = self._play_urls(page_html)
+        plays = self._play_urls(page_html)  # 不重试: 重取一轮曾拖到19秒
         title_m = re.search(r'<title>([^<]+)</title>', page_html)
         title = html.unescape(title_m.group(1)).replace(' - XVIDEOS.COM', '').strip() \
             if title_m else str(href)

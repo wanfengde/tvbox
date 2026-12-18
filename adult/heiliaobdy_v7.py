@@ -810,3 +810,282 @@ for _v7_m in ('homeVideoContent','categoryContent','detailContent','searchConten
                 return r
             return wrapped
         setattr(Spider,_v7_m,_v7_make(_v7_o))
+
+
+# ---- v8 daren修复: 列表锚定标题防导航错位/分类补齐/底线词/合集子帖/player.php延迟解析/封面localProxy别名 ----
+# 播放不探活: _validate_media 只做直链格式门禁(m3u8/mp4), 真直链在交付测试中抓媒体头验证
+import base64 as _v8b64
+from urllib.parse import quote as _v8q, unquote as _v8uq
+_V8_SITE = '黑料不打烊'
+_V8_CLASSES_ADD = [('swdj','成人短剧'),('youxuan','优选投放'),('lydt','撸友看片'),('hlzt','黑料杂谈'),('qgzq','原创投稿'),('wyxs','性爱技巧'),('gcmw','官场秘闻'),('mrst','禁播动漫')]
+_V8_BLOCK_ADD = ('流出', '泄露', '泄密', '校园', '轮奸')
+try:
+    if hasattr(Spider, 'CLASSES'):
+        _have = {c[0] for c in Spider.CLASSES}
+        Spider.CLASSES = list(Spider.CLASSES) + [c for c in _V8_CLASSES_ADD if c[0] not in _have]
+    if hasattr(Spider, 'BLOCK'):
+        Spider.BLOCK = tuple(Spider.BLOCK) + tuple(w for w in _V8_BLOCK_ADD if w not in Spider.BLOCK)
+except Exception:
+    pass
+_v8_orig_init = Spider.init
+def _v8_init(self, extend=''):
+    r = _v8_orig_init(self, extend)
+    try:
+        ext = extend.get('host', '') if isinstance(extend, dict) else str(extend or '').strip()
+        if ext.startswith('{'):
+            ext = json.loads(ext).get('host', '')
+        ext = ext.rstrip('/')
+        if ext.startswith('http'):
+            if hasattr(self, 'hosts'):
+                self.hosts = [ext] + [h for h in self.hosts if h != ext]
+            if hasattr(self, 'HOSTS'):
+                self.HOSTS = [ext] + [h for h in self.HOSTS if h != ext]
+            self.host = ext
+            if hasattr(self, '_locked'):
+                self._locked = None
+        if hasattr(self, 'classes'):
+            have = {c[0] for c in self.classes}
+            self.classes = list(self.classes) + [c for c in _V8_CLASSES_ADD if c[0] not in have]
+        if hasattr(self, 'block_words'):
+            self.block_words = tuple(self.block_words) + tuple(w for w in _V8_BLOCK_ADD if w not in self.block_words)
+    except Exception:
+        pass
+    return r
+Spider.init = _v8_init
+
+def _v8_blocked(self, title):
+    words = getattr(self, 'BLOCK', None) or getattr(self, 'block_words', ()) or ()
+    return any(w in (title or '') for w in words)
+def _v8_parse_list(self, page):
+    items, seen = [], set()
+    for m in re.finditer(r'post-card-(?:bottom-)?title"[^>]*>(?:\s*<p[^>]*>)?\s*([^<]+)<', page or ''):
+        title = html.unescape(m.group(1)).strip()
+        win = (page or '')[max(0, m.start() - 4000):m.start()]
+        ids = re.findall(r'href="(?:https?://[^"]*)?/archives/(\d+)(?:\.html|/)"', win)
+        if not ids or not title or _v8_blocked(self, title):
+            continue
+        vid = ids[-1]
+        if vid in seen:
+            continue
+        pics = re.findall(r'(?:[xz]-(?:bg|image)-loader-url="([^"]+)"|loadBannerDirect\(\'([^\']+)\'|data-xkrkllgl="([^"]+)")', win)
+        pic = html.unescape(next((x for x in pics[-1] if x), '')) if pics else ''
+        seen.add(vid)
+        items.append({'vod_id': vid, 'vod_name': title,
+                      'vod_pic': self._proxy_pic(pic) if pic else '', 'vod_remarks': ''})
+    if len(items) < 5:
+        for m in re.finditer(r'id="post-title-(\d+)"[^>]*>\s*([^<]+?)\s*</h2>', page or ''):
+            vid, title = m.group(1), html.unescape(m.group(2)).strip()
+            if vid in seen or not title or _v8_blocked(self, title):
+                continue
+            seg = (page or '')[m.end():m.end() + 4000]
+            pm = re.search(r'(?:data-xkrkllgl|[xz]-(?:bg|image)-loader-url)="([^"]+)"', seg)
+            pic = html.unescape(pm.group(1)) if pm else ''
+            seen.add(vid)
+            items.append({'vod_id': vid, 'vod_name': title,
+                          'vod_pic': self._proxy_pic(pic) if pic else '', 'vod_remarks': ''})
+    return items
+Spider._parse_list = _v8_parse_list
+
+def _v8_unpack(s):
+    m = re.search(r"\}\('(.*)',(\d+),(\d+),'([^']*)'\.split\('\|'\)", s or '', re.S)
+    if not m:
+        return ''
+    p, a, c, k = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4).split('|')
+    def e(n):
+        return ('' if n < a else e(n // a)) + (chr(n % a + 29) if n % a > 35 else '0123456789abcdefghijklmnopqrstuvwxyz'[n % a])
+    d = {e(i): (k[i] or e(i)) for i in range(c)}
+    return re.sub(r'\b\w+\b', lambda x: d.get(x.group(0), x.group(0)), p)
+def _v8_cfg_lines(page):
+    cfgs = []
+    for c in re.findall(r"data-config='(\{.*?\})'", page or '', re.S):
+        try:
+            cfgs.append(json.loads(html.unescape(c)))
+        except Exception:
+            pass
+    ad_hashes, lines = set(), []
+    def hashes(u):
+        return set(re.findall(r'/videos5/([0-9a-f]{32})/', str(u or '')))
+    for d in cfgs:
+        for k, v in d.items():
+            if 'ad' in k:
+                ad_hashes |= hashes(json.dumps(v, ensure_ascii=False))
+    for d in cfgs:
+        v = d.get('video') or {}
+        urls = [x.get('url') for x in (v.get('urls') or []) if isinstance(x, dict)]
+        if not urls and v.get('url'):
+            urls = [v['url']]
+        for i, u in enumerate(urls):
+            u = re.sub(r'[\s\x00-\x1f]+', '', html.unescape(str(u or '')).replace('\\/', '/')).strip('"\'')
+            if not (u.startswith('http') and ('.m3u8' in u or '.mp4' in u)) or (hashes(u) & ad_hashes):
+                continue
+            while len(lines) <= i:
+                lines.append([])
+            if u not in lines[i]:
+                lines[i].append(u)
+    lines = [l for l in lines if l]
+    if lines:
+        return lines
+    urls, seen = [], set()
+    for u in re.findall(r'https?://[^\s"\'<>]+\.(?:m3u8|mp4)[^\s"\'<>]*', (page or '').replace('\\/', '/')):
+        u = html.unescape(u)
+        if u not in seen and not (hashes(u) & ad_hashes):
+            seen.add(u); urls.append(u)
+    return [urls] if urls else []
+def _v8_php_path(page):
+    un = _v8_unpack(page)
+    m = re.search(r'(/player\.php\?enc=[0-9a-f]+&(?:anchor_id|f)=[0-9a-f]+&(?:_=|g=))', un)
+    return m.group(1) if m else ''
+def _v8_sublinks(self, page, vid):
+    seg = page or ''
+    i = seg.find('articleBody')
+    if i < 0:
+        i = seg.find('post-content')
+    if i >= 0:
+        seg = seg[i:]
+    for cut in ('猜你喜欢', '相关文章', '可能你会感兴趣'):
+        j = seg.find(cut)
+        if j > 0:
+            seg = seg[:j]
+    out, seen = [], set()
+    for m in re.finditer(r'<a[^>]+href="(?:https?://[^"]*)?/archives/(\d+)(?:\.html|/)"[^>]*>(.*?)</a>', seg, re.S):
+        sid, text = m.group(1), html.unescape(re.sub(r'<[^>]+>', '', m.group(2))).strip()
+        text = re.sub(r'^[👉\s]*点我查看详情帖\s*', '', text).strip()
+        if sid == str(vid) or sid in seen or len(text) < 4:
+            continue
+        if text.startswith(('上一篇', '下一篇')) or _v8_blocked(self, text):
+            continue
+        seen.add(sid)
+        out.append((sid, text[:60]))
+    return out
+def _v8_detail(self, ids):
+    try:
+        vid = ids[0] if isinstance(ids, (list, tuple)) else ids
+        m = re.search(r'(\d+)', str(vid or ''))
+        vid = m.group(1) if m else str(vid or '')
+        suf = getattr(self, 'DETAIL_SUF', '/')
+        page = self._fetch('/archives/%s%s' % (vid, suf))
+        if not page:
+            return {'list': []}
+        tm = re.search(r'itemprop="headline"\s+content="([^"]+)"', page) or re.search(r'<title>(.*?)</title>', page, re.S)
+        title = html.unescape(re.sub(r'<[^>]+>', '', tm.group(1))).strip() if tm else ''
+        title = re.split(r'\s*(?:\|| - )\s*', title)[0].strip()
+        pic = ''
+        pm = re.search(r'itemprop="image"\s+content="([^"]+)"', page)
+        if pm:
+            pic = html.unescape(pm.group(1))
+        if not pic or 'social' in pic:
+            pm = re.search(r'property="og:image"\s+content="([^"]+)"', page)
+            if pm and 'social' not in pm.group(1):
+                pic = html.unescape(pm.group(1))
+        dm = re.search(r'property="og:description"\s+content="([^"]*)"', page)
+        desc = html.unescape(dm.group(1)).strip() if dm else ''
+        lines = _v8_cfg_lines(page)
+        if lines:
+            play_from = '$$$'.join('线路%d' % (i + 1) for i in range(len(lines))) if len(lines) > 1 else _V8_SITE
+            play_url = '$$$'.join('#'.join('%s$%s' % ('播放' if j == 0 else '播放%d' % (j + 1), u)
+                                          for j, u in enumerate(line)) for line in lines)
+            remarks = ''
+        else:
+            php = _v8_php_path(page)
+            subs = [] if php else _v8_sublinks(self, page, vid)
+            if php:
+                play_from, play_url, remarks = _V8_SITE, '播放$php:%s:%s' % (vid, _v8q(php, safe='')), ''
+            elif subs:
+                play_from = _V8_SITE
+                play_url = '#'.join('%s$sub:%s' % (name.replace('$', ' ').replace('#', ' '), sid) for sid, name in subs)
+                remarks = '合集%d集' % len(subs)
+            else:
+                play_from, play_url, remarks = '', '', '暂无播放源'
+        return {'list': [{'vod_id': vid, 'vod_name': title or _V8_SITE,
+                          'vod_pic': self._proxy_pic(pic) if pic else '', 'type_name': _V8_SITE,
+                          'vod_year': '', 'vod_remarks': remarks, 'vod_content': desc,
+                          'vod_play_from': play_from, 'vod_play_url': play_url}]}
+    except Exception:
+        return {'list': []}
+Spider.detailContent = _v8_detail
+
+def _v8_validate_media(url):
+    return bool(re.match(r'https?://[^\s]+\.(?:m3u8|mp4)(?:[?#]|$)', str(url or ''), re.I))
+def _v8_headers(self):
+    ua = getattr(self, 'UA', '') or 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36'
+    ref = getattr(self, 'REFERER', '') or getattr(self, 'host', '') or ''
+    if ref and not str(ref).endswith('/'):
+        ref = str(ref) + '/'
+    return {'User-Agent': ua, 'Referer': ref}
+def _v8_resolve_php(self, vid, path):
+    # player.php 服务端响应慢(实测3.5-14s+), 多域名并行竞速首个成功, 总封顶25秒
+    try:
+        import requests as _rq
+        from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+        hosts = list(getattr(self, 'hosts', None) or getattr(self, 'HOSTS', []) or [])
+        good = getattr(type(self), '_GOOD', '') or getattr(self, '_locked', '')
+        if good in hosts:
+            hosts.remove(good); hosts.insert(0, good)
+        full = path + str(int(time.time() / 2000)) if path.endswith('_=') else path + str(int(time.time() * 1000))
+        suf = getattr(self, 'DETAIL_SUF', '/')
+        def one(host):
+            try:
+                sess = _rq.Session()
+                rsp = sess.get(host + full, headers=dict(_v8_headers(self), Referer=host + '/archives/%s%s' % (vid, suf), Accept='*/*'),
+                               timeout=(3, 24), verify=False)
+                rsp.encoding = 'utf-8'
+                text = rsp.text or ''
+                if rsp.status_code == 200 and len(text) > 500 and 'eval(function' in text:
+                    return text
+            except Exception:
+                pass
+            return ''
+        ex = ThreadPoolExecutor(max_workers=max(1, min(6, len(hosts))))
+        futs = [ex.submit(one, h) for h in hosts[:6]]
+        deadline = time.time() + 25
+        try:
+            pending = list(futs)
+            while pending and time.time() < deadline:
+                done, pending = wait(pending, timeout=max(1, deadline - time.time()), return_when=FIRST_COMPLETED)
+                for f in done:
+                    text = f.result()
+                    if text:
+                        un = _v8_unpack(text)
+                        for tok in re.findall(r'[A-Za-z0-9+/=]{200,}', un):
+                            try:
+                                cfg = json.loads(_v8b64.b64decode(tok).decode('utf-8', 'ignore'))
+                            except Exception:
+                                continue
+                            lines = _v8_cfg_lines("data-config='" + json.dumps(cfg, ensure_ascii=False) + "'")
+                            if lines:
+                                return lines[0][0]
+                        lines = _v8_cfg_lines(un)
+                        if lines:
+                            return lines[0][0]
+                if not done:
+                    break
+        finally:
+            ex.shutdown(wait=False)
+    except Exception:
+        pass
+    return ''
+def _v8_player(self, flag, id, vipFlags=None):
+    pid = re.sub(r'[\s\x00-\x1f]+', '', str(id or '')).replace('\\/', '/')
+    url = ''
+    try:
+        if _v8_validate_media(pid):
+            url = pid
+        elif pid.startswith('sub:'):
+            d = _v8_detail(self, [pid[4:]])
+            pu = ((d.get('list') or [{}])[0].get('vod_play_url') or '')
+            ep = pu.split('$$$')[0].split('#')[0]
+            inner = ep.split('$', 1)[1] if '$' in ep else ''
+            if inner and inner != pid:
+                return _v8_player(self, flag, inner, vipFlags)
+        elif pid.startswith('php:'):
+            rest = pid[4:]
+            vid, _, q = rest.partition(':')
+            url = _v8_resolve_php(self, vid, _v8uq(q))
+    except Exception:
+        url = ''
+    if url and _v8_validate_media(url):
+        return {'parse': 0, 'playUrl': '', 'url': url, 'header': json.dumps(_v8_headers(self))}
+    return {'parse': 1, 'playUrl': '', 'url': pid if pid.startswith('http') else '', 'header': json.dumps(_v8_headers(self))}
+Spider.playerContent = _v8_player
+if hasattr(Spider, 'proxy'):
+    Spider.localProxy = Spider.proxy
