@@ -1,0 +1,190 @@
+# -*- coding: utf-8 -*-
+# 奥斯卡 MacCMS py包装: type1的ac=list无封面,改videolist带vod_pic适配OK影视
+import json, re, time
+import requests
+from base.spider import Spider
+BLOCK=("萝莉","学生","少女","未成年","幼女","萝","初中","高中","校服","强奸","乱伦","迷奸","偷拍")
+class Spider(Spider):
+    def getName(self): return "奥斯卡"
+    def init(self, extend=""):
+        self.api="https://aosikazy.com/api.php/provide/vod/"
+        self.classes=[[20, "国产视频"], [21, "中文字幕"], [22, "国产传媒"], [23, "日本有码"], [24, "日本无码"], [25, "欧美无码"], [27, "制服诱惑"], [28, "国产主播"], [29, "激情动漫"], [32, "女优明星"], [35, "网曝黑料"], [37, "伦理三级"], [38, "AV解说"], [39, "SM调教"], [41, "极品媚黑"], [42, "女同性恋"], [43, "网红头条"], [45, "人妖系列"], [46, "韩国主播"], [47, "VR视角"]]
+        self.headers={"User-Agent":"Mozilla/5.0 (Linux; Android 13) Chrome/120.0 Mobile Safari/537.36"}
+        self._cache={}
+    def _get(self, params):
+        key=json.dumps(params,sort_keys=True)
+        now=time.time()
+        if key in self._cache and now-self._cache[key][0]<300: return self._cache[key][1]
+        try:
+            r=requests.get(self.api,params=params,headers=self.headers,timeout=(2,6),verify=False)
+            j=r.json()
+        except Exception:
+            return {}
+        self._cache[key]=(now,j); return j
+    def _items(self, lst):
+        out=[]
+        for v in lst or []:
+            name=str(v.get("vod_name") or "")
+            if any(b in name for b in BLOCK): continue
+            out.append({"vod_id":str(v.get("vod_id") or ""),"vod_name":name,
+                        "vod_pic":str(v.get("vod_pic") or ""),"vod_remarks":str(v.get("vod_remarks") or "")})
+        return out
+    def homeContent(self, filter):
+        return {"class":[{"type_id":str(i),"type_name":c} for i,c in self.classes],"filters":{},"list":[]}
+    def homeVideoContent(self):
+        j=self._get({"ac":"videolist","pg":1})
+        return {"list":self._items(j.get("list"))[:30]}
+    def categoryContent(self, tid, pg, filter, extend):
+        try: pg=max(1,int(pg))
+        except Exception: pg=1
+        # tid为分类名时映射序号: 先查class列表
+        t=str(tid)
+        if not t.isdigit():
+            j0=self._get({"ac":"list"})
+            for c in j0.get("class") or []:
+                if c.get("type_name")==t: t=str(c.get("type_id")); break
+        j=self._get({"ac":"videolist","t":t,"pg":pg})
+        lst=self._items(j.get("list"))
+        return {"page":pg,"pagecount":int(j.get("pagecount") or 1),"limit":len(lst) or 30,
+                "total":int(j.get("total") or len(lst)),"list":lst}
+    def detailContent(self, ids):
+        vid=ids[0] if isinstance(ids,list) and ids else str(ids)
+        j=self._get({"ac":"detail","ids":vid})
+        lst=j.get("list") or []
+        if not lst: return {"list":[]}
+        v=lst[0]
+        return {"list":[{"vod_id":str(v.get("vod_id") or vid),"vod_name":str(v.get("vod_name") or ""),
+            "vod_pic":str(v.get("vod_pic") or ""),"type_name":str(v.get("type_name") or ""),
+            "vod_content":re.sub(r"<[^>]+>","",str(v.get("vod_content") or "")),
+            "vod_play_from":str(v.get("vod_play_from") or "播放"),
+            "vod_play_url":str(v.get("vod_play_url") or "")}]}
+    def searchContent(self, key, quick, pg="1"):
+        try: pg=max(1,int(pg))
+        except Exception: pg=1
+        j=self._get({"ac":"videolist","wd":key,"pg":pg})
+        lst=self._items(j.get("list"))
+        return {"page":pg,"pagecount":int(j.get("pagecount") or 1),"limit":len(lst) or 30,
+                "total":int(j.get("total") or len(lst)),"list":lst}
+    def playerContent(self, flag, id, vipFlags):
+        url=str(id or "").strip()
+        return {"parse":0,"playUrl":"","url":url,"header":{"User-Agent":self.headers["User-Agent"]}}
+    def localProxy(self, param):
+        return [404,"text/plain","",{}]
+
+
+# ---- v6 OK影视+真因修复 ----
+# APK实证: getProxyUrl()只给 ?do=py 不带siteKey,Java Proxy按siteKey路由,
+# 缺siteKey则localProxy不被调用->封面占位字。须用proxyUrl(params)生成。
+# app.localProxy分发: 只重写proxy时走proxy分支并把bytes转jarray;故删localProxy改proxy。
+# 全站封面统一走代理(带UA/Referer抓图+加密解密),直连图床防盗链一并解决。
+_v6_orig_local = Spider.__dict__.get('localProxy')
+def _v6_pic_url(self, pic):
+    pic = (pic or '').strip()
+    if not pic.startswith('http') or 'do=py' in pic:
+        return pic
+    try:
+        return self.proxyUrl({'type': 'img', 'url': pic})
+    except Exception:
+        pass
+    try:
+        from urllib.parse import quote as _q
+        base = self.getProxyUrl() or ''
+        key = getattr(self, 'siteKey', '') or ''
+        if base:
+            sep = '&' if '?' in base else '?'
+            return base + sep + 'siteKey=' + _q(key, safe='') + '&type=img&url=' + _q(pic, safe='')
+    except Exception:
+        pass
+    return pic
+def _v6_ctype(c):
+    if c[:3] == b'\xff\xd8\xff': return 'image/jpeg'
+    if c[:8] == b'\x89PNG\r\n\x1a\n': return 'image/png'
+    if c[:4] == b'GIF8': return 'image/gif'
+    if c[:4] == b'RIFF' and c[8:12] == b'WEBP': return 'image/webp'
+    return ''
+def _v6_proxy(self, param):
+    try:
+        param = param or {}
+        if isinstance(param, str):
+            import json as _j; param = _j.loads(param)
+        if param.get('type') != 'img' or not param.get('url'):
+            return [404, 'text/plain', '', {}]
+        # 先用原站localProxy(加密解密逻辑)
+        if _v6_orig_local is not None:
+            try:
+                r = _v6_orig_local(self, param)
+                if isinstance(r, (list, tuple)) and len(r) > 2 and r[0] == 200 and isinstance(r[2], (bytes, bytearray)) and _v6_ctype(bytes(r[2])):
+                    return [200, r[1] or _v6_ctype(bytes(r[2])), bytes(r[2]), {}]
+            except Exception:
+                pass
+        import requests as _rq
+        headers = {'User-Agent': getattr(self, 'UA', '') or 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
+                   'Accept': 'image/avif,image/webp,image/*,*/*;q=0.8'}
+        ref = getattr(self, 'REFERER', '') or getattr(self, 'host', '') or ''
+        if ref:
+            headers['Referer'] = ref if str(ref).endswith('/') else str(ref) + '/'
+        sess = None
+        for attr in ('session', '_sess'):
+            v = getattr(self, attr, None)
+            try:
+                sess = v() if callable(v) else v
+            except Exception:
+                sess = None
+            if sess is not None:
+                break
+        getter = sess.get if sess is not None else _rq.get
+        rsp = getter(param['url'], headers=headers, timeout=(3, 6), verify=False)
+        content = rsp.content or b''
+        if content and not _v6_ctype(content):
+            for mname in ('_decrypt_img', '_decrypt', 'decrypt_img'):
+                m = getattr(self, mname, None)
+                if callable(m):
+                    try:
+                        dec = m(content)
+                        if dec and _v6_ctype(dec):
+                            content = dec; break
+                    except Exception:
+                        pass
+        if not content or not _v6_ctype(content):
+            return [404, 'text/plain', '', {}]
+        return [200, _v6_ctype(content), content, {}]
+    except Exception:
+        return [404, 'text/plain', '', {}]
+Spider.proxy = _v6_proxy
+if 'localProxy' in Spider.__dict__:
+    del Spider.localProxy
+Spider._proxy_pic = _v6_pic_url
+def _v6_fix_result(self, r):
+    try:
+        if isinstance(r, dict) and isinstance(r.get('list'), list):
+            for it in r['list']:
+                if isinstance(it, dict) and it.get('vod_pic'):
+                    it['vod_pic'] = _v6_pic_url(self, it['vod_pic'])
+    except Exception:
+        pass
+    return r
+for _v6_m in ('homeVideoContent', 'categoryContent', 'detailContent', 'searchContent'):
+    _v6_orig = Spider.__dict__.get(_v6_m)
+    if callable(_v6_orig):
+        def _v6_make(orig):
+            def wrapped(self, *a, **k):
+                return _v6_fix_result(self, orig(self, *a, **k))
+            return wrapped
+        setattr(Spider, _v6_m, _v6_make(_v6_orig))
+_v6_orig_home = Spider.__dict__.get('homeContent')
+if callable(_v6_orig_home):
+    def _v6_home(self, *a, **k):
+        r = _v6_orig_home(self, *a, **k)
+        try:
+            if isinstance(r, dict) and not r.get('list'):
+                hv = self.homeVideoContent()
+                if isinstance(hv, dict) and hv.get('list'):
+                    r = dict(r); r['list'] = hv['list']
+                elif r.get('class'):
+                    cat = self.categoryContent(r['class'][0].get('type_id'), 1, False, {})
+                    if isinstance(cat, dict) and cat.get('list'):
+                        r = dict(r); r['list'] = cat['list']
+        except Exception:
+            pass
+        return _v6_fix_result(self, r)
+    Spider.homeContent = _v6_home
