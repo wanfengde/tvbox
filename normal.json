@@ -50,7 +50,7 @@
    "key": "瓜子影视",
    "name": "瓜子影视",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/normal/guazi_yk.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/normal/guazi_cn.py",
    "searchable": 1,
    "quickSearch": 1,
    "filterable": 1
