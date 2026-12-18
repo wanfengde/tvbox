@@ -4,9 +4,9 @@
    "key": "51chigua",
    "name": "51吃瓜",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/chigua51_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/chigua51_v5.py",
    "searchable": 1,
-   "quickSearch": 1,
+   "quickSearch": 0,
    "filterable": 0,
    "changeable": 1,
    "style": {
@@ -19,10 +19,10 @@
    "key": "meiridasai",
    "name": "每日大赛",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/meiridasai_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/meiridasai_v5.py",
    "ext": "https://appear.mvoluxyv.cc",
    "searchable": 1,
-   "quickSearch": 1,
+   "quickSearch": 0,
    "filterable": 0,
    "changeable": 1,
    "style": {
@@ -34,73 +34,107 @@
    "key": "heiliaobdy",
    "name": "黑料不打烊",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/heiliaobdy_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/heiliaobdy_v5.py",
    "searchable": 1,
    "quickSearch": 0,
-   "filterable": 0
+   "filterable": 0,
+   "changeable": 1,
+   "style": {
+    "type": "rect",
+    "ratio": 1.78
+   }
   },
   {
    "key": "chiguabaoliao",
    "name": "吃瓜爆料网",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/chiguabaoliao_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/chiguabaoliao_v5.py",
    "searchable": 1,
    "quickSearch": 0,
-   "filterable": 0
+   "filterable": 0,
+   "changeable": 1,
+   "style": {
+    "type": "rect",
+    "ratio": 1.78
+   }
   },
   {
    "key": "baoliao911",
    "name": "911爆料网",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/baoliao911_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/baoliao911_v5.py",
    "searchable": 1,
    "quickSearch": 0,
-   "filterable": 0
+   "filterable": 0,
+   "changeable": 1,
+   "style": {
+    "type": "rect",
+    "ratio": 1.78
+   }
   },
   {
    "key": "黑料网",
    "name": "黑料网",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/heiliaowang_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/heiliaowang_v5.py",
    "searchable": 1,
    "quickSearch": 0,
    "filterable": 0,
-   "changeable": 1
+   "changeable": 1,
+   "style": {
+    "type": "rect",
+    "ratio": 1.78
+   }
   },
   {
    "key": "MissAV",
    "name": "MissAV",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/missav_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/missav_v5.py",
    "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 0
+   "quickSearch": 0,
+   "filterable": 0,
+   "changeable": 1,
+   "style": {
+    "type": "rect",
+    "ratio": 1.78
+   }
   },
   {
    "key": "XXOO",
    "name": "XXOO",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/xxoo_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/xxoo_v5.py",
    "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 0
+   "quickSearch": 0,
+   "filterable": 0,
+   "changeable": 1,
+   "style": {
+    "type": "rect",
+    "ratio": 1.78
+   }
   },
   {
    "key": "XVideos",
    "name": "X视频",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/xvideos_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/xvideos_v5.py",
    "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 0
+   "quickSearch": 0,
+   "filterable": 0,
+   "changeable": 1,
+   "style": {
+    "type": "rect",
+    "ratio": 1.78
+   }
   },
   {
    "key": "jiujiusese",
    "name": "久久瑟瑟",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/jiujiusese_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/jiujiusese_v5.py",
    "searchable": 1,
-   "quickSearch": 1,
+   "quickSearch": 0,
    "filterable": 0,
    "changeable": 1,
    "ext": "https://iegeewiet-4mag.hscwang26y2m.xyz",
@@ -112,33 +146,12 @@
   {
    "key": "91md",
    "name": "麻豆视频",
-   "type": 1,
-   "api": "https://91md.me/api.php/provide/vod/",
+   "type": 3,
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/madou_v5.py",
    "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 1,
+   "quickSearch": 0,
+   "filterable": 0,
    "changeable": 1,
-   "categories": [
-    "麻豆视频",
-    "91制片厂",
-    "天美传媒",
-    "蜜桃传媒",
-    "皇家华人",
-    "星空传媒",
-    "精东影业",
-    "海角社区",
-    "成人头条",
-    "乌鸦传媒",
-    "兔子先生",
-    "杏吧原创",
-    "玩偶姐姐",
-    "mini传媒",
-    "大象传媒",
-    "91视频",
-    "PsychoPorn",
-    "糖心Vlog",
-    "性视界"
-   ],
    "style": {
     "type": "rect",
     "ratio": 1.78
@@ -147,35 +160,12 @@
   {
    "key": "aosika",
    "name": "奥斯卡",
-   "type": 1,
-   "api": "https://aosikazy.com/api.php/provide/vod/",
+   "type": 3,
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/aosika_v5.py",
    "searchable": 0,
    "quickSearch": 0,
-   "filterable": 1,
+   "filterable": 0,
    "changeable": 1,
-   "categories": [
-    "国产视频",
-    "中文字幕",
-    "国产传媒",
-    "日本有码",
-    "日本无码",
-    "欧美无码",
-    "制服诱惑",
-    "国产主播",
-    "激情动漫",
-    "抖阴视频",
-    "女优明星",
-    "网曝黑料",
-    "伦理三级",
-    "AV解说",
-    "SM调教",
-    "极品媚黑",
-    "女同性恋",
-    "网红头条",
-    "人妖系列",
-    "韩国主播",
-    "VR视角"
-   ],
    "style": {
     "type": "rect",
     "ratio": 1.78
@@ -185,9 +175,9 @@
    "key": "91",
    "name": "91",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/porn91_v4.py",
-   "searchable": 1,
-   "quickSearch": 1,
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/porn91_v5.py",
+   "searchable": 0,
+   "quickSearch": 0,
    "filterable": 0,
    "changeable": 1,
    "style": {
@@ -200,9 +190,9 @@
    "key": "yiqicao",
    "name": "一起草🍥",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/yiqicao_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/yiqicao_v5.py",
    "searchable": 1,
-   "quickSearch": 1,
+   "quickSearch": 0,
    "filterable": 0,
    "changeable": 1,
    "style": {
@@ -215,9 +205,9 @@
    "key": "huangsecangku",
    "name": "黄色仓库",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/huangsecangku_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/huangsecangku_v5.py",
    "searchable": 1,
-   "quickSearch": 1,
+   "quickSearch": 0,
    "filterable": 0,
    "changeable": 1,
    "style": {
@@ -230,10 +220,10 @@
    "key": "huangsecangku2",
    "name": "黄色仓库2",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/huangsecangku2_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/huangsecangku2_v5.py",
    "ext": "https://hscku2.com",
    "searchable": 1,
-   "quickSearch": 1,
+   "quickSearch": 0,
    "filterable": 0,
    "changeable": 1,
    "style": {
@@ -245,9 +235,9 @@
    "key": "黄色仓库3",
    "name": "黄色仓库3",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/hsck55_v4.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/hsck55_v5.py",
    "searchable": 1,
-   "quickSearch": 1,
+   "quickSearch": 0,
    "filterable": 0,
    "changeable": 1,
    "style": {
