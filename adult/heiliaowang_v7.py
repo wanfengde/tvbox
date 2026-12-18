@@ -835,3 +835,11 @@ for _v7_m in ('homeVideoContent','categoryContent','detailContent','searchConten
                 return r
             return wrapped
         setattr(Spider,_v7_m,_v7_make(_v7_o))
+
+# ---- v8.1 真机封面修复: 补 localProxy 别名 ----
+# 真机证据(2026-12-19截图): 列表标题正常但封面全占位色块。图床 pic.biacea.cn
+# 返回 AES 加密字节, proxy() 解密正常(本地桩测5张200/PNG), 但 v6 删了
+# localProxy 只留 proxy, OK影视+ 壳端按 localProxy 分发取图, 落到基类默认
+# 404 -> 占位图。同图床同写法的黑料不打烊/吃瓜爆料网有此别名且封面正常。
+if hasattr(Spider, 'proxy'):
+    Spider.localProxy = Spider.proxy
