@@ -34,7 +34,7 @@
    "key": "heiliaobdy",
    "name": "黑料不打烊",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/heiliaobdy.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/heiliaobdy_v2.py",
    "searchable": 1,
    "quickSearch": 0,
    "filterable": 0
@@ -43,7 +43,7 @@
    "key": "chiguabaoliao",
    "name": "吃瓜爆料网",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/chiguabaoliao.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/chiguabaoliao_v2.py",
    "searchable": 1,
    "quickSearch": 0,
    "filterable": 0
@@ -52,7 +52,7 @@
    "key": "baoliao911",
    "name": "911爆料网",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/baoliao911.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/baoliao911_v2.py",
    "searchable": 1,
    "quickSearch": 0,
    "filterable": 0
