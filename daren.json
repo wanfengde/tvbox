@@ -118,7 +118,7 @@
    "key": "51chigua",
    "name": "51吃瓜",
    "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/chigua51_gate.py",
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/chigua51_gate2.py",
    "searchable": 1,
    "quickSearch": 1,
    "filterable": 0,
