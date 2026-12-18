@@ -50,6 +50,9 @@ class Spider(Spider):
             ('thjx', '探花精选'), ('whhj', '网黄合集'), ('cbdj', 'AI成人短剧'),
             ('51djc', '51原创短剧'), ('jpdm', '精品动漫'), ('yczq', '原创博主'),
             ('mrdg', '吃瓜榜单'), ('qghj', '瓜友点播'), ('mrds', '每日大赛'),
+            ('lldd', '伦理道德'), ('snsn', '骚男骚女'), ('ldcg', '领导干部'),
+            ('jpll', '软萌甜妹'), ('sjb', '竞技吃瓜'), ('qubk', '吃瓜看戏'),
+            ('dcbq', '擦边撩骚'), ('zzs', '性爱技巧'), ('51hd', '往期活动'),
         ]
 
     def isVideoFormat(self, url):
@@ -91,7 +94,7 @@ class Spider(Spider):
             from urllib.parse import urlparse
             rsp = session.get(
                 url, headers=dict(self.headers, Range='bytes=0-4095'),
-                timeout=(5, 10), verify=False, stream=True,
+                timeout=(2, 2), verify=False, stream=True,
                 proxies=session.proxies or None)
             data = next(rsp.iter_content(4096), b'')
             ctype = rsp.headers.get('Content-Type', '').lower()
@@ -140,6 +143,44 @@ class Spider(Spider):
     def _blocked(self, name):
         return any(w in (name or '') for w in self.block_words)
 
+    # 封面图床为 AES-CBC 加密内容（binary/octet-stream），直出不显示，走 localProxy 解密
+    # 已实测与每日大赛同 key/iv，解密后为 JPEG（ff d8 ff）
+    IMG_KEY = b'f5d965df75336270'
+    IMG_IV = b'97b60394abc2fbe1'
+
+    def _proxy_pic(self, pic):
+        if not (pic or '').startswith('http'):
+            return pic or ''
+        try:
+            proxy = self.getProxyUrl()
+        except Exception:
+            proxy = ''
+        if proxy:
+            return proxy + '&type=img&url=' + quote(pic, safe='')
+        return pic
+
+    def _decrypt_img(self, data):
+        try:
+            try:
+                from Crypto.Cipher import AES
+                dec = AES.new(self.IMG_KEY, AES.MODE_CBC, self.IMG_IV).decrypt(data)
+            except ImportError:
+                try:
+                    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                    d = Cipher(algorithms.AES(self.IMG_KEY), modes.CBC(self.IMG_IV)).decryptor()
+                    dec = d.update(data) + d.finalize()
+                except ImportError:
+                    return None
+            if dec[:3] == b'\xff\xd8\xff':
+                end = dec.rfind(b'\xff\xd9')
+                return dec[:end + 2] if end != -1 else dec
+            if dec[:8] == b'\x89PNG\r\n\x1a\n' or dec[:4] == b'GIF8' or dec[:4] == b'RIFF':
+                pad = dec[-1]
+                return dec[:-pad] if 0 < pad <= 16 else dec
+            return None
+        except Exception:
+            return None
+
     def _parse_list(self, page_html):
         items, seen = [], set()
         pattern = re.compile(
@@ -153,7 +194,7 @@ class Spider(Spider):
             items.append({
                 'vod_id': vid,
                 'vod_name': title,
-                'vod_pic': pic,
+                'vod_pic': self._proxy_pic(pic),
                 'vod_remarks': '',
             })
         return items
@@ -198,20 +239,34 @@ class Spider(Spider):
         return urls
 
     def detailContent(self, ids):
-        vid = str(ids[0] if isinstance(ids, (list, tuple)) else ids)
+        if isinstance(ids, (list, tuple)):
+            vid = str(ids[0]) if ids else ''
+        else:
+            vid = str(ids or '')
         m = re.search(r'(\d+)', vid)
         vid = m.group(1) if m else vid
+        if not vid:
+            return {'list': []}
         page = self._fetch('/archives/%s/' % vid)
         if not page:
             return {'list': []}
         title = ''
-        tm = re.search(r'<title>(.*?)</title>', page, re.S)
+        tm = re.search(r'itemprop="headline"\s+content="([^"]+)"', page)
         if tm:
-            title = self._clean(tm.group(1)).split('|')[0].strip()
+            title = self._clean(tm.group(1))
+        if not title:
+            tm = re.search(r'<title>(.*?)</title>', page, re.S)
+            if tm:
+                title = self._clean(tm.group(1)).split('|')[0].strip()
+        # og:image 是站点默认图，真封面在 itemprop="image"
         pic = ''
-        pm = re.search(r'property="og:image"\s+content="([^"]+)"', page)
+        pm = re.search(r'itemprop="image"\s+content="([^"]+)"', page)
         if pm:
             pic = html.unescape(pm.group(1))
+        if not pic:
+            pm = re.search(r'property="og:image"\s+content="([^"]+)"', page)
+            if pm and 'social-default' not in pm.group(1):
+                pic = html.unescape(pm.group(1))
         desc = ''
         dm = re.search(r'property="og:description"\s+content="([^"]*)"', page)
         if dm:
@@ -220,15 +275,16 @@ class Spider(Spider):
         eps = []
         for i, u in enumerate(urls, 1):
             eps.append('%s$%s' % ('播放' if i == 1 else '播放%d' % i, u))
+        # 无集容错（公告/图文帖）：仍返回详情，播放线路留空不冒充
         vod = {
             'vod_id': vid,
-            'vod_name': title,
-            'vod_pic': pic,
+            'vod_name': title or '51吃瓜',
+            'vod_pic': self._proxy_pic(pic),
             'type_name': '51吃瓜',
             'vod_year': '',
-            'vod_remarks': '',
+            'vod_remarks': '' if eps else '暂无播放源',
             'vod_content': desc,
-            'vod_play_from': '51吃瓜',
+            'vod_play_from': '51吃瓜' if eps else '',
             'vod_play_url': '#'.join(eps),
         }
         return {'list': [vod]}
@@ -252,4 +308,29 @@ class Spider(Spider):
                 'header': json.dumps(self.headers)}
 
     def localProxy(self, param):
-        return None
+        try:
+            if (param or {}).get('type') != 'img':
+                return [404, 'text/plain', '', {}]
+            url = (param or {}).get('url', '')
+            if not url:
+                return [404, 'text/plain', '', {}]
+            session = self._get_session()
+            rsp = session.get(url, headers=self.headers, timeout=(5, 10),
+                              verify=False, proxies=session.proxies or None)
+            content = rsp.content or b''
+            if not content:
+                return [404, 'text/plain', '', {}]
+            if content[:3] != b'\xff\xd8\xff' and content[:8] != b'\x89PNG\r\n\x1a\n':
+                content = self._decrypt_img(content) or b''
+            if not content:
+                return [404, 'text/plain', '', {}]
+            ctype = 'image/jpeg'
+            if content[:8] == b'\x89PNG\r\n\x1a\n':
+                ctype = 'image/png'
+            elif content[:4] == b'GIF8':
+                ctype = 'image/gif'
+            elif content[:4] == b'RIFF' and content[8:12] == b'WEBP':
+                ctype = 'image/webp'
+            return [200, ctype, content, {}]
+        except Exception:
+            return [404, 'text/plain', '', {}]

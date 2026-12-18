@@ -45,14 +45,26 @@ class Spider(Spider):
         # 不收录的分类：涉及未成年暗示 / 偷拍 / 换脸 / 泄露类
         self.block_type_ids = {'57', '58', '72', '73', '517'}
         self.block_words = ('萝莉', '幼女', '未成年', '偷拍', '换脸', '童颜')
-        self.fallback_classes = [
-            ('63', 'AI短剧'), ('45', '视频一区'), ('49', '国产精品'),
-            ('50', '日本无码'), ('52', '中文字幕'), ('53', '欧美极品'),
-            ('54', '动漫精品'), ('51', '精品日韩'), ('46', '视频二区'),
-            ('64', '网红主播'), ('62', '三级伦理'), ('59', '女优明星'),
+        # 硬编码现导航 54 类（底线 5 类 57/58/72/73/517 已过滤），home 秒开不联网
+        self.classes = [
+            ('45', '视频一区'), ('63', 'AI短剧'), ('49', '国产精品'),
+            ('50', '日本无码'), ('53', '欧美极品'), ('52', '中文字幕'),
+            ('54', '动漫精品'), ('55', '淫欲痴女'), ('51', '精品日韩'),
+            ('46', '视频二区'), ('61', '性感人妻'), ('64', '网红主播'),
+            ('62', '三级伦理'), ('56', 'SM变态'), ('59', '女优明星'),
             ('47', '视频三区'), ('66', '国产自拍'), ('68', '剧情解说'),
-            ('69', '制服诱惑'), ('202', '麻豆传媒'), ('205', '天美传媒'),
-            ('206', '果冻传媒'), ('208', '蜜桃传媒'), ('223', '星空传媒'),
+            ('71', '网曝黑料'), ('70', '同性世界'), ('69', '制服诱惑'),
+            ('67', '网曝吃瓜'), ('202', '麻豆传媒'), ('205', '天美传媒'),
+            ('206', '果冻传媒'), ('207', '91制片厂'), ('208', '蜜桃传媒'),
+            ('209', '精东影业'), ('210', '皇家华人'), ('223', '星空传媒'),
+            ('401', '夢乃愛華'), ('402', '波多野结衣'), ('404', '河北彩花'),
+            ('409', '桃乃木香奈'), ('412', '相澤南'), ('414', 'Miru'),
+            ('419', '木下日葵'), ('429', '明里紬'), ('301', '200GANA'),
+            ('302', '300MIUM'), ('308', '300MAAN'), ('309', '300NTK'),
+            ('313', '336KNB'), ('329', 'AARM'), ('345', 'DVAJ'),
+            ('326', 'MUDR'), ('501', '91沈先生'), ('502', '文轩探花'),
+            ('503', '千人斩'), ('509', '李寻欢探花'), ('513', '酒店'),
+            ('514', '小宝寻花'), ('515', '午夜寻花'), ('516', '91系列'),
         ]
 
     # ---------- 基础 ----------
@@ -95,7 +107,7 @@ class Spider(Spider):
             from urllib.parse import urlparse
             rsp = session.get(
                 url, headers=dict(self.headers, Range='bytes=0-4095'),
-                timeout=(5, 10), verify=False, stream=True,
+                timeout=(1, 2), verify=False, stream=True,
                 proxies=session.proxies or None)
             data = next(rsp.iter_content(4096), b'')
             ctype = rsp.headers.get('Content-Type', '').lower()
@@ -121,18 +133,28 @@ class Spider(Spider):
     def _fetch(self, url):
         if not url.startswith('http'):
             url = urljoin(self.host + '/', url.lstrip('/'))
-        # 按模板只用 session 取页；壳 fetch 无超时会挂起，不用
-        try:
-            session = self._get_session()
-            if session is not None:
-                rsp = session.get(url, headers=self.headers, timeout=(5, 10),
-                                  verify=False,
-                                  proxies=session.proxies or None)
-                rsp.encoding = 'utf-8'
-                if rsp.text and len(rsp.text) > 500:
-                    return rsp.text
-        except Exception:
-            pass
+        # 按模板只用 session 取页；失败重试 1 次（第二次重建 session），
+        # 详情页同样走这里，detail 失败也随之重试
+        for attempt in range(2):
+            try:
+                if attempt:
+                    proxies = getattr(getattr(self, 'session', None),
+                                      'proxies', None)
+                    self.session = None
+                    session = self._get_session()
+                    if session is not None and proxies:
+                        session.proxies.update(proxies)
+                else:
+                    session = self._get_session()
+                if session is not None:
+                    rsp = session.get(url, headers=self.headers,
+                                      timeout=(5, 10), verify=False,
+                                      proxies=session.proxies or None)
+                    rsp.encoding = 'utf-8'
+                    if rsp.text and len(rsp.text) > 500:
+                        return rsp.text
+            except Exception:
+                pass
         return ''
 
     @staticmethod
@@ -173,20 +195,10 @@ class Spider(Spider):
 
     # ---------- 首页 ----------
     def homeContent(self, filter):
-        classes = []
-        page = self._fetch('/vodtype/63/')
-        seen = set()
-        for m in re.finditer(r'href="/vodtype/(\d+)/"[^>]*>(.*?)</a>', page, re.S):
-            tid, name = m.group(1), self._clean(m.group(2))
-            if (not name or tid in seen or tid in self.block_type_ids
-                    or self._blocked(name) or len(name) > 12):
-                continue
-            seen.add(tid)
-            classes.append({'type_id': tid, 'type_name': name})
-        if len(classes) < 5:  # 抓不到导航时用内置分类兜底
-            classes = [{'type_id': t, 'type_name': n}
-                       for t, n in self.fallback_classes]
-        return {'class': classes[:60], 'filters': {}}
+        return {'class': [{'type_id': tid, 'type_name': name}
+                           for tid, name in self.classes
+                           if tid not in self.block_type_ids],
+                'filters': {}}
 
     def homeVideoContent(self):
         items = self._parse_list(self._fetch('/jlhs/'))

@@ -215,7 +215,6 @@ class Spider(Spider):
             ('cate184', '国产重口'),
             ('cate186', '高潮秘籍'),
             ('cate187', '欧版千人斩'),
-            ('cate188', '歐美群交Party'),
         ]
 
     def isVideoFormat(self, url):
@@ -256,7 +255,7 @@ class Spider(Spider):
             from urllib.parse import urlparse
             rsp = session.get(
                 url, headers=dict(self.headers, Range='bytes=0-4095'),
-                timeout=(5, 10), verify=False, stream=True,
+                timeout=(1, 2), verify=False, stream=True,
                 proxies=session.proxies or None)
             data = next(rsp.iter_content(4096), b'')
             ctype = rsp.headers.get('Content-Type', '').lower()
@@ -271,9 +270,9 @@ class Spider(Spider):
             return ''
 
     def _play_result(self, url):
-        verified = self._probe_media(url)
-        if verified:
-            return {'parse': 0, 'playUrl': '', 'url': verified,
+        # 不探活（曾 7.42s）：详情页拼出的 m3u8 形态已验证，直接直链
+        if self._is_media(url):
+            return {'parse': 0, 'playUrl': '', 'url': str(url),
                     'header': json.dumps(self.headers)}
         return {'parse': 1, 'playUrl': '', 'url': str(url or ''),
                 'header': json.dumps(self.headers)}

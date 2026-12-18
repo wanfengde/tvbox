@@ -69,17 +69,37 @@ class Spider(Spider):
             ('klive', '韩国直播'), ('clive', '中国直播'),
         ]
 
+    def _get_session(self, rebuild=False):
+        session = getattr(self, 'session', None)
+        if session is None or rebuild:
+            proxies = getattr(session, 'proxies', None) if session else None
+            try:
+                import requests
+                session = requests.Session()
+                session.headers.update(self.headers)
+                if proxies:
+                    session.proxies.update(proxies)
+            except Exception:
+                session = None
+            self.session = session
+        return session
+
     def _fetch(self, url):
-        if self.session is None:
-            return ''
-        try:
-            r = self.session.get(url, headers=self.headers, timeout=(5, 10),
-                                 verify=False,
-                                 proxies=self.session.proxies or None)
-            r.encoding = 'utf-8'
-            return r.text if r.status_code == 200 else ''
-        except Exception:
-            return ''
+        # 失败时重建 session 再试一次（连接被重置/会话失效兜底）
+        for attempt in range(2):
+            session = self._get_session(rebuild=attempt > 0)
+            if session is None:
+                return ''
+            try:
+                r = session.get(url, headers=self.headers, timeout=(5, 10),
+                                verify=False,
+                                proxies=session.proxies or None)
+                r.encoding = 'utf-8'
+                if r.status_code == 200 and r.text:
+                    return r.text
+            except Exception:
+                pass
+        return ''
 
     def _blocked(self, title):
         return any(w in (title or '') for w in self.block_words)
@@ -88,12 +108,12 @@ class Spider(Spider):
         items = []
         seen = set()
         pat = re.compile(
-            r'href="(?:https?://[^"/]+)?/cn/([a-z0-9][a-z0-9\-]*)" alt="\1"\s*>'
+            r'href="(?:https?://[^"/]+)?/cn/([a-z0-9][a-z0-9\-_]*)" alt="\1"\s*>'
             r'\s*<video')
         for m in pat.finditer(page_html):
             code = m.group(1)
             body = page_html[m.start():m.start() + 2500]
-            if code in seen or code in ('new', 'release', 'search'):
+            if code in seen or code in ('new', 'release', 'search', 'vip'):
                 continue
             seen.add(code)
             pic = re.search(r'data-src="(https://[^"]+cover[^"]*)"', body)
@@ -189,7 +209,7 @@ class Spider(Spider):
         try:
             r = self.session.get(
                 url, headers=dict(self.headers, Range='bytes=0-4095'),
-                timeout=(5, 10), verify=False, stream=True,
+                timeout=(1, 2), verify=False, stream=True,
                 proxies=self.session.proxies or None)
             data = next(r.iter_content(4096), b'')
             if not r.ok:
@@ -206,9 +226,9 @@ class Spider(Spider):
         if not self._is_media(url):
             page_html = self._fetch('%s/cn/%s' % (self.host, id))
             url = self._play_url(page_html)
-        probed = self._probe_media(url)
-        # CDN 对机房 IP 有 CF 防护，探活失败仍直给 m3u8+请求头，真机可播
-        return {'parse': 0, 'url': probed or url,
+        # 不探活：surrit playlist.m3u8 形态已验证，CDN 对机房 IP 有 CF
+        # 防护（本机 503），探活只拖慢（曾 10.17s）且误判，直接直链
+        return {'parse': 0, 'url': url,
                 'header': json.dumps(self.headers)}
 
     def isVideoFormat(self, url):

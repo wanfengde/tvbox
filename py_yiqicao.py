@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # 一起草 - OK影视/TVBox Python 爬虫源
-# 分类 /video/Categories/{id}-{pg}.html  搜索 /search/keyword/page/{pg}/wd/{wd}.html
-# 详情/播放 /video/play/{id}-1-1.html（页面内直出 m3u8）
+# 2026-12-18 改版新路由：分类 /cat/{id}.html、/cat/{id}-{pg}.html
+# 搜索 /so/wd/{词}.html（单页） 详情/播放 /av/{id}-1-1.html（页面内直出 m3u8）
 # 换域名不用改代码：配置 ext 填新域名，如 "ext": "https://新域名"
 import html
 import json
@@ -50,19 +50,15 @@ class Spider(Spider):
             self.session.headers.update(self.headers)
         except Exception:
             self.session = None
-        self.block_words = ('萝莉', '幼女', '未成年', '童颜', '少女', '学生',
-                            '偷拍', '监控', '门事件', '换脸', '强奸', '迷奸',
-                            'AI去衣', '去衣', '私拍流出', '私密视频流出', '视频泄密')
+        self.block_words = ('萝莉', '童颜', '少女', '学生', '幼女', '未成年',
+                            '强奸', '迷奸', '偷拍', '换脸', '监控', '门事件',
+                            '去衣', '泄露', '流出')
         self.classes = [
-            ('1', '国产'), ('2', '日韩'), ('3', '欧美'), ('4', '伦理'),
-            ('5', '动漫'), ('6', '同性恋'), ('9', '成人AI'), ('36', 'AI短剧'),
-            ('11', '国产自拍'), ('12', '吃瓜黑料'), ('13', '探花现场'),
-            ('14', '乱伦系列'), ('15', '国产av'), ('16', '福利姬'),
-            ('18', '成人主播'), ('19', '无码中字'), ('20', 'JAV自拍'),
-            ('21', '中文字幕'), ('22', 'jav无码'), ('23', 'AV解说'),
-            ('24', '欧美大片'), ('25', '黑人专区'), ('27', '港台三级'), ('28', '日韩三级'), ('29', '欧美三级'),
-            ('51', '东南亚三级'), ('30', '3D动漫'), ('31', '次元动漫'),
-            ('32', '男同GAY'), ('33', '女同百合'), ('34', '伪娘'),
+            ('1', '成人电影'), ('2', '国产自拍'), ('3', '探花系列'),
+            ('4', '乱伦系列'), ('5', '成人主播'), ('6', 'JAV字幕'),
+            ('7', '欧美大片'), ('9', '三级片'), ('10', '日韩三级'),
+            ('11', '欧美西方三级'), ('13', 'JAV素人'), ('14', '港台三级'),
+            ('15', '短剧'), ('16', 'AI明星'), ('17', '成人短剧'),
         ]
 
     def isVideoFormat(self, url):
@@ -94,7 +90,7 @@ class Spider(Spider):
             re.search(r'\.(?:m3u8|mp4)(?:$|[?#])', urlparse(url).path, re.I))
 
     def _probe_media(self, url):
-        # 真直链门禁：m3u8 必须返回 #EXTM3U，mp4 必须为视频响应/ ftyp
+        # 真直链门禁（≤2s 探活）：m3u8 必须返回 #EXTM3U，mp4 必须为视频响应/ ftyp
         if not self._is_media(url):
             return ''
         session = self._get_session()
@@ -104,7 +100,7 @@ class Spider(Spider):
             from urllib.parse import urlparse
             rsp = session.get(
                 url, headers=dict(self.headers, Range='bytes=0-4095'),
-                timeout=(5, 10), verify=False, stream=True,
+                timeout=(2, 2), verify=False, stream=True,
                 proxies=session.proxies or None)
             data = next(rsp.iter_content(4096), b'')
             ctype = rsp.headers.get('Content-Type', '').lower()
@@ -176,7 +172,7 @@ class Spider(Spider):
     def _parse_list(self, page_html):
         items, seen = [], set()
         pattern = re.compile(
-            r'href="/video/play/(\d+)-\d+-\d+\.html"[\s\S]*?'
+            r'href="/av/(\d+)-\d+-\d+\.html"[\s\S]*?'
             r'data-src="([^"]+)"\s+alt="([^"]*)"[\s\S]*?bg-black[^>]*>([\d:]+)<')
         for m in pattern.finditer(page_html or ''):
             vid = m.group(1)
@@ -194,25 +190,28 @@ class Spider(Spider):
                 'filters': {}}
 
     def homeVideoContent(self):
-        return {'list': self._parse_list(self._fetch('/video/Categories/1-1.html'))[:40]}
+        return {'list': self._parse_list(self._fetch('/cat/1.html'))[:40]}
 
     def categoryContent(self, tid, pg, filter, extend):
         pg = int(pg or 1)
-        page = self._fetch('/video/Categories/%s-%s.html' % (tid, pg))
+        path = '/cat/%s.html' % tid if pg <= 1 else '/cat/%s-%s.html' % (tid, pg)
+        page = self._fetch(path)
         items = self._parse_list(page)
-        pages = [int(x) for x in re.findall(
-            r'/video/Categories/%s-(\d+)\.html' % re.escape(str(tid)), page)]
-        pagecount = max(pages) if pages else pg
+        # 站点只给下一页链接、无总页数：有下一页则 pagecount=pg+1
+        has_next = ('/cat/%s-%s.html' % (tid, pg + 1)) in page
+        pagecount = pg + 1 if has_next else pg
         return {'list': items, 'page': pg, 'pagecount': pagecount,
                 'limit': len(items) or 20, 'total': pagecount * (len(items) or 20)}
 
     def detailContent(self, ids):
         vid = re.search(r'(\d+)', str(ids[0] if isinstance(ids, (list, tuple)) else ids)).group(1)
-        page = self._fetch('/video/play/%s-1-1.html' % vid)
+        page = self._fetch('/av/%s-1-1.html' % vid)
         if not page:
             return {'list': []}
-        tm = re.search(r'<title>(.*?)</title>', page, re.S)
-        title = self._clean(tm.group(1)).split('_')[0].strip() if tm else ''
+        tm = (re.search(r'property="og:title"\s+content="([^"]+)"', page)
+              or re.search(r'<title>(.*?)</title>', page, re.S))
+        title = self._clean(tm.group(1)) if tm else ''
+        title = re.sub(r'\s*-\s*一起草$', '', title).strip()
         pm = re.search(r'property="og:image"\s+content="([^"]+)"', page)
         urls, seen = [], set()
         for m in re.finditer(r'(https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*)', page):
@@ -220,7 +219,7 @@ class Spider(Spider):
             if u not in seen:
                 seen.add(u)
                 urls.append(u)
-        detail_url = self.host + '/video/play/%s-1-1.html' % vid
+        detail_url = self.host + '/av/%s-1-1.html' % vid
         eps = ['%s$%s@@%s' % ('播放' if i == 1 else '播放%d' % i, u, detail_url)
                for i, u in enumerate(urls, 1)]
         return {'list': [{
@@ -232,10 +231,12 @@ class Spider(Spider):
 
     def searchContent(self, key, quick, pg='1'):
         pg = int(pg or 1)
-        items = self._parse_list(self._fetch(
-            '/search/keyword/page/%s/wd/%s.html' % (pg, quote(key))))
-        return {'list': items, 'page': pg,
-                'pagecount': pg + 1 if len(items) >= 12 else pg,
+        # 新站搜索单页返回（无分页链接），pg>1 无更多结果
+        items = []
+        if pg <= 1:
+            items = self._parse_list(self._fetch(
+                '/so/wd/%s.html' % quote(key)))
+        return {'list': items, 'page': pg, 'pagecount': pg,
                 'limit': len(items) or 12, 'total': len(items)}
 
     def playerContent(self, flag, id, vipFlags):

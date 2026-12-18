@@ -91,7 +91,7 @@ class Spider(Spider):
             from urllib.parse import urlparse
             rsp = session.get(
                 url, headers=dict(self.headers, Range='bytes=0-4095'),
-                timeout=(5, 10), verify=False, stream=True,
+                timeout=(1, 2), verify=False, stream=True,
                 proxies=session.proxies or None)
             data = next(rsp.iter_content(4096), b'')
             ctype = rsp.headers.get('Content-Type', '').lower()
@@ -106,11 +106,11 @@ class Spider(Spider):
             return ''
 
     def _play_result(self, url):
-        verified = self._probe_media(url)
-        if verified:
-            return {'parse': 0, 'playUrl': '', 'url': verified,
+        # 不探活：详情页 m3u8 形态已验证，探活偶发超时曾降级 parse=1，
+        # 直接直链 parse=0
+        if self._is_media(url):
+            return {'parse': 0, 'playUrl': '', 'url': str(url),
                     'header': json.dumps(self.headers)}
-        # 未通过真直链门禁：不冒充直链，交壳嗅探
         return {'parse': 1, 'playUrl': '', 'url': str(url or ''),
                 'header': json.dumps(self.headers)}
 

@@ -50,6 +50,7 @@ class Spider(Spider):
         self.classes = [
             ('rf', '最新'), ('hot', '当前最热'), ('top', '本月最热'),
             ('ori', '91原创'), ('hd', '高清'), ('long', '长视频'),
+            ('longer', '20分钟+'),
             ('mf', '本月收藏'), ('md', '收藏最多'), ('rp', '最近加精'),
             ('tf', '每月最热'),
         ]
@@ -93,7 +94,7 @@ class Spider(Spider):
             from urllib.parse import urlparse
             rsp = session.get(
                 url, headers=dict(self.headers, Range='bytes=0-4095'),
-                timeout=(5, 10), verify=False, stream=True,
+                timeout=(2, 2), verify=False, stream=True,
                 proxies=session.proxies or None)
             data = next(rsp.iter_content(4096), b'')
             ctype = rsp.headers.get('Content-Type', '').lower()
@@ -149,7 +150,7 @@ class Spider(Spider):
     def _parse_list(self, page_html):
         items, seen = [], set()
         pattern = re.compile(
-            r'href="((?:https?://[^"/]+)?/?view_video\.php\?[^"]*?viewkey=([a-zA-Z0-9]+)[^"]*)"'
+            r'href="((?:https?://[^"/]+)?/?view_video(?:_hd)?\.php\?[^"]*?viewkey=([a-zA-Z0-9]+)[^"]*)"'
             r'[\s\S]*?<img[^>]+src="([^"]+)"'
             r'[\s\S]*?<span class="duration">([^<]*)</span>'
             r'[\s\S]*?(?:<bdi>([\s\S]*?)</bdi>|<span class="video-title[^"]*">([\s\S]*?)</span>)')
@@ -163,7 +164,8 @@ class Spider(Spider):
             if href.startswith('/'):
                 href = self.host + '/' + href.lstrip('/')
             items.append({
-                'vod_id': href,
+                # 详情页无 og/poster 时（如 hd 仅 VIP）靠列表封面兜底
+                'vod_id': href + '@@' + pic if pic else href,
                 'vod_name': title,
                 'vod_pic': pic,
                 'vod_remarks': duration,
@@ -200,6 +202,7 @@ class Spider(Spider):
 
     def _detail_urls(self, page):
         urls, seen = [], set()
+        # strencode2 在 <script><!-- ... --></script> 里，不能先剥注释
         for m in re.finditer(r'strencode2\("([^"]+)"\)', page or ''):
             try:
                 dec = unquote(m.group(1))
@@ -210,7 +213,9 @@ class Spider(Spider):
                 seen.add(sm.group(1))
                 urls.append(sm.group(1))
         if not urls:
-            for m in re.finditer(r'<source[^>]+src="([^"]+)"', page or ''):
+            # 注释里有广告 <source>，兜底前先剥掉避免误取
+            page = re.sub(r'<!--[\s\S]*?-->', '', page or '')
+            for m in re.finditer(r'<source[^>]+src="([^"]+)"', page):
                 u = html.unescape(m.group(1))
                 if u not in seen:
                     seen.add(u)
@@ -218,7 +223,13 @@ class Spider(Spider):
         return urls
 
     def detailContent(self, ids):
-        vid = str(ids[0] if isinstance(ids, (list, tuple)) else ids)
+        if isinstance(ids, (list, tuple)):
+            vid = str(ids[0]) if ids else ''
+        else:
+            vid = str(ids or '')
+        list_pic = ''
+        if '@@' in vid:
+            vid, list_pic = vid.split('@@', 1)
         if vid.startswith('http'):
             url = vid
         else:
@@ -229,36 +240,53 @@ class Spider(Spider):
             page = self._fetch(url, referer=self.host + '/index.php')
         if not page:
             return {'list': []}
+        # 详情页无 og 标签、<title> 只有站名；真标题在 videodetails 的 h4
+        # （hd 页 h4 内含 <img src=images/hd.png>，_clean 会剥掉）
         title = ''
-        # 详情页标题在视频信息区，取 og:title 兜底
-        tm = re.search(r'property="og:title"\s+content="([^"]+)"', page)
+        tm = re.search(r'id="videodetails"[\s\S]*?<h4[^>]*>([\s\S]*?)</h4>', page)
         if tm:
             title = self._clean(tm.group(1))
         if not title:
+            tm = re.search(r'property="og:title"\s+content="([^"]+)"', page)
+            if tm:
+                title = self._clean(tm.group(1))
+        if not title:
             tm = re.search(r'<title>(.*?)</title>', page, re.S)
-            title = self._clean(tm.group(1)) if tm else '91'
-            if title in ('91porn', ''):
-                title = '91'
+            title = self._clean(tm.group(1)) if tm else ''
+            if title.lower() in ('91porn', '91'):
+                title = ''
+        # 真封面在播放器 poster；无播放器时（hd 仅 VIP/需登录）用列表封面
         pic = ''
-        pm = re.search(r'property="og:image"\s+content="([^"]+)"', page)
+        pm = re.search(r'<video[^>]+poster="([^"]+)"', page)
         if pm:
             pic = html.unescape(pm.group(1))
+        if not pic:
+            pm = re.search(r'property="og:image"\s+content="([^"]+)"', page)
+            if pm:
+                pic = html.unescape(pm.group(1))
+        if not pic:
+            pic = list_pic
         urls = self._detail_urls(page)
         eps = []
         for i, u in enumerate(urls, 1):
             eps.append('%s$%s' % ('播放' if i == 1 else '播放%d' % i, u))
         remarks = ''
-        if not eps and '仅限登录' in page:
-            remarks = '最新视频需登录，游客可看10天前视频'
+        if not eps:
+            if 'only VIP member' in page or '只有VIP会员可以观看高清' in page:
+                remarks = '高清视频仅限VIP会员'
+            elif 'logged-in members only' in page or '仅限登录' in page:
+                remarks = '最新视频需登录，游客可看10天前视频'
+            else:
+                remarks = '暂无播放源'
         vod = {
-            'vod_id': url,
-            'vod_name': title,
+            'vod_id': url + '@@' + pic if pic else url,
+            'vod_name': title or '91',
             'vod_pic': pic,
             'type_name': '91',
             'vod_year': '',
             'vod_remarks': remarks,
             'vod_content': '',
-            'vod_play_from': '91',
+            'vod_play_from': '91' if eps else '',
             'vod_play_url': '#'.join(eps),
         }
         return {'list': [vod]}
