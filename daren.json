@@ -58,6 +58,16 @@
    "filterable": 0
   },
   {
+   "key": "黑料网",
+   "name": "黑料网",
+   "type": 3,
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/heiliaowang.py",
+   "searchable": 1,
+   "quickSearch": 0,
+   "filterable": 0,
+   "changeable": 1
+  },
+  {
    "key": "MissAV",
    "name": "MissAV",
    "type": 3,
