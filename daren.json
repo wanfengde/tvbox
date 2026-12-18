@@ -1,6 +1,63 @@
 {
  "sites": [
   {
+   "key": "51chigua",
+   "name": "51吃瓜",
+   "type": 3,
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/chigua51_clean.py",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 0,
+   "changeable": 1,
+   "style": {
+    "type": "rect",
+    "ratio": 1.78
+   },
+   "ext": "https://awzqmld.lbppurfvw.cc"
+  },
+  {
+   "key": "meiridasai",
+   "name": "每日大赛",
+   "type": 3,
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/meiridasai_gate.py",
+   "ext": "https://appear.mvoluxyv.cc",
+   "searchable": 1,
+   "quickSearch": 1,
+   "filterable": 0,
+   "changeable": 1,
+   "style": {
+    "type": "rect",
+    "ratio": 1.78
+   }
+  },
+  {
+   "key": "heiliaobdy",
+   "name": "黑料不打烊",
+   "type": 3,
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/heiliaobdy.py",
+   "searchable": 1,
+   "quickSearch": 0,
+   "filterable": 0
+  },
+  {
+   "key": "chiguabaoliao",
+   "name": "吃瓜爆料网",
+   "type": 3,
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/chiguabaoliao.py",
+   "searchable": 1,
+   "quickSearch": 0,
+   "filterable": 0
+  },
+  {
+   "key": "baoliao911",
+   "name": "911爆料网",
+   "type": 3,
+   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/baoliao911.py",
+   "searchable": 1,
+   "quickSearch": 0,
+   "filterable": 0
+  },
+  {
    "key": "MissAV",
    "name": "MissAV",
    "type": 3,
@@ -115,21 +172,6 @@
    }
   },
   {
-   "key": "51chigua",
-   "name": "51吃瓜",
-   "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/chigua51_gate2.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 0,
-   "changeable": 1,
-   "style": {
-    "type": "rect",
-    "ratio": 1.78
-   },
-   "ext": "https://awzqmld.lbppurfvw.cc"
-  },
-  {
    "key": "91",
    "name": "91",
    "type": 3,
@@ -194,21 +236,6 @@
    "name": "黄色仓库3",
    "type": 3,
    "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/hsck55_gate.py",
-   "searchable": 1,
-   "quickSearch": 1,
-   "filterable": 0,
-   "changeable": 1,
-   "style": {
-    "type": "rect",
-    "ratio": 1.78
-   }
-  },
-  {
-   "key": "meiridasai",
-   "name": "每日大赛",
-   "type": 3,
-   "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/meiridasai_gate.py",
-   "ext": "https://appear.mvoluxyv.cc",
    "searchable": 1,
    "quickSearch": 1,
    "filterable": 0,
