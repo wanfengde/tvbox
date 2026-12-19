@@ -129,6 +129,20 @@
       }
     },
     {
+      "key": "Pornhub",
+      "name": "P站",
+      "type": 3,
+      "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/pornhub.py",
+      "searchable": 1,
+      "quickSearch": 0,
+      "filterable": 0,
+      "changeable": 1,
+      "style": {
+        "type": "rect",
+        "ratio": 1.78
+      }
+    },
+    {
       "key": "jiujiusese",
       "name": "久久瑟瑟",
       "type": 3,

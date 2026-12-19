@@ -1,0 +1,294 @@
+# -*- coding: utf-8 -*-
+# P站 Pornhub - OK影视+ Python源
+# 官方无独立镜像域名: pornhub.org/.net/.sexy等全部301跳回www.pornhub.com(假镜像),
+# pornhub.casa/.is连不上。只能走官方区域子域(同站内容/分类/搜索路径一致):
+# cn/jp/de/es/fr/it/pt.pornhub.com + www垫底。单请求顺序试、锁定胜出、总封顶7秒。
+# 封面 pix-cdn77.phncdn.com 需Referer(无Referer 403),走proxyUrl带siteKey代理抓图。
+# 详情 mediaDefinitions 只取原视频hls线路(按清晰度),不扫全页m3u8防广告。
+import html
+import json
+import re
+import sys
+import time
+from urllib.parse import quote, urlparse
+
+sys.path.append('..')
+from base.spider import Spider
+
+
+class Spider(Spider):
+    _PAGE_CACHE = {}
+    _GOOD_HOST = ''
+
+    def getName(self):
+        return 'Pornhub'
+
+    HOSTS = ('https://cn.pornhub.com',
+             'https://jp.pornhub.com',
+             'https://de.pornhub.com',
+             'https://es.pornhub.com',
+             'https://fr.pornhub.com',
+             'https://www.pornhub.com')
+
+    # (tid, 名称) tid=分类id; mr最新 mv最多观看 tr最高评分
+    CLASSES = [
+        ('mr', '最新'), ('mv', '热门'), ('tr', '最佳'),
+        ('1', '亚洲'), ('111', '日本'), ('103', '韩国'),
+        ('3', '素人'), ('28', '熟女'), ('29', '辣妈'),
+        ('8', '巨乳'), ('27', '女同'), ('35', '爆菊'),
+        ('13', '口交'), ('15', '中出'), ('16', '射精'),
+        ('26', '拉丁'), ('17', '黑人'), ('101', '印度'),
+        ('98', '阿拉伯'), ('4', '肥臀'), ('41', '第一视角'),
+        ('57', '合集'), ('69', '潮吹'), ('25', '跨种族'),
+    ]
+
+    BLOCK = ('萝莉', '幼女', '未成年', 'teen', 'schoolgirl', '偷拍',
+             '强奸', '迷奸', 'incest', '乱伦', 'step', '学生', '校园',
+             'underage', 'hidden cam', '18岁', '18 year')
+
+    def init(self, extend=''):
+        self.hosts = list(self.HOSTS)
+        self.host = self.hosts[0]
+        self._good = type(self)._GOOD_HOST
+        try:
+            if isinstance(extend, dict):
+                extend = extend.get('host', '')
+            ext = str(extend or '').strip()
+            if ext.startswith('{'):
+                ext = json.loads(ext).get('host', '')
+            if ext.startswith('http'):
+                ext = ext.rstrip('/')
+                self.hosts = [ext] + [h for h in self.hosts if h != ext]
+                self.host = ext
+        except Exception:
+            pass
+        self.UA = ('Mozilla/5.0 (Linux; Android 13; SM-S918B) '
+                   'AppleWebKit/537.36 (KHTML, like Gecko) '
+                   'Chrome/120.0.6099.230 Mobile Safari/537.36')
+        self.headers = {
+            'User-Agent': self.UA,
+            'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'Referer': self.host + '/',
+        }
+        self.REFERER = self.host + '/'
+        try:
+            import requests
+            self.session = requests.Session()
+            self.session.headers.update(self.headers)
+        except Exception:
+            self.session = None
+
+    def _fetch(self, path):
+        if self.session is None:
+            return ''
+        cached = type(self)._PAGE_CACHE.get(path)
+        if cached and time.time() - cached[0] < 300:
+            return cached[1]
+        hosts = list(self.hosts)
+        if self._good in hosts:
+            hosts.remove(self._good)
+            hosts.insert(0, self._good)
+        deadline = time.time() + 7
+        for host in hosts[:3]:
+            if time.time() > deadline:
+                break
+            try:
+                r = self.session.get(
+                    host + path,
+                    headers=dict(self.headers, Referer=host + '/'),
+                    timeout=(2, 5), verify=False)
+                r.encoding = 'utf-8'
+                # 内容校验: 须含视频卡/播放数据, 防验证页误判成功
+                if r.status_code == 200 and (
+                        'data-video-vkey' in r.text
+                        or 'mediaDefinitions' in r.text):
+                    self._good = host
+                    type(self)._GOOD_HOST = host
+                    self.host = host
+                    self.REFERER = host + '/'
+                    type(self)._PAGE_CACHE[path] = (time.time(), r.text)
+                    return r.text
+            except Exception:
+                continue
+        return ''
+
+    def _blocked(self, title):
+        low = (title or '').lower()
+        return any(w in low for w in self.BLOCK)
+
+    def _pic(self, pic):
+        pic = html.unescape((pic or '').strip())
+        if not pic.startswith('http') or 'do=py' in pic:
+            return pic
+        try:
+            return self.proxyUrl({'type': 'img', 'url': pic})
+        except Exception:
+            pass
+        try:
+            base = self.getProxyUrl() or ''
+            key = getattr(self, 'siteKey', '') or ''
+            if base:
+                sep = '&' if '?' in base else '?'
+                return (base + sep + 'siteKey=' + quote(key, safe='')
+                        + '&type=img&url=' + quote(pic, safe=''))
+        except Exception:
+            pass
+        return pic
+
+    def _cards(self, page):
+        items, seen = [], set()
+        for m in re.finditer(
+                r'data-video-vkey="([a-z0-9]+)"(.*?)(?=data-video-vkey=|</ul>)',
+                page or '', re.S):
+            vkey, body = m.group(1), m.group(2)
+            if vkey in seen:
+                continue
+            im = re.search(r'<img class="videoThumb[^>]*src="([^"]+)"[^>]*'
+                           r'alt="([^"]*)"', body, re.S)
+            if not im:
+                im2 = re.search(r'alt="([^"]*)"[^>]*>', body)
+                title = html.unescape(im2.group(1)).strip() if im2 else ''
+                pic = ''
+            else:
+                pic, title = im.group(1), html.unescape(im.group(2)).strip()
+            if not title or self._blocked(title):
+                continue
+            dur = re.search(r'<span class="time">([^<]+)</span>', body)
+            seen.add(vkey)
+            items.append({
+                'vod_id': vkey,
+                'vod_name': title[:80],
+                'vod_pic': self._pic(pic),
+                'vod_remarks': dur.group(1).strip() if dur else '',
+            })
+            if len(items) >= 24:
+                break
+        return items
+
+    def _list(self, path, pg):
+        items = self._cards(self._fetch(path))
+        return {'page': pg, 'pagecount': pg + 1 if items else pg,
+                'limit': len(items), 'total': len(items), 'list': items}
+
+    @staticmethod
+    def _pg(pg):
+        try:
+            return max(1, int(pg))
+        except Exception:
+            return 1
+
+    def homeContent(self, filter=False):
+        return {'class': [{'type_id': c, 'type_name': n}
+                           for c, n in self.CLASSES],
+                'filters': {}, 'list': []}
+
+    def homeVideoContent(self):
+        return {'list': self._cards(self._fetch('/video?o=mv'))}
+
+    def categoryContent(self, tid, pg=1, filter=False, extend=None):
+        pg = self._pg(pg)
+        tid = str(tid or 'mv')
+        if tid in ('mr', 'mv', 'tr'):
+            path = '/video?o=%s&page=%d' % (tid, pg)
+        elif tid.isdigit():
+            path = '/video?c=%s&page=%d' % (tid, pg)
+        else:  # 中文分类名映射
+            mp = {n: c for c, n in self.CLASSES}
+            tid = mp.get(tid, 'mv')
+            return self.categoryContent(tid, pg, filter, extend)
+        return self._list(path, pg)
+
+    def searchContent(self, key, quick=False, pg=1):
+        pg = self._pg(pg)
+        if self._blocked(key):
+            return {'page': pg, 'pagecount': pg, 'limit': 0,
+                    'total': 0, 'list': []}
+        path = '/video/search?search=%s&page=%d' % (quote(str(key)), pg)
+        return self._list(path, pg)
+
+    def detailContent(self, ids):
+        vkey = ids[0] if isinstance(ids, (list, tuple)) else ids
+        vkey = str(vkey or '')
+        m = re.search(r'viewkey=([a-z0-9]+)', vkey)
+        if m:
+            vkey = m.group(1)
+        page = self._fetch('/view_video.php?viewkey=' + quote(vkey))
+        plays = []
+        # 逐条取hls原视频线路(数组后段混get_media的mp4条目,整体json解析会断)
+        seen = set()
+        for q, url in re.findall(
+                r'"format":"hls","videoUrl":"([^"]+)","quality":"(\d+)"',
+                page):
+            url, q = url, q
+            plays.append((q, url))
+        # 上面捕获顺序为(url,quality)时交换
+        fixed = []
+        for a, b in plays:
+            q, url = (a, b) if a.isdigit() else (b, a)
+            url = url.replace('\\/', '/')
+            if url.startswith('http') and q not in seen:
+                seen.add(q)
+                fixed.append((q + 'P', url))
+        plays = sorted(fixed, key=lambda x: -int(x[0][:-1]))
+        tm = re.search(r'<title>([^<]+)</title>', page)
+        title = html.unescape(tm.group(1)).strip() if tm else vkey
+        title = re.sub(r'\s*[-|].*Pornhub.*$', '', title, flags=re.I).strip()
+        if self._blocked(title):
+            return {'list': []}
+        pm = re.search(r'og:image" content="([^"]+)"', page)
+        vod = {
+            'vod_id': vkey,
+            'vod_name': title[:100],
+            'vod_pic': self._pic(pm.group(1) if pm else ''),
+            'vod_play_from': '$$$'.join(l for l, _ in plays) or 'Pornhub',
+            'vod_play_url': '$$$'.join('播放$' + u for _, u in plays),
+        }
+        return {'list': [vod]}
+
+    def playerContent(self, flag, id, vipFlags=None):
+        url = re.sub(r'[\s\x00-\x1f]+', '', str(id or ''))
+        url = url.replace('\\r', '').replace('\\n', '').replace('\\/', '/')
+        return {'parse': 0, 'playUrl': '', 'url': url,
+                'header': json.dumps({
+                    'User-Agent': self.UA,
+                    'Referer': self.host + '/',
+                })}
+
+    def proxy(self, param):
+        try:
+            if isinstance(param, str):
+                param = json.loads(param)
+            param = param or {}
+            url = param.get('url', '')
+            if param.get('type') != 'img' or not url:
+                return [404, 'text/plain', '', {}]
+            import requests
+            getter = self.session.get if self.session else requests.get
+            r = getter(url, headers={
+                'User-Agent': self.UA,
+                'Accept': 'image/jpeg,image/png,image/*;q=0.8',
+                'Referer': self.REFERER,
+            }, timeout=(3, 6), verify=False)
+            c = r.content or b''
+            if c[:3] == b'\xff\xd8\xff':
+                ct = 'image/jpeg'
+            elif c[:8] == b'\x89PNG\r\n\x1a\n':
+                ct = 'image/png'
+            elif c[:4] == b'RIFF' and c[8:12] == b'WEBP':
+                ct = 'image/webp'
+            else:
+                return [404, 'text/plain', '', {}]
+            return [200, ct, c, {}]
+        except Exception:
+            return [404, 'text/plain', '', {}]
+
+    def isVideoFormat(self, url):
+        return bool(re.search(r'\.(?:m3u8|mp4)(?:$|[?#])',
+                              urlparse(str(url)).path, re.I))
+
+    def manualVideoCheck(self):
+        return False
+
+    def destroy(self):
+        pass
