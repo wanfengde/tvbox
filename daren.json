@@ -160,7 +160,7 @@
       "key": "xingba",
       "name": "杏吧",
       "type": 3,
-      "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/xingba.py",
+      "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/adult/xingba_v2.py",
       "searchable": 1,
       "quickSearch": 0,
       "filterable": 0,
