@@ -461,3 +461,10 @@ for _v8_m in ('homeVideoContent', 'categoryContent', 'detailContent', 'searchCon
                 return _v8_fix_result(self, orig(self, *a, **k))
             return wrapped
         setattr(Spider, _v8_m, _v8_make(_v8_orig))
+
+
+# ---- 封面 localProxy 别名修复（2026-12-19 全量排查）----
+# vod_pic 走 proxy 取图，但此前只重写 proxy、删了 localProxy，
+# OK影视+ 壳端按 localProxy 分发取图会落到基类默认 404（色块占位）。
+if hasattr(Spider, 'proxy'):
+    Spider.localProxy = Spider.proxy
