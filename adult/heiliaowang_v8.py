@@ -1,18 +1,31 @@
 # -*- coding: utf-8 -*-
-# 黑料网 极简版：requests+re，国内镜像多域名短超时，失败返回空结构
+# 黑料网 v8 - OK影视+ 干净重写(2026-12-20 主动排查同类问题)
+# v7问题: 核心+v4/v5/v6/v7四层补丁叠加(约33KB);v4层 with _V4_LOCK
+# 包住整个多域名请求循环锁内发请求(单次最长7秒),用户连点分类串行排队;
+# 每实例新建Session逐类重新DNS+TLS+重定向握手;核心_fetch再顺序试域名
+# 与v4层叠加;分类页200-330KB冷请求1.6-4秒,无预取,慢网络后面分类超时。
+# v8最优一次做全: 锁只护缓存不护网络,类级共享Session连接复用,
+# 镜像按实测最坏延迟排序(国内镜像在前/官方域名兜底),单域名(1.0,2.5)
+# 快速切换,总封顶6秒最多3域名(流式读超封顶即弃),坏域名熔断60秒,
+# 页面+分类结果长缓存30分钟/失败回退旧缓存/壳缓存存分类结果,
+# 首页后预取全部分类(等用户空闲2秒,短预算3.5秒,不阻塞用户请求),
+# homeContent零秒只出分类,列表限24条,分类第1页用规范路径少一次重定向。
+# 封面加密图: proxyUrl(params)带siteKey生成+proxy(param)承接解密
+# (Crypto优先,纯Python AES兜底);详情只取data-config的video原线路
+# (广告字段哈希黑名单剔除,player.php加密播放串行紧预算),播放parse:0不探活。
 import base64
 import html
 import json
 import re
 import sys
+import threading
 import time
 from urllib.parse import quote
 
 sys.path.append('..')
 from base.spider import Spider
 
-# ---- 纯 Python AES-128-CBC 解密兜底（壳内无 Crypto/cryptography 时用）----
-# S 盒生成与密钥扩展取自瓜子源；解密用逆 T 表，200KB 图约 0.3 秒量级。
+# ---- 纯 Python AES-128-CBC 解密兜底(壳内无 Crypto 时用) ----
 _IMG_SBOX = []
 _IMG_INV_SBOX = []
 _IMG_TD = None
@@ -93,7 +106,8 @@ def _img_td_tables():
 def _img_aes_cbc_decrypt(data, key, iv):
     td0, td1, td2, td3, mul = _img_td_tables()
     w = _img_expand_key(key)
-    words = [int.from_bytes(bytes(w[i * 4:i * 4 + 4]), 'big') for i in range(44)]
+    words = [int.from_bytes(bytes(w[i * 4:i * 4 + 4]), 'big')
+             for i in range(44)]
 
     def inv_mix_word(x):
         a, b, c, d = (x >> 24) & 255, (x >> 16) & 255, (x >> 8) & 255, x & 255
@@ -111,18 +125,25 @@ def _img_aes_cbc_decrypt(data, key, iv):
     prev = int.from_bytes(iv, 'big')
     for i in range(0, len(data) - 15, 16):
         blk = data[i:i + 16]
-        s = [int.from_bytes(blk[j * 4:j * 4 + 4], 'big') ^ rk[0][j] for j in range(4)]
+        s = [int.from_bytes(blk[j * 4:j * 4 + 4], 'big') ^ rk[0][j]
+             for j in range(4)]
         for r in range(1, 10):
             k = rk[r]
-            s = [td0[(s[0] >> 24) & 255] ^ td1[(s[3] >> 16) & 255] ^ td2[(s[2] >> 8) & 255] ^ td3[s[1] & 255] ^ k[0],
-                 td0[(s[1] >> 24) & 255] ^ td1[(s[0] >> 16) & 255] ^ td2[(s[3] >> 8) & 255] ^ td3[s[2] & 255] ^ k[1],
-                 td0[(s[2] >> 24) & 255] ^ td1[(s[1] >> 16) & 255] ^ td2[(s[0] >> 8) & 255] ^ td3[s[3] & 255] ^ k[2],
-                 td0[(s[3] >> 24) & 255] ^ td1[(s[2] >> 16) & 255] ^ td2[(s[1] >> 8) & 255] ^ td3[s[0] & 255] ^ k[3]]
+            s = [td0[(s[0] >> 24) & 255] ^ td1[(s[3] >> 16) & 255]
+                 ^ td2[(s[2] >> 8) & 255] ^ td3[s[1] & 255] ^ k[0],
+                 td0[(s[1] >> 24) & 255] ^ td1[(s[0] >> 16) & 255]
+                 ^ td2[(s[3] >> 8) & 255] ^ td3[s[2] & 255] ^ k[1],
+                 td0[(s[2] >> 24) & 255] ^ td1[(s[1] >> 16) & 255]
+                 ^ td2[(s[0] >> 8) & 255] ^ td3[s[3] & 255] ^ k[2],
+                 td0[(s[3] >> 24) & 255] ^ td1[(s[2] >> 16) & 255]
+                 ^ td2[(s[1] >> 8) & 255] ^ td3[s[0] & 255] ^ k[3]]
         k = rk[10]
         plain = bytearray()
         for j in range(4):
-            word = bytes([inv[(s[j] >> 24) & 255], inv[(s[(j - 1) % 4] >> 16) & 255],
-                          inv[(s[(j - 2) % 4] >> 8) & 255], inv[s[(j - 3) % 4] & 255]])
+            word = bytes([inv[(s[j] >> 24) & 255],
+                          inv[(s[(j - 1) % 4] >> 16) & 255],
+                          inv[(s[(j - 2) % 4] >> 8) & 255],
+                          inv[s[(j - 3) % 4] & 255]])
             plain += (int.from_bytes(word, 'big') ^ k[j]).to_bytes(4, 'big')
         cur = int.from_bytes(blk, 'big')
         out += (int.from_bytes(plain, 'big') ^ prev).to_bytes(16, 'big')
@@ -130,136 +151,231 @@ def _img_aes_cbc_decrypt(data, key, iv):
     return bytes(out)
 
 
-
 class Spider(Spider):
     _CACHE = {}
+    _RESULT = {}
     _GOOD = ''
+    _BAD = {}
+    _SESSION = None
+    _LOCK = threading.Lock()
+    _PREFETCHED = False
+    _LAST_USER = 0.0
+
+    NAME = '黑料网'
+    CACHE_PREFIX = 'heiliaowangv8:'
     IMG_KEY = b'f5d965df75336270'
     IMG_IV = b'97b60394abc2fbe1'
-    HOSTS = ['https://a1.bgvehsqq.cc', 'https://a1.jbkjahkk.cc', 'https://heiliao.com', 'https://b2.jbkjahkk.cc']
+    HOSTS = ['https://a1.jbkjahkk.cc', 'https://b2.jbkjahkk.cc', 'https://og4mb.jbkjahkk.cc', 'https://heiliao.com']
     CLASSES = [('hlcg', '最新黑料'), ('jrrs', '今日热瓜'), ('jqrm', '热门黑料'), ('lsdg', '经典黑料'), ('whhl', '网红黑料'), ('mxcw', '明星丑闻'), ('djbl', '独家爆料'), ('fczq', '反差专区'), ('thzq', '探花专区'), ('whhj', '网黄合集'), ('yqby', '有求必应'), ('ysdj', '成人短剧'), ('ycsq', '原创社区'), ('ttsq', '推特社区'), ('shxw', '社会新闻'), ('gchl', '官场爆料'), ('qqqw', '全球奇闻'), ('hlbg', '黑料爆改'), ('syzy', '深夜综艺'), ('mrrb', '日榜黑料'), ('zbjx', '周榜精选'), ('ybrg', '月榜热瓜')]
     HOME_SLUG = 'hlcg'
     DETAIL_SUF = '/'
     REFERER = 'https://heiliao.com/'
-    BLOCK = ('萝莉','幼女','未成年','童颜','少女','学生','校园','偷拍','偷窥','监控','乱伦','强奸','换脸','去衣','私拍流出','私密视频流出','视频泄密','流出','泄露','人兽','门事件','回家地址','我要爆料','赚钱福利','加入我们','使用帮助','了解黑料网','广告','推广','点击下载','下载APP','官方入口','注册送')
+    CAT_STYLE = 'root'
+    SEARCH_STYLE = 'index'
+    BLOCK = ('萝莉', '幼女', '未成年', '童颜', '少女', '学生', '校园', '偷拍', '偷窥', '监控', '乱伦', '强奸', '换脸', '去衣', '私拍流出', '私密视频流出', '视频泄密', '广告', '推广', '点击下载', '下载APP', '官方入口', '注册送')
     UA = ('Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 '
           '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36')
 
     def getName(self):
-        return '黑料网'
+        return self.NAME
 
     def init(self, extend=''):
         self.hosts = list(self.HOSTS)
-        self.session = None
-
-    def isVideoFormat(self, url):
-        return bool(re.search(r'\.(m3u8|mp4)(\?|$)', str(url or '')))
-
-    def manualVideoCheck(self):
-        return False
-
-    def destroy(self):
-        pass
-
-    def _sess(self):
-        if getattr(self, 'session', None) is None:
-            try:
-                import requests
-                self.session = requests.Session()
-            except Exception:
-                self.session = False
-        return self.session or None
-
-    def _fetch(self, path, referer=''):
-        try:
-            hit = type(self)._CACHE.get(path)
-            if hit and time.time() - hit[0] < 300:
-                return hit[1]
-            sess = self._sess()
-            if sess is None:
-                return ''
-            hosts = list(getattr(self, 'hosts', self.HOSTS))
-            good = type(self)._GOOD
-            if good in hosts:
-                hosts.remove(good); hosts.insert(0, good)
-            is_player = path.startswith('/player.php')
-            deadline = time.time() + (24 if is_player else 8)
-            for host in hosts:
-                left = deadline - time.time()
-                if left < 1:
-                    break
-                try:
-                    read_to = min(11 if is_player else 6, max(1, left - 1))
-                    rsp = sess.get(host + path, headers={'User-Agent': self.UA,
-                        'Referer': referer or host + '/',
+        self.host = self.hosts[0]
+        self.headers = {'User-Agent': self.UA,
                         'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8',
-                        'Accept-Language': 'zh-CN,zh;q=0.9'},
-                        timeout=(2, read_to), verify=False)
-                    rsp.encoding = 'utf-8'
-                    text = rsp.text or ''
-                    if rsp.status_code == 200 and len(text) > 500 and ('/archives/' in text or 'm3u8' in text or 'eval(function' in text):
-                        m = re.match(r'(https?://[^/]+)', rsp.url or '')
-                        type(self)._GOOD = m.group(1) if m else host
-                        type(self)._CACHE[path] = (time.time(), text)
-                        return text
-                except Exception:
-                    continue
+                        'Accept-Language': 'zh-CN,zh;q=0.9',
+                        'Accept-Encoding': 'gzip'}
+        try:
+            if isinstance(extend, dict):
+                extend = extend.get('host', '')
+            ext = str(extend or '').strip()
+            if ext.startswith('{'):
+                ext = json.loads(ext).get('host', '')
+            if ext.startswith('http'):
+                ext = ext.rstrip('/')
+                self.hosts = [ext] + [h for h in self.hosts if h != ext]
+                self.host = ext
         except Exception:
             pass
+        try:
+            import requests
+            with type(self)._LOCK:
+                if type(self)._SESSION is None:
+                    type(self)._SESSION = requests.Session()
+            self.session = type(self)._SESSION
+        except Exception:
+            self.session = None
+
+    def _shell_get(self, key):
+        try:
+            v = self.getCache(key)
+            if isinstance(v, str) and v:
+                return json.loads(v)
+        except Exception:
+            pass
+        return None
+
+    def _shell_set(self, key, data):
+        try:
+            self.setCache(key, json.dumps(data, ensure_ascii=False))
+        except Exception:
+            pass
+
+    def _fetch(self, path, user=True, referer=''):
+        cls = type(self)
+        if user:
+            cls._LAST_USER = time.time()
+        if self.session is None:
+            return ''
+        with cls._LOCK:
+            hit = cls._CACHE.get(path)
+        if hit and time.time() - hit[0] < 1800:
+            return hit[1]
+        hosts = list(self.hosts)
+        good = cls._GOOD
+        if good in hosts:
+            hosts.remove(good)
+            hosts.insert(0, good)
+        now = time.time()
+        hosts.sort(key=lambda h: 1 if cls._BAD.get(h, 0) > now else 0)
+        is_player = path.startswith('/player.php')
+        deadline = time.time() + (6 if user else 3.5)
+        read_cap = 2.5 if user else 1.5
+        for host in hosts[:3]:
+            remain = deadline - time.time()
+            if remain < 1.0:
+                break
+            try:
+                r = self.session.get(
+                    host + path,
+                    headers=dict(self.headers,
+                                 Referer=referer or host + '/'),
+                    timeout=(1.0, max(0.8, min(read_cap, remain - 0.5))),
+                    verify=False, stream=True)
+                chunks = []
+                size = 0
+                for chunk in r.iter_content(65536):
+                    if chunk:
+                        chunks.append(chunk)
+                        size += len(chunk)
+                    if time.time() > deadline or size > 1500000:
+                        break
+                r.close()
+                text = b''.join(chunks).decode('utf-8', 'ignore')
+                low = text[:4000].lower()
+                ok = (r.status_code == 200 and len(text) > 500
+                      and 'checkpoint' not in low
+                      and 'just a moment' not in low
+                      and ('eval(function' in text if is_player else
+                           ('/archives/' in text or 'post-card' in text
+                            or 'm3u8' in text)))
+                if ok:
+                    with cls._LOCK:
+                        cls._GOOD = host
+                        cls._BAD.pop(host, None)
+                        cls._CACHE[path] = (time.time(), text)
+                    self.host = host
+                    return text
+                with cls._LOCK:
+                    cls._BAD[host] = time.time() + 60
+                    if cls._GOOD == host:
+                        cls._GOOD = ''
+            except Exception:
+                with cls._LOCK:
+                    cls._BAD[host] = time.time() + 60
+                    if cls._GOOD == host:
+                        cls._GOOD = ''
+                continue
+        if hit:
+            return hit[1]
         return ''
 
     @staticmethod
     def _clean(text):
         return html.unescape(re.sub(r'<[^>]+>', '', text or '')).strip()
 
-    def _proxy_pic(self, pic):
-        pic = (pic or '').strip()
+    def _blocked(self, title):
+        return any(w in (title or '') for w in self.BLOCK)
+
+    def _pic_url(self, pic):
+        pic = html.unescape((pic or '').strip())
+        m = re.match(r'^(https?://[^/?#]+)([^?#]*)(.*)$', pic, re.S)
+        if m:
+            pic = m.group(1) + re.sub(r'/+', '/', m.group(2)) + m.group(3)
         if not pic.startswith('http'):
             return pic
         try:
-            proxy = self.getProxyUrl()
+            return self.proxyUrl({'type': 'img', 'url': pic})
         except Exception:
-            proxy = ''
-        return proxy + '&type=img&url=' + quote(pic, safe='') if proxy else pic
+            pass
+        try:
+            base = self.getProxyUrl() or ''
+            key = getattr(self, 'siteKey', '') or ''
+            if base and key:
+                sep = '&' if '?' in base else '?'
+                return (base + sep + 'siteKey=' + quote(key, safe='')
+                        + '&type=img&url=' + quote(pic, safe=''))
+        except Exception:
+            pass
+        return pic
 
     def _parse_list(self, page):
         items, seen = [], set()
-        # 卡片内 h3 标题在封面图之前, 旧正则会把标题串到下一条; 按卡片分段取
-        hrefs = list(re.finditer(r'href="(?:https?://[^"]*)?/archives/(\d+)/"', page or ''))
-        for i, m in enumerate(hrefs):
-            seg = page[m.start():(hrefs[i + 1].start() if i + 1 < len(hrefs) else m.start() + 2500)]
-            tm = re.search(r'<h3[^>]*>([^<]+)</h3>', seg)
-            pm = re.search(r'z-image-loader-url="([^"]+)"', seg)
-            if not tm and 'result-title' in seg:  # 搜索页 result-thumb/result-title 结构
-                tm = re.search(r'class="result-title"[^>]*>(?:<[^>]+>)*([^<]+)<', seg) or \
-                    re.search(r'<img[^>]+alt="([^"]+)"', seg)
-                if not pm:
-                    pm = re.search(r'<img[^>]+src="(https?://[^"]+)"', seg)
-            if not tm:
-                continue
-            vid = m.group(1)
-            pic = html.unescape(pm.group(1)) if pm else ''
-            title = self._clean(tm.group(1))
-            if vid in seen or not title or any(w in title for w in self.BLOCK):
-                continue
-            seen.add(vid)
-            items.append({'vod_id': vid, 'vod_name': title,
-                           'vod_pic': self._proxy_pic(pic), 'vod_remarks': ''})
-        if len(items) < 5:
-            for m in re.finditer(r'href="/archives/(\d+)/"[\s\S]{0,800}?<img[^>]+(?:z-image-loader-url|src)="([^"]+)"[^>]*alt="([^"]+)"', page or ''):
-                vid, pic, title = m.group(1), html.unescape(m.group(2)), self._clean(m.group(3))
-                if vid in seen or not title or any(w in title for w in self.BLOCK):
+        pats = [
+            (re.compile(r'href="(?:https?://[^"]*)?/archives/(\d+)'
+                        r'(?:\.html|/)"[\s\S]{0,1500}?'
+                        r'(?:[xz]-(?:bg|image)-loader-url="([^"]+)"'
+                        r'|loadBannerDirect\(\'([^\']+)\')'
+                        r'[\s\S]{0,3000}?post-card-(?:bottom-)?title"'
+                        r'[^>]*>(?:\s*<p[^>]*>)?\s*([^<]+)<'), (2, 3, 4)),
+            (re.compile(r'href="(?:https?://[^"]*)?/archives/(\d+)/"'
+                        r'[\s\S]{0,1200}?z-image-loader-url="([^"]+)"'
+                        r'[\s\S]{0,2500}?<h3[^>]*>([^<]+)</h3>'),
+             (2, None, 3)),
+        ]
+        for pat, (gpic, gpic2, gtitle) in pats:
+            for m in pat.finditer(page or ''):
+                vid = m.group(1)
+                pic = html.unescape(m.group(gpic)
+                                    or (m.group(gpic2) if gpic2 else '')
+                                    or '')
+                title = self._clean(m.group(gtitle))
+                if vid in seen or not title or self._blocked(title):
                     continue
                 seen.add(vid)
-                items.append({'vod_id': vid, 'vod_name': title, 'vod_pic': self._proxy_pic(pic), 'vod_remarks': ''})
+                items.append({'vod_id': vid, 'vod_name': title[:80],
+                              'vod_pic': self._pic_url(pic),
+                              'vod_remarks': ''})
+                if len(items) >= 24:
+                    return items
+            if len(items) >= 5:
+                return items
         if len(items) < 5:
-            for m in re.finditer(r'"@id":\s*"[^"]*/archives/(\d+)/?",\s*"name":\s*"([^"]+)"', page or ''):
+            for m in re.finditer(
+                    r'href="/archives/(\d+)/"[\s\S]{0,800}?<img[^>]+'
+                    r'(?:z-image-loader-url|src)="([^"]+)"[^>]*'
+                    r'alt="([^"]+)"', page or ''):
+                vid, title = m.group(1), self._clean(m.group(3))
+                if vid in seen or not title or self._blocked(title):
+                    continue
+                seen.add(vid)
+                items.append({'vod_id': vid, 'vod_name': title[:80],
+                              'vod_pic': self._pic_url(
+                                  html.unescape(m.group(2))),
+                              'vod_remarks': ''})
+                if len(items) >= 24:
+                    break
+        if len(items) < 5:
+            for m in re.finditer(r'"@id":\s*"[^"]*/archives/(\d+)/?",\s*'
+                                 r'"name":\s*"([^"]+)"', page or ''):
                 vid, title = m.group(1), self._clean(m.group(2))
-                if vid in seen or not title or any(w in title for w in self.BLOCK):
+                if vid in seen or not title or self._blocked(title):
                     continue
                 seen.add(vid)
-                items.append({'vod_id': vid, 'vod_name': title, 'vod_pic': '', 'vod_remarks': ''})
-        return items
+                items.append({'vod_id': vid, 'vod_name': title[:80],
+                              'vod_pic': '', 'vod_remarks': ''})
+        return items[:24]
 
     @staticmethod
     def _pg(pg):
@@ -276,72 +392,156 @@ class Spider(Spider):
         if tid.isdigit() and int(tid) < len(self.CLASSES):
             return self.CLASSES[int(tid)][0]
         m = re.search(r'category/([A-Za-z0-9_-]+)', tid)
-        return m.group(1) if m else tid.split('/')[0]
+        if m:
+            return m.group(1)
+        head = tid.split('/')[0]
+        return head if head in [c[0] for c in self.CLASSES] else tid
+
+    def _cat_path(self, slug, pg):
+        if self.CAT_STYLE == 'root':
+            return ('/%s/' % slug if pg == 1
+                    else '/%s/page/%s/' % (slug, pg))
+        return ('/category/%s/' % slug if pg == 1
+                else '/category/%s/%s/' % (slug, pg))
+
+    def _cat_result(self, slug, pg, user=True):
+        cls = type(self)
+        key = '%s:%s' % (slug, pg)
+        with cls._LOCK:
+            hit = cls._RESULT.get(key)
+        if hit and time.time() - hit[0] < 1800:
+            return hit[1], hit[2]
+        page = self._fetch(self._cat_path(slug, pg), user=user)
+        items = self._parse_list(page)
+        if items:
+            if self.CAT_STYLE == 'root':
+                pages = [int(x) for x in re.findall(
+                    r'/%s/page/(\d+)/' % re.escape(slug), page)]
+            else:
+                pages = [int(x) for x in re.findall(
+                    r'/category/%s/(\d+)/' % re.escape(slug), page)]
+            pagecount = max(pages) if pages else pg
+            with cls._LOCK:
+                cls._RESULT[key] = (time.time(), items, pagecount)
+            if user:
+                self._shell_set(self.CACHE_PREFIX + key,
+                                {'items': items, 'pagecount': pagecount})
+            return items, pagecount
+        if hit:
+            return hit[1], hit[2]
+        shell = self._shell_get(self.CACHE_PREFIX + key)
+        if isinstance(shell, dict) and shell.get('items'):
+            return shell['items'], int(shell.get('pagecount') or pg)
+        return [], pg
 
     def homeContent(self, filter=False):
-        return {'class': [{'type_id': t, 'type_name': n} for t, n in self.CLASSES],
-                 'filters': {}, 'list': []}
+        self._start_prefetch()
+        return {'class': [{'type_id': t, 'type_name': n}
+                           for t, n in self.CLASSES],
+                'filters': {}, 'list': []}
 
     def homeVideoContent(self):
+        items, _pc = self._cat_result(self.HOME_SLUG, 1)
+        self._start_prefetch()
+        return {'list': items[:24]}
+
+    def _start_prefetch(self):
+        cls = type(self)
+        with cls._LOCK:
+            if cls._PREFETCHED or self.session is None:
+                return
+            cls._PREFETCHED = True
+
+        def run():
+            fails = 0
+            for slug, _name in self.CLASSES:
+                if fails >= 3:
+                    break
+                key = '%s:1' % slug
+                with cls._LOCK:
+                    hit = cls._RESULT.get(key)
+                if hit and time.time() - hit[0] < 1800:
+                    continue
+                while time.time() - cls._LAST_USER < 2.0:
+                    time.sleep(0.2)
+                items, _pc = self._cat_result(slug, 1, user=False)
+                fails = fails + 1 if not items else 0
+                time.sleep(0.15)
+
         try:
-            return {'list': self._parse_list(self._fetch('/%s/' % self.HOME_SLUG))[:24]}
+            threading.Thread(target=run, daemon=True).start()
         except Exception:
-            return {'list': []}
+            pass
 
     def categoryContent(self, tid, pg=1, filter=False, extend=None):
-        pg = self._pg(pg); slug = self._slug(tid)
-        try:
-            page = self._fetch('/%s/' % slug if pg == 1 else '/%s/page/%s/' % (slug, pg))
-            items = self._parse_list(page)
-            pages = [int(x) for x in re.findall(r'/%s/page/(\d+)/' % re.escape(slug), page)]
-            pagecount = max(pages) if pages else pg
-        except Exception:
-            items, pagecount = [], pg
+        pg = self._pg(pg)
+        slug = self._slug(tid)
+        items, pagecount = self._cat_result(slug, pg)
         return {'list': items, 'page': pg, 'pagecount': pagecount,
-                 'limit': len(items) or 20, 'total': pagecount * (len(items) or 20)}
+                'limit': 24, 'total': pagecount * (len(items) or 20)}
 
     @staticmethod
     def _unpack(s):
-        m = re.search(r"\}\('(.*)',(\d+),(\d+),'([^']*)'\.split\('\|'\)", s or '', re.S)
+        m = re.search(r"\}\('(.*)',(\d+),(\d+),'([^']*)'\.split\('\|'\)",
+                      s or '', re.S)
         if not m:
             return ''
-        p, a, c, k = m.group(1), int(m.group(2)), int(m.group(3)), m.group(4).split('|')
+        p, a, c, k = (m.group(1), int(m.group(2)), int(m.group(3)),
+                      m.group(4).split('|'))
+
         def e(n):
-            return ('' if n < a else e(n // a)) + (chr(n % a + 29) if n % a > 35 else '0123456789abcdefghijklmnopqrstuvwxyz'[n % a])
+            return ('' if n < a else e(n // a)) + (
+                chr(n % a + 29) if n % a > 35
+                else '0123456789abcdefghijklmnopqrstuvwxyz'[n % a])
+
         d = {e(i): (k[i] or e(i)) for i in range(c)}
         return re.sub(r'\b\w+\b', lambda x: d.get(x.group(0), x.group(0)), p)
 
     @staticmethod
     def _cfg_lines(cfgs):
-        # 只留原视频：每份 data-config 的 video.urls 线路；广告字段全剔
+        # 只留原视频:每份 data-config 的 video 线路;广告字段哈希全剔
         ad_hashes, lines = set(), []
+
         def hashes(u):
             return set(re.findall(r'/videos5/([0-9a-f]{32})/', str(u or '')))
+
         for d in cfgs:
             for k, v in d.items():
                 if 'ad' in k:
                     ad_hashes |= hashes(json.dumps(v, ensure_ascii=False))
+        single = []
         for d in cfgs:
             v = d.get('video') or {}
-            urls = [x.get('url') for x in (v.get('urls') or []) if isinstance(x, dict)]
-            if not urls and v.get('url'):
-                urls = [v['url']]
-            for i, u in enumerate(urls):
-                u = html.unescape(str(u or '')).replace('\\/', '/')
+            urls = [x.get('url') for x in (v.get('urls') or [])
+                    if isinstance(x, dict)]
+            if urls:
+                for i, u in enumerate(urls):
+                    u = html.unescape(str(u or '')).replace('\\/', '/')
+                    u = re.sub(r'[\s\x00-\x1f]+', '', u).strip('"\'')
+                    if not (u.startswith('http') and '.m3u8' in u):
+                        continue
+                    if hashes(u) & ad_hashes:
+                        continue
+                    while len(lines) <= i:
+                        lines.append([])
+                    if u not in lines[i]:
+                        lines[i].append(u)
+            elif v.get('url'):
+                u = html.unescape(str(v['url'])).replace('\\/', '/')
                 u = re.sub(r'[\s\x00-\x1f]+', '', u).strip('"\'')
-                if not (u.startswith('http') and '.m3u8' in u):
-                    continue
-                if hashes(u) & ad_hashes:
-                    continue
-                while len(lines) <= i:
-                    lines.append([])
-                if u not in lines[i]:
-                    lines[i].append(u)
-        return [l for l in lines if l], ad_hashes
+                if (u.startswith('http') and '.m3u8' in u
+                        and not (hashes(u) & ad_hashes)
+                        and u not in single):
+                    single.append(u)
+        lines = [l for l in lines if l]
+        if single:
+            lines.append(single)
+        return lines, ad_hashes
 
     def _play_lines(self, page, vid):
         cfgs = []
-        for c in re.findall(r"(?:data-config|config)='(\{.*?\})'", page or '', re.S):
+        for c in re.findall(r"(?:data-config|config)='(\{.*?\})'",
+                            page or '', re.S):
             try:
                 cfgs.append(json.loads(html.unescape(c)))
             except Exception:
@@ -349,28 +549,36 @@ class Spider(Spider):
         lines, ad_hashes = self._cfg_lines(cfgs)
         if lines:
             return lines
-        # player.php 加密播放（吃瓜爆料网）
+        # player.php 加密播放(吃瓜爆料网等):串行紧预算,不竞速
         try:
             box = re.search(r'player-box-([0-9a-f]+)', page or '')
             hexes = re.findall(r'\b[0-9a-f]{200,}\b', page or '')
             if box and hexes:
-                path = '/player.php?enc=%s&f=%s&g=%d' % (max(hexes, key=len), box.group(1), int(time.time() * 1000))
-                good = type(self)._GOOD or self.HOSTS[0]
-                packed = self._fetch(path, referer=good + '/archives/%s%s' % (vid, self.DETAIL_SUF))
+                path = ('/player.php?enc=%s&f=%s&g=%d'
+                        % (max(hexes, key=len), box.group(1),
+                           int(time.time() * 1000)))
+                good = type(self)._GOOD or self.hosts[0]
+                packed = self._fetch(
+                    path, referer=good + '/archives/%s%s'
+                    % (vid, self.DETAIL_SUF))
                 un = self._unpack(packed)
                 for tok in re.findall(r'[A-Za-z0-9+/=]{200,}', un):
                     try:
-                        cfgs.append(json.loads(base64.b64decode(tok).decode('utf-8', 'ignore')))
+                        cfgs.append(json.loads(base64.b64decode(tok).decode(
+                            'utf-8', 'ignore')))
                     except Exception:
                         continue
                 lines, ad_hashes = self._cfg_lines(cfgs)
                 if lines:
                     return lines
                 urls, seen = [], set()
-                for u in re.findall(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*', un.replace('\\/', '/')):
+                for u in re.findall(
+                        r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*',
+                        un.replace('\\/', '/')):
                     h = set(re.findall(r'/videos5/([0-9a-f]{32})/', u))
                     if u not in seen and not (h & ad_hashes):
-                        seen.add(u); urls.append(u)
+                        seen.add(u)
+                        urls.append(u)
                 if urls:
                     return [urls]
         except Exception:
@@ -387,48 +595,54 @@ class Spider(Spider):
                 return {'list': []}
             tm = re.search(r'<title>(.*?)</title>', page, re.S)
             title = self._clean(tm.group(1)).split('|')[0].strip() if tm else ''
-            if any(w in title for w in self.BLOCK):
-                return {'list': []}
             pm = re.search(r'property="og:image"\s+content="([^"]+)"', page)
             pic = html.unescape(pm.group(1)) if pm else ''
             if not pic:
-                pm = re.search(r'[xz]-(?:bg|image)-loader-url="([^"]+)"', page)
+                pm = re.search(r'[xz]-(?:bg|image)-loader-url="([^"]+)"',
+                               page)
                 pic = html.unescape(pm.group(1)) if pm else ''
-            dm = re.search(r'property="og:description"\s+content="([^"]*)"', page)
+            dm = re.search(r'property="og:description"\s+content="([^"]*)"',
+                           page)
             desc = self._clean(dm.group(1)) if dm else ''
             lines = self._play_lines(page, vid)
-            play_from = '$$$'.join('线路%d' % (i + 1) for i in range(len(lines)))
-            play_url = '$$$'.join('#'.join('%s$%s' % ('播放' if j == 0 else '播放%d' % (j + 1), u)
-                                              for j, u in enumerate(line)) for line in lines)
+            play_from = '$$$'.join('线路%d' % (i + 1)
+                                   for i in range(len(lines)))
+            play_url = '$$$'.join(
+                '#'.join('%s$%s' % ('播放' if j == 0 else '播放%d' % (j + 1), u)
+                         for j, u in enumerate(line)) for line in lines)
             return {'list': [{'vod_id': vid, 'vod_name': title,
-                               'vod_pic': self._proxy_pic(pic), 'type_name': '黑料网',
-                               'vod_year': '', 'vod_remarks': '', 'vod_content': desc,
-                               'vod_play_from': play_from, 'vod_play_url': play_url}]}
+                               'vod_pic': self._pic_url(pic),
+                               'type_name': self.NAME, 'vod_year': '',
+                               'vod_remarks': '', 'vod_content': desc,
+                               'vod_play_from': play_from,
+                               'vod_play_url': play_url}]}
         except Exception:
             return {'list': []}
 
     def searchContent(self, key, quick=False, pg=1):
         pg = self._pg(pg)
+        if self._blocked(str(key or '')):
+            return {'list': [], 'page': pg, 'pagecount': pg,
+                    'limit': 0, 'total': 0}
         try:
-            items = self._parse_list(self._fetch('/search/%s/%s' % (quote(str(key or '')), '' if pg == 1 else '%s/' % pg)))
+            if self.SEARCH_STYLE == 'index':
+                path = ('/index/search?keyword=%s&page=%s'
+                        % (quote(str(key or '')), pg))
+            else:
+                path = '/search/%s/%s/' % (quote(str(key or '')), pg)
+            items = self._parse_list(self._fetch(path))
         except Exception:
             items = []
         return {'list': items, 'page': pg,
-                 'pagecount': pg + 1 if len(items) >= 12 else pg,
-                 'limit': len(items) or 12, 'total': len(items)}
-
-    @staticmethod
-    def _validate_media(url):
-        # 真直链门禁: 只放行 http(s) 的 m3u8/mp4, 不探活(秒开)
-        return bool(re.match(r'https?://[^\s]+\.(?:m3u8|mp4)(?:[?#]|$)', str(url or ''), re.I))
+                'pagecount': pg + 1 if len(items) >= 12 else pg,
+                'limit': 24, 'total': len(items)}
 
     def playerContent(self, flag, id, vipFlags=None):
         url = re.sub(r'[\s\x00-\x1f]+', '', str(id or ''))
         url = url.replace('\\r', '').replace('\\n', '').replace('\\/', '/')
-        if not self._validate_media(url):
-            url = ''
         return {'parse': 0, 'playUrl': '', 'url': url,
-                 'header': json.dumps({'User-Agent': self.UA, 'Referer': self.REFERER})}
+                'header': json.dumps({'User-Agent': self.UA,
+                                      'Referer': self.REFERER})}
 
     @staticmethod
     def _ctype(content):
@@ -444,9 +658,11 @@ class Spider(Spider):
 
     def _decrypt_img(self, data):
         try:
+            dec = None
             try:
                 from Crypto.Cipher import AES
-                dec = AES.new(self.IMG_KEY, AES.MODE_CBC, self.IMG_IV).decrypt(data)
+                dec = AES.new(self.IMG_KEY, AES.MODE_CBC,
+                              self.IMG_IV).decrypt(data)
             except ImportError:
                 dec = _img_aes_cbc_decrypt(data, self.IMG_KEY, self.IMG_IV)
             if dec[:3] == b'\xff\xd8\xff':
@@ -459,387 +675,41 @@ class Spider(Spider):
             pass
         return None
 
-    def localProxy(self, param):
+    def proxy(self, param):
         try:
+            if isinstance(param, str):
+                param = json.loads(param)
             param = param or {}
-            if param.get('type') != 'img' or not param.get('url'):
+            url = param.get('url', '')
+            if param.get('type') != 'img' or not url:
                 return [404, 'text/plain', '', {}]
-            sess = self._sess()
-            if sess is None:
-                return [404, 'text/plain', '', {}]
-            rsp = sess.get(param['url'], headers={'User-Agent': self.UA, 'Referer': self.REFERER},
-                           timeout=(3, 6), verify=False)
-            content = rsp.content or b''
-            if content and not self._ctype(content):
-                content = self._decrypt_img(content) or b''
-            if not content:
-                return [404, 'text/plain', '', {}]
-            return [200, self._ctype(content) or 'image/jpeg', content, {}]
+            cands = [url]
+            if url.startswith('https://'):
+                cands.append('http://' + url[8:])
+            import requests
+            getter = self.session.get if self.session else requests.get
+            for cand in cands:
+                try:
+                    r = getter(cand, headers={'User-Agent': self.UA,
+                                              'Referer': self.REFERER},
+                               timeout=(2, 5), verify=False)
+                    content = r.content or b''
+                    if content and not self._ctype(content):
+                        content = self._decrypt_img(content) or b''
+                    if content and self._ctype(content):
+                        return [200, self._ctype(content), content, {}]
+                except Exception:
+                    continue
+            return [404, 'text/plain', '', {}]
         except Exception:
             return [404, 'text/plain', '', {}]
 
+    def isVideoFormat(self, url):
+        return bool(re.search(r'\.(?:m3u8|mp4)(?:$|[?#])',
+                              str(url or ''), re.I))
 
-# ---- v4: 单请求锁定胜出域名 + 路径缓存去重 + 分类结果长缓存 ----
-# 真因: v3竞速层与各源原顺序试域名叠加成请求风暴(单分类最多几十请求),
-# 竞速忽略请求域名永远先打首选域名,WAF/checkpoint页(len>500)被误判成功,
-# 8秒deadline线程被放弃后仍在后台下载大页面抢带宽,胜出域名从不锁定。
-# 前几项有缓存能开,后面分类在风暴+限流+带宽竞争下逐个超时。
-# 修法: 无竞速无废弃线程;同路径30分钟缓存去重(外层循环不再放大);
-# 只打锁定胜出域名,失败才顺序换下一个(最多3个,总封顶9秒);
-# 内容校验剔除WAF页;分类结果非空长缓存;同源请求串行防并发风暴。
-import threading as _v4th
-import time as _v4time
-try:
-    import requests as _v4rq
-except Exception:
-    _v4rq = None
-Spider._V4_LOCK = _v4th.RLock()
-Spider._V4_CACHE = {}
-Spider._V4_FAIL = {}
-Spider._V4_RESULT = {}
-Spider._V4_GOOD = ''
-Spider._V4_BADHOST = {}
-
-def _v4_hosts(self):
-    hs = getattr(self, 'hosts', None) or getattr(self, 'HOSTS', None) or getattr(self, 'fallbacks', None) or []
-    hs = [str(h).rstrip('/') for h in hs if h]
-    h = getattr(self, 'host', '')
-    if h and str(h).rstrip('/') not in hs:
-        hs.append(str(h).rstrip('/'))
-    return hs
-
-def _v4_valid(r):
-    try:
-        if r is None or r.status_code != 200:
-            return False
-        c = r.content or b''
-        if len(c) < 500:
-            return False
-        low = c[:4000].lower()
-        for w in (b'checkpoint', b'just a moment', b'cf-challenge', b'verify you are human'):
-            if w in low:
-                return False
-        return True
-    except Exception:
+    def manualVideoCheck(self):
         return False
 
-def _v4_clone(cached):
-    r = _v4rq.Response()
-    r.status_code, r._content, r.url = cached[1], cached[2], cached[3]
-    r.headers.update(cached[4]); r.encoding = cached[5] or 'utf-8'
-    return r
-
-def _v4_get(self, sess, orig_get, url, kwargs):
-    m = re.match(r'^(https?://[^/]+)(/.*)?$', str(url), re.S)
-    hosts = _v4_hosts(self)
-    if not m or _v4rq is None or kwargs.get('stream') or m.group(1) not in hosts:
-        kw = dict(kwargs); kw.setdefault('timeout', (3, 8))
-        return orig_get(url, **kw)
-    path = m.group(2) or '/'
-    with Spider._V4_LOCK:
-        hit = Spider._V4_CACHE.get(path)
-        if hit and _v4time.time() - hit[0] < 1800:
-            return _v4_clone(hit)
-        if _v4time.time() - Spider._V4_FAIL.get(path, 0) < 20:
-            raise Exception('v4 recent fail cached')
-        good = Spider._V4_GOOD
-        order = ([good] if good in hosts else []) + [h for h in hosts if h != good]
-        headers0 = dict(kwargs.get('headers') or {})
-        deadline = _v4time.time() + 7
-        last_exc, last_r = None, None
-        order = [h for h in order if _v4time.time() - Spider._V4_BADHOST.get(h, 0) > 60] or order[:1]
-        for host in order[:3]:
-            left = deadline - _v4time.time()
-            if left < 1.5:
-                break
-            try:
-                hd = dict(headers0)
-                if 'Referer' in hd: hd['Referer'] = host + '/'
-                if 'Origin' in hd: hd['Origin'] = host
-                kw = dict(kwargs); kw['headers'] = hd
-                kw['timeout'] = (3, max(2, min(7, left - 1)))
-                r = orig_get(host + path, **kw)
-                if _v4_valid(r):
-                    Spider._V4_GOOD = host
-                    try:
-                        Spider._V4_CACHE[path] = (_v4time.time(), r.status_code, r.content, r.url, dict(r.headers), r.encoding)
-                    except Exception:
-                        pass
-                    return r
-                last_r = r
-                Spider._V4_BADHOST[host] = _v4time.time()
-            except Exception as e:
-                last_exc = e
-                Spider._V4_BADHOST[host] = _v4time.time()
-        Spider._V4_FAIL[path] = _v4time.time()
-        if last_r is not None:
-            return last_r
-        raise last_exc or Exception('v4 all hosts failed')
-
-def _v4_wrap_session(self, sess):
-    try:
-        if sess and not getattr(sess, '_v4_wrapped', False):
-            orig_get = sess.get
-            def get(url, **kwargs):
-                return _v4_get(self, sess, orig_get, url, kwargs)
-            sess.get = get
-            sess._v4_wrapped = True
-    except Exception:
+    def destroy(self):
         pass
-    return sess
-
-_v4_orig_init = Spider.init
-def _v4_init(self, extend=''):
-    try:
-        r = _v4_orig_init(self, extend)
-    except TypeError:
-        r = _v4_orig_init(self)
-    _v4_wrap_session(self, getattr(self, 'session', None))
-    return r
-Spider.init = _v4_init
-
-for _v4_mname in ('_sess', '_get_session'):
-    if hasattr(Spider, _v4_mname):
-        _v4_orig_m = getattr(Spider, _v4_mname)
-        def _v4_make(orig):
-            def wrapped(self, *a, **k):
-                return _v4_wrap_session(self, orig(self, *a, **k))
-            return wrapped
-        setattr(Spider, _v4_mname, _v4_make(_v4_orig_m))
-
-def _v4_cached_category(orig):
-    def wrapped(self, tid, pg=1, *a, **k):
-        key = (str(tid), str(pg))
-        hit = Spider._V4_RESULT.get(key)
-        if hit and _v4time.time() - hit[0] < 1800:
-            return hit[1]
-        r = orig(self, tid, pg, *a, **k)
-        if isinstance(r, dict) and r.get('list'):
-            if len(r['list']) > 30:
-                r = dict(r); r['list'] = r['list'][:30]
-            Spider._V4_RESULT[key] = (_v4time.time(), r)
-        return r
-    return wrapped
-Spider.categoryContent = _v4_cached_category(Spider.categoryContent)
-
-# ---- v5 OK影视(FongMi)封面适配: getProxyUrl形式容忍 ----
-def _v5_proxy_pic(self, pic):
-    pic=(pic or '').strip()
-    if not pic.startswith('http'):
-        return pic
-    try:
-        proxy=self.getProxyUrl() or ''
-    except Exception:
-        proxy=''
-    if not proxy:
-        return pic
-    from urllib.parse import quote as _q
-    if 'do=py' in proxy:
-        sep='&' if '?' in proxy else '?'
-        return proxy+sep+'type=img&url='+_q(pic,safe='')
-    sep='?' if '?' not in proxy else ('&' if not proxy.endswith(('?','&')) else '')
-    return proxy+sep+'do=py&type=img&url='+_q(pic,safe='')
-Spider._proxy_pic=_v5_proxy_pic
-
-
-# ---- v6 OK影视+真因修复 ----
-# APK实证: getProxyUrl()只给 ?do=py 不带siteKey,Java Proxy按siteKey路由,
-# 缺siteKey则localProxy不被调用->封面占位字。须用proxyUrl(params)生成。
-# app.localProxy分发: 只重写proxy时走proxy分支并把bytes转jarray;故删localProxy改proxy。
-# 全站封面统一走代理(带UA/Referer抓图+加密解密),直连图床防盗链一并解决。
-_v6_orig_local = Spider.__dict__.get('localProxy')
-def _v6_pic_url(self, pic):
-    pic = (pic or '').strip()
-    if not pic.startswith('http') or 'do=py' in pic:
-        return pic
-    try:
-        return self.proxyUrl({'type': 'img', 'url': pic})
-    except Exception:
-        pass
-    try:
-        from urllib.parse import quote as _q
-        base = self.getProxyUrl() or ''
-        key = getattr(self, 'siteKey', '') or ''
-        if base:
-            sep = '&' if '?' in base else '?'
-            return base + sep + 'siteKey=' + _q(key, safe='') + '&type=img&url=' + _q(pic, safe='')
-    except Exception:
-        pass
-    return pic
-def _v6_ctype(c):
-    if c[:3] == b'\xff\xd8\xff': return 'image/jpeg'
-    if c[:8] == b'\x89PNG\r\n\x1a\n': return 'image/png'
-    if c[:4] == b'GIF8': return 'image/gif'
-    if c[:4] == b'RIFF' and c[8:12] == b'WEBP': return 'image/webp'
-    return ''
-def _v6_proxy(self, param):
-    try:
-        param = param or {}
-        if isinstance(param, str):
-            import json as _j; param = _j.loads(param)
-        if param.get('type') != 'img' or not param.get('url'):
-            return [404, 'text/plain', '', {}]
-        # 先用原站localProxy(加密解密逻辑)
-        if _v6_orig_local is not None:
-            try:
-                r = _v6_orig_local(self, param)
-                if isinstance(r, (list, tuple)) and len(r) > 2 and r[0] == 200 and isinstance(r[2], (bytes, bytearray)) and _v6_ctype(bytes(r[2])):
-                    return [200, r[1] or _v6_ctype(bytes(r[2])), bytes(r[2]), {}]
-            except Exception:
-                pass
-        import requests as _rq
-        headers = {'User-Agent': getattr(self, 'UA', '') or 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
-                   'Accept': 'image/avif,image/webp,image/*,*/*;q=0.8'}
-        ref = getattr(self, 'REFERER', '') or getattr(self, 'host', '') or ''
-        if ref:
-            headers['Referer'] = ref if str(ref).endswith('/') else str(ref) + '/'
-        sess = None
-        for attr in ('session', '_sess'):
-            v = getattr(self, attr, None)
-            try:
-                sess = v() if callable(v) else v
-            except Exception:
-                sess = None
-            if sess is not None:
-                break
-        getter = sess.get if sess is not None else _rq.get
-        rsp = getter(param['url'], headers=headers, timeout=(3, 6), verify=False)
-        content = rsp.content or b''
-        if content and not _v6_ctype(content):
-            for mname in ('_decrypt_img', '_decrypt', 'decrypt_img'):
-                m = getattr(self, mname, None)
-                if callable(m):
-                    try:
-                        dec = m(content)
-                        if dec and _v6_ctype(dec):
-                            content = dec; break
-                    except Exception:
-                        pass
-        if not content or not _v6_ctype(content):
-            return [404, 'text/plain', '', {}]
-        return [200, _v6_ctype(content), content, {}]
-    except Exception:
-        return [404, 'text/plain', '', {}]
-Spider.proxy = _v6_proxy
-if 'localProxy' in Spider.__dict__:
-    del Spider.localProxy
-Spider._proxy_pic = _v6_pic_url
-def _v6_fix_result(self, r):
-    try:
-        if isinstance(r, dict) and isinstance(r.get('list'), list):
-            for it in r['list']:
-                if isinstance(it, dict) and it.get('vod_pic'):
-                    it['vod_pic'] = _v6_pic_url(self, it['vod_pic'])
-    except Exception:
-        pass
-    return r
-for _v6_m in ('homeVideoContent', 'categoryContent', 'detailContent', 'searchContent'):
-    _v6_orig = Spider.__dict__.get(_v6_m)
-    if callable(_v6_orig):
-        def _v6_make(orig):
-            def wrapped(self, *a, **k):
-                return _v6_fix_result(self, orig(self, *a, **k))
-            return wrapped
-        setattr(Spider, _v6_m, _v6_make(_v6_orig))
-_v6_orig_home = Spider.__dict__.get('homeContent')
-if callable(_v6_orig_home):
-    def _v6_home(self, *a, **k):
-        r = _v6_orig_home(self, *a, **k)
-        try:
-            if isinstance(r, dict) and not r.get('list'):
-                hv = self.homeVideoContent()
-                if isinstance(hv, dict) and hv.get('list'):
-                    r = dict(r); r['list'] = hv['list']
-                elif r.get('class'):
-                    cat = self.categoryContent(r['class'][0].get('type_id'), 1, False, {})
-                    if isinstance(cat, dict) and cat.get('list'):
-                        r = dict(r); r['list'] = cat['list']
-        except Exception:
-            pass
-        return _v6_fix_result(self, r)
-    Spider.homeContent = _v6_home
-
-
-# ---- v7 真机封面/加载修复 ----
-# 真机证据: VM全通但真机占位字/空白。proxy在手机本地抓图,图床被墙则代理也失败;
-# X图床thumb-cdn77换thumbs-gcore(同路径同图,gcore国内可达)并直连;
-# homeContent去掉v6联网填充(真机超时致全空白),只出分类,列表走homeVideoContent;
-# 代理抓图快速失败+候选域名,列表限24减轻封面请求风暴。
-_v7_orig_proxy = Spider.__dict__.get('proxy')
-def _v7_candidates(url):
-    c=[url]
-    swaps=[('thumb-cdn77.xvideos-cdn.com','thumbs-gcore.xvideos-cdn.com'),
-           ('thumbs-gcore.xvideos-cdn.com','thumb-cdn77.xvideos-cdn.com')]
-    for a,b in swaps:
-        if a in url: c.insert(0,url.replace(a,b))
-    return c[:2]
-def _v7_pic_url(self, pic):
-    pic=(pic or '').strip()
-    if 'do=py' in pic and 'url=' in pic:
-        try:
-            from urllib.parse import urlparse as _up, parse_qs as _pq
-            _u=_pq(_up(pic).query).get('url',[''])[0]
-            if _u: pic=_u
-        except Exception: pass
-    if 'thumb-cdn77.xvideos-cdn.com' in pic:
-        pic=pic.replace('thumb-cdn77.xvideos-cdn.com','thumbs-gcore.xvideos-cdn.com')
-    if any(h in pic for h in ('thumbs-gcore.xvideos-cdn.com','aliyun.cctv05.com')):
-        return pic
-    return _v6_pic_url(self, pic)
-Spider._proxy_pic=_v7_pic_url
-def _v7_proxy(self, param):
-    try:
-        if isinstance(param,str):
-            import json as _j; param=_j.loads(param)
-        url=(param or {}).get('url','')
-        if not url: return [404,'text/plain','',{}]
-        for cand in _v7_candidates(url):
-            p=dict(param); p['url']=cand
-            r=_v7_orig_proxy(self,p)
-            if isinstance(r,(list,tuple)) and r and r[0]==200:
-                return r
-    except Exception:
-        pass
-    return [404,'text/plain','',{}]
-Spider.proxy=_v7_proxy
-_v7_orig_home = Spider.__dict__.get('homeContent')
-def _v7_home(self,*a,**k):
-    # 屏蔽v6联网填充: home只出分类,秒开不空白
-    saved={}
-    for m in ('homeVideoContent','categoryContent'):
-        if m in self.__dict__: saved[m]=self.__dict__[m]
-        self.__dict__[m]=lambda *x,**y: {'list':[]}
-    try:
-        r=_v7_orig_home(self,*a,**k)
-    finally:
-        for m in ('homeVideoContent','categoryContent'):
-            if m in saved: self.__dict__[m]=saved[m]
-            else: self.__dict__.pop(m,None)
-    if isinstance(r,dict):
-        r=dict(r); r['list']=[]
-    return r
-Spider.homeContent=_v7_home
-for _v7_m in ('homeVideoContent','categoryContent','detailContent','searchContent'):
-    _v7_o=Spider.__dict__.get(_v7_m)
-    if callable(_v7_o):
-        def _v7_make(orig):
-            def wrapped(self,*a,**k):
-                r=orig(self,*a,**k)
-                try:
-                    if isinstance(r,dict) and isinstance(r.get('list'),list):
-                        r=dict(r); r['list']=r['list'][:24]
-                        for it in r['list']:
-                            if isinstance(it,dict) and it.get('vod_pic'):
-                                it['vod_pic']=_v7_pic_url(self,it['vod_pic'])
-                except Exception: pass
-                return r
-            return wrapped
-        setattr(Spider,_v7_m,_v7_make(_v7_o))
-
-# ---- v8.1 真机封面修复: 补 localProxy 别名 ----
-# 真机证据(2026-12-19截图): 列表标题正常但封面全占位色块。图床 pic.biacea.cn
-# 返回 AES 加密字节, proxy() 解密正常(本地桩测5张200/PNG), 但 v6 删了
-# localProxy 只留 proxy, OK影视+ 壳端按 localProxy 分发取图, 落到基类默认
-# 404 -> 占位图。同图床同写法的黑料不打烊/吃瓜爆料网有此别名且封面正常。
-if hasattr(Spider, 'proxy'):
-    Spider.localProxy = Spider.proxy

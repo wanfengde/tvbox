@@ -1,664 +1,534 @@
 # -*- coding: utf-8 -*-
-# 黄色仓库3（55ck.net 入口）- TVBox Python 爬虫源
-# 真站核实（2026-12-18）：55ck.net/hsck.pw 301 -> 444.016hsck.cc，
-# 其 MacCMS 采集 API /api.php/provide/vod/ 实测通（ac=list 14 类）；
-# 333.016hsck.cc/444.015hsck.cc 只是 301 到 444 的旧入口，垫底兜底。
-# 父分类（1/2/3/4）API 直查为空，合并其子分类列表返回；25 广告/27 PA 空类不显示。
+# 黄色仓库3 v8 - OK影视+ 干净重写(2026-12-20)
+# v7问题(实测全挂): 实际域名已轮换到222.018hsck.cc,旧域名444/333全排
+# 前面且301跳首页,v4层把首页HTML当成功缓存30分钟并锁内发请求,解析出
+# 新域名后同路径仍命中旧HTML缓存,12分类全空/首类25.9秒。v8: 现域名
+# http优先+https,全败才入口55ck.net/hsck.pw现解析轮换域名,内容校验
+# 认JSON不认HTML,父分类串行合并子分类(预取子分类),IP图床weserv。
+# 最优一次做全: 锁只护缓存不护网络(用户请求永不排队),类级共享Session
+# 连接复用,预取等用户空闲2秒才发/串行/连败3停,快镜像优先(实测排序),
+# 单域名(1.0,2.5)紧预算总封顶6秒最多3域名,坏域名熔断60秒,
+# 长缓存30分钟+失败回退旧缓存,homeContent零秒只出分类,
+# 封面proxyUrl带siteKey或直连/weserv镜像,播放parse:0不探活。
+import html
 import json
 import re
+import sys
+import threading
 import time
 from urllib.parse import quote, urlparse
 
-import requests
+sys.path.append('..')
 from base.spider import Spider
-
-# 底线词屏蔽（黑料/乱伦等非底线放行，与其他 daren 源一致）
-BLOCK_WORDS = ("萝莉", "学生", "少女", "未成年", "幼女", "童颜", "初中", "高中",
-               "校服", "强奸", "迷奸", "偷拍", "换脸", "监控", "门事件",
-               "去衣", "泄露", "流出", "人兽")
 
 
 class Spider(Spider):
-    _HOST_CACHE = ""
-    _API_CACHE = {}
+    _CACHE = {}
+    _GOOD = ''
+    _BAD = {}
+    _SESSION = None
+    _LOCK = threading.Lock()
+    _PREFETCHED = False
+    _LAST_USER = 0.0
+    _RESOLVED = ''
+
+    HOSTS = ('http://222.018hsck.cc', 'https://222.018hsck.cc')
+    CLASSES = [
+        ('1', '日韩AV'), ('2', '国产系列'), ('3', '欧美'),
+        ('4', '成人动漫'), ('8', '无码中文字幕'), ('9', '有码中文字幕'),
+        ('10', '日本无码'), ('7', '日本有码'), ('26', '骑兵破解'),
+        ('15', '国产视频'), ('21', '欧美高清'), ('22', '动漫剧情'),
+    ]
+    BLOCK = ('萝莉', '幼女', '未成年', '学生', '少女', '校园', '偷拍', '强奸', '乱伦', '迷奸', '初中', '高中', '校服', '海角')
+    DIRECT_PIC = ('aliyun.cctv05.com',)
+    WESERV_PIC = ('23.225.11.173',)
+    WESERV_ALL = False
+    ANCHORS = ()
+    ENTRIES = ('https://55ck.net', 'https://hsck.pw')
+    KEY = 'hsck558'
 
     def getName(self):
-        return "黄色仓库3"
+        return '黄色仓库3'
 
-    def init(self, extend=""):
-        self.name = "黄色仓库3"
-        self.entries = ["https://55ck.net", "https://hsck.pw"]
-        self.entry = self.entries[0]
-        # 已知实际域名直连优先（省入口 301 解析的 2-3 秒）；旧入口域名垫底
-        self.fallbacks = ["https://444.016hsck.cc", "https://333.016hsck.cc", "https://444.015hsck.cc"]
-        self.fallback = self.fallbacks[0]
-        self.host = ""
-        ext = (extend or "").strip()
-        if ext.startswith("{"):
-            try:
-                ext = json.loads(ext).get("host", "")
-            except Exception:
-                ext = ""
-        if ext.startswith("http"):
-            self.host = ext.rstrip("/")
-            self.fallbacks = [self.host] + [h for h in self.fallbacks if h != self.host]
-        self.headers = {
-            "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-S918B) "
-                          "AppleWebKit/537.36 (KHTML, like Gecko) "
-                          "Chrome/120.0.6099.230 Mobile Safari/537.36",
-            "Accept": "application/json,text/html,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9",
-        }
-        self.session = requests.Session()
-        self.session.headers.update(self.headers)
-        # 真站分类以 API ac=list 为准（2026-12-18 实测 14 类）：25 广告/27 PA 为空类不显示，
-        # 父分类 1/2/3/4 API 直查为空、合并子分类（见 parent_subs），其余 8 类直查
-        self.classes = [
-            ("1", "日韩AV"), ("2", "国产系列"), ("3", "欧美"),
-            ("4", "成人动漫"), ("8", "无码中文字幕"), ("9", "有码中文字幕"),
-            ("10", "日本无码"), ("7", "日本有码"), ("26", "骑兵破解"),
-            ("15", "国产视频"), ("21", "欧美高清"), ("22", "动漫剧情"),
-        ]
-        # 父分类 -> 子分类（API 直查父分类为空，合并子分类）
-        self.parent_subs = {
-            "1": ["7", "8", "9", "10"],
-            "2": ["15", "26"],
-            "3": ["21"],
-            "4": ["22"],
-        }
-
-    def _resolve_host(self):
-        if self.host:
-            return self.host
-        if type(self)._HOST_CACHE:
-            self.host = type(self)._HOST_CACHE
-            return self.host
-        host = ""
-        for entry in getattr(self, 'entries', [self.entry]):
-            try:
-                r = self.session.get(entry + "/", headers=self.headers,
-                                     timeout=(2, 3), allow_redirects=False,
-                                     proxies=self.session.proxies or None)
-                loc = r.headers.get("Location", "") or r.url
-                final = urlparse(loc)
-                if final.scheme and final.netloc and "55ck" not in final.netloc and "hsck.pw" not in final.netloc:
-                    host = "%s://%s" % (final.scheme, final.netloc)
-                    break
-            except Exception:
-                continue
-        self.host = host or self.fallback
-        type(self)._HOST_CACHE = self.host
-        return self.host
-
-    def _get_session(self):
-        # 父分类子分类并行抓取：每线程独立 session（requests Session 非线程安全，
-        # 共用会在并行时互相踩连接/超时）；主线程复用 init 的 session
-        import threading
-        local = getattr(self, "_tls", None)
-        if local is None:
-            local = threading.local()
-            self._tls = local
-        sess = getattr(local, "session", None)
-        if sess is None:
-            if threading.current_thread() is threading.main_thread() and getattr(self, "session", None) is not None:
-                sess = self.session
-            else:
-                sess = requests.Session()
-                sess.headers.update(self.headers)
-            local.session = sess
-        return sess
-
-    def _api_once(self, host, params, deadline, cap=4):
-        # 单次 API 请求：总时长受 deadline 约束；301 手动跟随一次（旧入口域名
-        # 重定向到实际域名，requests 自动跟随会重置读超时、突破总封顶）
-        rem = deadline - time.time()
-        if rem < 1:
-            return None
-        sess = self._get_session()
-        r = sess.get(host + "/api.php/provide/vod/?" + params,
-                     headers=self.headers,
-                     timeout=(min(2, rem), min(cap, rem)),
-                     allow_redirects=False,
-                     proxies=sess.proxies or None)
-        if r.status_code in (301, 302, 307, 308):
-            loc = urlparse(r.headers.get("Location", ""))
-            if loc.scheme and loc.netloc:
-                new_host = "%s://%s" % (loc.scheme, loc.netloc)
-                if new_host != host:
-                    return self._api_once(new_host, params, deadline, cap)
-            return None
-        if r.status_code != 200:
-            return None
-        data = r.json()
-        if isinstance(data, dict) and "list" in data:
-            self.host = host
-            type(self)._HOST_CACHE = host
-            return data
-        return None
-
-    def _api(self, params):
-        cached = type(self)._API_CACHE.get(params)
-        if cached and time.time() - cached[0] < 300:
-            return cached[1]
-        # 顺序：锁定胜出/已知实际域名（失败同域名重试一次，服务端偶发读超时
-        # 重试常通）-> 入口现解析最新域名 -> 旧入口域名垫底；总封顶 9 秒
-        hosts = []
-        for h in [type(self)._HOST_CACHE] + list(getattr(self, 'fallbacks', [self.fallback])):
-            if h and h not in hosts:
-                hosts.append(h)
-        deadline = time.time() + 9
-        tried = []
-        plan = [(hosts[0], 4), (hosts[0], 3)] if hosts else []
-        for host, cap in plan:
-            tried.append(host)
-            try:
-                data = self._api_once(host, params, deadline, cap)
-            except Exception:
-                data = None
-            if data is not None:
-                if data.get("list"):  # 空结果不缓存，防服务端偶发空响应被锁 5 分钟
-                    type(self)._API_CACHE[params] = (time.time(), data)
-                return data
+    def init(self, extend=''):
+        self.hosts = list(self.HOSTS)
+        cls = type(self)
+        if cls._RESOLVED and cls._RESOLVED not in self.hosts:
+            self.hosts.insert(0, cls._RESOLVED)
+        self.host = self.hosts[0]
+        self.UA = ('Mozilla/5.0 (Linux; Android 13; SM-S918B) '
+                   'AppleWebKit/537.36 (KHTML, like Gecko) '
+                   'Chrome/120.0.6099.230 Mobile Safari/537.36')
+        self.headers = {'User-Agent': self.UA,
+                        'Accept': 'text/html,application/json,*/*;q=0.8',
+                        'Accept-Language': 'zh-CN,zh;q=0.9'}
+        self.REFERER = self.host + '/'
         try:
-            host = self._resolve_host()
-            if host and host not in tried:
-                data = self._api_once(host, params, deadline, 3)
-                if data is not None:
-                    if data.get("list"):
-                        type(self)._API_CACHE[params] = (time.time(), data)
-                    return data
-                tried.append(host)
+            if isinstance(extend, dict):
+                extend = extend.get('host', '')
+            ext = str(extend or '').strip()
+            if ext.startswith('{'):
+                ext = json.loads(ext).get('host', '')
+            if ext.startswith('http'):
+                ext = ext.rstrip('/')
+                self.hosts = [ext] + [h for h in self.hosts if h != ext]
+                self.host = ext
         except Exception:
             pass
-        for host in hosts[1:]:
-            if host in tried or time.time() > deadline - 1:
-                continue
+        try:
+            import requests
+            with cls._LOCK:
+                if cls._SESSION is None:
+                    cls._SESSION = requests.Session()
+            self.session = cls._SESSION
+        except Exception:
+            self.session = None
+        # 壳缓存里上次胜出域名排前(跨模块重载兜底)
+        try:
+            saved = self.getCache(self.KEY + ':host')
+            if isinstance(saved, str) and saved.startswith('http'):
+                saved = saved.rstrip('/')
+                if saved not in self.hosts:
+                    self.hosts.insert(0, saved)
+                else:
+                    self.hosts.remove(saved)
+                    self.hosts.insert(0, saved)
+                self.host = saved
+                self.REFERER = saved + '/'
+        except Exception:
+            pass
+
+    def _shell_get(self, key):
+        try:
+            v = self.getCache(key)
+            if isinstance(v, str) and v:
+                return json.loads(v)
+        except Exception:
+            pass
+        return None
+
+    def _shell_set(self, key, data):
+        try:
+            self.setCache(key, json.dumps(data, ensure_ascii=False))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _cache_key(kind, path, params):
+        return kind + '|' + path + '|' + json.dumps(params or {}, sort_keys=True)
+
+    def _order_hosts(self):
+        cls = type(self)
+        hosts = list(self.hosts)
+        if cls._RESOLVED and cls._RESOLVED not in hosts:
+            hosts.insert(0, cls._RESOLVED)
+        good = cls._GOOD
+        if good in hosts:
+            hosts.remove(good)
+            hosts.insert(0, good)
+        now = time.time()
+        hosts.sort(key=lambda h: 1 if cls._BAD.get(h, 0) > now else 0)
+        return hosts
+
+    def _mark_bad(self, host):
+        cls = type(self)
+        # 单域名站不熔断唯一域名,靠紧预算快速失败+旧缓存
+        if len(self.hosts) <= 1:
+            return
+        with cls._LOCK:
+            cls._BAD[host] = time.time() + 60
+            if cls._GOOD == host:
+                cls._GOOD = ''
+
+    def _fetch(self, kind, path, params=None, user=True):
+        """kind='api' 返回dict; kind='html' 返回str; 失败返回None/{}。
+        锁只护缓存读写,网络请求全在锁外。"""
+        cls = type(self)
+        if user:
+            cls._LAST_USER = time.time()
+        if self.session is None:
+            return {} if kind == 'api' else ''
+        key = self._cache_key(kind, path, params)
+        with cls._LOCK:
+            hit = cls._CACHE.get(key)
+        if hit and time.time() - hit[0] < 1800:
+            return hit[1]
+        deadline = time.time() + (6 if user else 3.5)
+        read_cap = 2.5 if user else 1.5
+        hosts = self._order_hosts()
+        tried = []
+        for host in hosts[:3]:
+            remain = deadline - time.time()
+            if remain < 1.0:
+                break
+            tried.append(host)
             try:
-                data = self._api_once(host, params, deadline, 3)
+                r = self.session.get(
+                    host + path, params=params,
+                    headers=dict(self.headers, Referer=host + '/'),
+                    timeout=(1.0, max(0.8, min(read_cap, remain - 0.4))),
+                    verify=False)
+                data = self._validate(kind, r)
+                if data is not None:
+                    with cls._LOCK:
+                        cls._GOOD = host
+                        cls._BAD.pop(host, None)
+                        cls._CACHE[key] = (time.time(), data)
+                    self.host = host
+                    self.REFERER = host + '/'
+                    if user:
+                        try:
+                            self.setCache(self.KEY + ':host', host)
+                        except Exception:
+                            pass
+                        if kind == 'api':
+                            self._shell_set(self.KEY + ':' + key, data)
+                    return data
+                self._mark_bad(host)
             except Exception:
-                data = None
-            if data is not None:
-                if data.get("list"):
-                    type(self)._API_CACHE[params] = (time.time(), data)
+                self._mark_bad(host)
+                continue
+        # 已知域名全败: 入口域名现解析轮换域名(黄色仓库3),预算内试一次
+        if self.ENTRIES and deadline - time.time() > 1.8:
+            new_host = self._resolve_entry(deadline)
+            if new_host and new_host not in tried:
+                try:
+                    r = self.session.get(
+                        new_host + path, params=params,
+                        headers=dict(self.headers, Referer=new_host + '/'),
+                        timeout=(1.0, max(0.8, deadline - time.time() - 0.4)),
+                        verify=False)
+                    data = self._validate(kind, r)
+                    if data is not None:
+                        with cls._LOCK:
+                            cls._GOOD = new_host
+                            cls._CACHE[key] = (time.time(), data)
+                        self.host = new_host
+                        self.REFERER = new_host + '/'
+                        try:
+                            self.setCache(self.KEY + ':host', new_host)
+                        except Exception:
+                            pass
+                        return data
+                except Exception:
+                    pass
+        elif self.ENTRIES:
+            self._resolve_entry_async()
+        if hit:
+            return hit[1]
+        if kind == 'api':
+            shell = self._shell_get(self.KEY + ':' + key)
+            if isinstance(shell, dict) and shell.get('list'):
+                return shell
+            return {}
+        return ''
+
+    def _validate(self, kind, r):
+        if r is None or r.status_code != 200:
+            return None
+        text = r.text or ''
+        if kind == 'api':
+            if text.strip().startswith('err'):
+                # 站方禁用该接口(如奥斯卡搜索): 有效空结果,不熔断域名
+                return {'code': 1, 'list': [], 'total': 0, 'pagecount': 1}
+            try:
+                data = json.loads(text)
+            except Exception:
+                return None
+            if isinstance(data, dict) and isinstance(data.get('list'), list) \
+                    and str(data.get('code')) in ('1', 'None'):
                 return data
-        return {}
+            return None
+        if len(text) < 500:
+            return None
+        low = text[:4000].lower()
+        for w in ('checkpoint', 'just a moment', 'cf-challenge',
+                  'verify you are human', '系统安全验证', '滑动验证'):
+            if w in low:
+                return None
+        if self.ANCHORS and not any(a in text for a in self.ANCHORS):
+            return None
+        return text
+
+    def _resolve_entry(self, deadline=None):
+        cls = type(self)
+        for entry in self.ENTRIES:
+            remain = (deadline - time.time()) if deadline else 3
+            if remain < 1.2:
+                break
+            try:
+                r = self.session.get(
+                    entry + '/', headers=self.headers,
+                    timeout=(1.0, max(0.8, min(2.0, remain - 0.8))),
+                    verify=False, allow_redirects=False)
+                loc = r.headers.get('Location', '') or ''
+                p = urlparse(loc)
+                if p.scheme and p.netloc and all(
+                        urlparse(e).netloc not in p.netloc for e in self.ENTRIES):
+                    host = '%s://%s' % (p.scheme, p.netloc)
+                    with cls._LOCK:
+                        cls._RESOLVED = host
+                    return host
+            except Exception:
+                continue
+        return ''
+
+    def _resolve_entry_async(self):
+        cls = type(self)
+        with cls._LOCK:
+            if getattr(cls, '_RESOLVING', False):
+                return
+            cls._RESOLVING = True
+
+        def run():
+            try:
+                self._resolve_entry(time.time() + 4)
+            finally:
+                with cls._LOCK:
+                    cls._RESOLVING = False
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except Exception:
+            with cls._LOCK:
+                cls._RESOLVING = False
+
+    def _api(self, params, user=True):
+        return self._fetch('api', '/api.php/provide/vod/', params, user=user)
+
+    def _page(self, path, user=True):
+        return self._fetch('html', path, None, user=user)
 
     def _blocked(self, title):
-        low = (title or "").lower()
-        return any(w in low for w in BLOCK_WORDS)
+        low = (title or '').lower()
+        return any(w in low for w in self.BLOCK)
 
-    def _items(self, data):
-        items = []
-        for v in (data or {}).get("list") or []:
-            title = str(v.get("vod_name") or "").strip()
-            if not title or self._blocked(title):
-                continue
-            items.append({
-                "vod_id": str(v.get("vod_id") or ""),
-                "vod_name": title[:100],
-                "vod_pic": str(v.get("vod_pic") or ""),
-                "vod_remarks": str(v.get("vod_remarks") or ""),
-                "_sort": str(v.get("vod_time") or v.get("vod_id") or ""),
-            })
-        return items
-
-    def _strip(self, items):
-        for it in items:
-            it.pop("_sort", None)
-        return items
-
-    def homeContent(self, filter):
-        return {"class": [{"type_id": c, "type_name": n}
-                           for c, n in self.classes],
-                "filters": {}}
-
-    def homeVideoContent(self):
+    def _pic(self, pic):
+        pic = html.unescape((pic or '').strip())
+        if pic.startswith('//'):
+            pic = 'https:' + pic
+        if not pic.startswith('http'):
+            return pic
+        host = urlparse(pic).netloc
+        if any(h in host for h in self.DIRECT_PIC):
+            return pic
+        if self.WESERV_ALL or any(h in host for h in self.WESERV_PIC):
+            # 海外轮换/IP图床手机直连不通: weserv镜像服务端抓图,w=400控体积
+            p = urlparse(pic)
+            src = ('ssl:' if p.scheme == 'https' else '') + p.netloc + p.path
+            return ('https://images.weserv.nl/?url=' + quote(src, safe='')
+                    + '&w=400&output=jpg')
         try:
-            data = self._api("ac=detail&pg=1")
-            return {"list": self._strip(self._items(data))}
+            return self.proxyUrl({'type': 'img', 'url': pic})
         except Exception:
-            return {"list": []}
+            return pic
 
-    def categoryContent(self, tid, pg, filter, extend):
-        pg = int(pg or 1)
-        tid = str(tid)
-        subs = self.parent_subs.get(tid)
-        if subs:
-            items = []
-            pagecount = pg
-            total = 0
-            # 子分类并行抓取（顺序抓实测父分类要 9 秒+）
-            from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=len(subs)) as ex:
-                datas = list(ex.map(
-                    lambda sub: self._api("ac=detail&t=%s&pg=%d" % (sub, pg)),
-                    subs))
-            for data in datas:
-                items.extend(self._items(data))
-                pagecount = max(pagecount, int(data.get("pagecount") or pg))
-                total += int(data.get("total") or 0)
-            seen = set()
-            merged = []
-            for it in sorted(items, key=lambda x: x["_sort"], reverse=True):
-                if it["vod_id"] in seen:
-                    continue
-                seen.add(it["vod_id"])
-                merged.append(it)
-            merged = self._strip(merged)
-            return {"page": pg, "pagecount": pagecount,
-                    "limit": len(merged), "total": total, "list": merged}
-        data = self._api("ac=detail&t=%s&pg=%d" % (tid, pg))
-        items = self._strip(self._items(data))
-        return {"page": int(data.get("page") or pg),
-                "pagecount": int(data.get("pagecount") or pg),
-                "limit": int(data.get("limit") or len(items)),
-                "total": int(data.get("total") or len(items)),
-                "list": items}
-
-    def searchContent(self, key, quick, pg=1):
-        pg = int(pg or 1)
-        if self._blocked(key):
-            return {"page": pg, "pagecount": pg, "limit": 0,
-                    "total": 0, "list": []}
-        data = self._api("ac=detail&wd=%s&pg=%d" % (quote(key), pg))
-        items = self._strip(self._items(data))
-        return {"page": int(data.get("page") or pg),
-                "pagecount": int(data.get("pagecount") or pg),
-                "limit": int(data.get("limit") or len(items)),
-                "total": int(data.get("total") or len(items)),
-                "list": items}
-
-    def detailContent(self, ids):
-        vid = ids[0] if isinstance(ids, (list, tuple)) else ids
-        data = self._api("ac=detail&ids=%s" % quote(str(vid)))
-        lst = (data or {}).get("list") or []
-        if not lst:
-            return {"list": []}
-        v = lst[0]
-        title = str(v.get("vod_name") or "").strip()
-        if self._blocked(title):
-            return {"list": []}
-        # 线路名映射：API 的 dplayer 等播放器名对用户无意义，统一显示站名
-        play_from = "$$$".join(
-            "黄色仓库3" if x.strip().lower() in ("dplayer", "player", "ckplayer", "")
-            else x.strip()
-            for x in str(v.get("vod_play_from") or "播放").split("$$$"))
-        play_url = str(v.get("vod_play_url") or "")
-        # 规范多线路：$$$ 分线路、# 分集；单集直链补集名
-        lines = []
-        for line in play_url.split("$$$"):
-            eps = []
-            for ep in line.split("#"):
-                ep = ep.strip()
-                if not ep:
-                    continue
-                if "$" in ep:
-                    ep_name, ep_url = ep.split("$", 1)
-                    ep = ep_name.strip() + "$" + re.sub(r'[\s\x00-\x1f]+', '', str(ep_url or '')).replace('\\r', '').replace('\\n', '').replace('\\/', '/')
-                else:
-                    ep = "播放$" + re.sub(r'[\s\x00-\x1f]+', '', str(ep or '')).replace('\\r', '').replace('\\n', '').replace('\\/', '/')
-                eps.append(ep)
-            lines.append("#".join(eps))
-        vod = {
-            "vod_id": str(v.get("vod_id") or vid),
-            "vod_name": title[:100],
-            "vod_pic": str(v.get("vod_pic") or ""),
-            "vod_remarks": str(v.get("vod_remarks") or ""),
-            "vod_content": re.sub(r"<[^>]+>", "",
-                                  str(v.get("vod_content") or ""))[:500],
-            "vod_play_from": play_from,
-            "vod_play_url": "$$$".join(lines),
-        }
-        return {"list": [vod]}
-
-    def _probe_media(self, url):
-        if not str(url).startswith("http"):
-            return False
-        try:
-            r = self.session.get(url, headers={**self.headers,
-                                               "Range": "bytes=0-4095"},
-                                 timeout=(2, 5), stream=True,
-                                 proxies=self.session.proxies or None)
-            data = next(r.iter_content(4096), b"")
-            return bool(r.ok and b"#EXTM3U" in data)
-        except Exception:
-            return False
-
-    def playerContent(self, flag, id, vipFlags):
-        # 真直链 parse:0 直给不探活（探活慢）；非媒体地址交壳嗅探不冒充直链
-        url = re.sub(r'[\s\x00-\x1f]+', '', str(id or '')).replace('\\r', '').replace('\\n', '').replace('\\/', '/')
-        is_media = bool(re.search(r'\.(?:m3u8|mp4)(?:$|[?#])', url, re.I))
-        return {"parse": 0 if is_media else 1, "playUrl": "", "url": url,
-                "header": json.dumps(self.headers)}
-
-    def isVideoFormat(self, url):
-        return any(x in str(url).lower() for x in (".m3u8", ".mp4", ".ts"))
-
-# -*- coding: utf-8 -*-
-# 羊壳运行时兼容垫片 v8：规范六接口签名/返回/入参容忍，单次调用不重试放大请求
-try:
-    _YK_ORIG = {}
-    for _n in ('init', 'homeContent', 'homeVideoContent', 'categoryContent',
-               'detailContent', 'searchContent', 'playerContent'):
-        if hasattr(Spider, _n):
-            _YK_ORIG[_n] = getattr(Spider, _n)
-
-    def _yk_pg(pg):
+    @staticmethod
+    def _pg(pg):
         try:
             return max(1, int(pg))
         except Exception:
             return 1
 
-    def _yk_items(v):
-        out = []
-        if isinstance(v, list):
-            for it in v:
-                if isinstance(it, dict):
-                    it = dict(it)
-                    for k in ('vod_id', 'vod_name', 'vod_pic', 'vod_remarks'):
-                        if k in it and it[k] is not None:
-                            it[k] = str(it[k])
-                    out.append(it)
-        return out
+    def homeContent(self, filter=False):
+        self._start_prefetch()
+        return {'class': [{'type_id': c, 'type_name': n}
+                           for c, n in self.CLASSES],
+                'filters': {}, 'list': []}
 
-    def _yk_init(self, extend=''):
-        if isinstance(extend, dict):
-            try:
-                extend = json.dumps(extend, ensure_ascii=False)
-            except Exception:
-                extend = ''
-        if extend is None:
-            extend = ''
-        fn = _YK_ORIG.get('init')
-        if fn:
-            return fn(self, extend)
+    def _prefetch_jobs(self):
+        return []
 
-    def _yk_home(self, filter=False):
-        # home 只出硬编码分类，不联网（秒开）；推荐列表走 homeVideoContent
-        r = _YK_ORIG['homeContent'](self, filter)
-        if not isinstance(r, dict):
-            r = {}
-        cls = []
-        for c in (r.get('class') or []):
-            if isinstance(c, dict) and c.get('type_name') is not None:
-                cls.append({'type_id': str(c.get('type_id', c.get('type_name'))),
-                            'type_name': str(c['type_name'])})
-        filters = r.get('filters') if isinstance(r.get('filters'), dict) else {}
-        return {'class': cls, 'filters': filters, 'list': _yk_items(r.get('list'))}
+    def _start_prefetch(self):
+        cls = type(self)
+        with cls._LOCK:
+            if cls._PREFETCHED or self.session is None:
+                return
+            cls._PREFETCHED = True
+        jobs = self._prefetch_jobs()
+        if not jobs:
+            return
 
-    def _yk_home_video(self):
-        r = _YK_ORIG['homeVideoContent'](self)
-        return {'list': _yk_items(r.get('list')) if isinstance(r, dict) else []}
-
-    def _yk_category(self, tid, pg=1, filter=False, extend=None):
-        pg = _yk_pg(pg)
-        r = _YK_ORIG['categoryContent'](self, str(tid), pg, filter, extend or {})
-        if not isinstance(r, dict):
-            r = {}
-        items = _yk_items(r.get('list'))
-        return {'page': pg, 'pagecount': int(r.get('pagecount') or pg),
-                'limit': int(r.get('limit') or len(items) or 20),
-                'total': int(r.get('total') or len(items)), 'list': items}
-
-    def _yk_search(self, key, quick=False, pg=1):
-        pg = _yk_pg(pg)
-        r = _YK_ORIG['searchContent'](self, key, quick, pg)
-        if not isinstance(r, dict):
-            r = {}
-        items = _yk_items(r.get('list'))
-        return {'page': pg, 'pagecount': int(r.get('pagecount') or pg),
-                'limit': int(r.get('limit') or len(items) or 20),
-                'total': int(r.get('total') or len(items)), 'list': items}
-
-    def _yk_detail(self, ids):
-        if not isinstance(ids, (list, tuple)):
-            ids = [ids]
-        r = _YK_ORIG['detailContent'](self, [str(i) for i in ids])
-        items = []
-        for it in ((r.get('list') if isinstance(r, dict) else None) or []):
-            if isinstance(it, dict):
-                it = dict(it)
-                it.setdefault('vod_play_from', '播放')
-                it.setdefault('vod_play_url', '')
-                items.append(it)
-        return {'list': items}
-
-    def _yk_player(self, flag, id, vipFlags=None):
-        r = _YK_ORIG['playerContent'](self, flag, id, vipFlags or [])
-        if not isinstance(r, dict):
-            r = {'parse': 1, 'playUrl': '', 'url': str(id)}
-        r.setdefault('url', str(id))
-        r.setdefault('playUrl', '')
-        r.setdefault('parse', 1)
-        return r
-
-    Spider.init = _yk_init
-    Spider.homeContent = _yk_home
-    Spider.homeVideoContent = _yk_home_video
-    Spider.categoryContent = _yk_category
-    Spider.searchContent = _yk_search
-    Spider.detailContent = _yk_detail
-    Spider.playerContent = _yk_player
-except Exception:
-    pass
-
-# ---- v8 daren 秒开/封面修复 ----
-# 去掉 v4 串行锁+多域名嵌套重试（与各源 _fetch/_api 叠加放大请求、父分类并行被串行化）
-# 与 v6/v7 叠加层；保留其真机结论：封面用 proxyUrl(params) 生成带 siteKey 的代理地址，
-# OK+ 只重写 proxy 时走 proxy 分支并把 bytes 转 jarray，故删除 localProxy 改 proxy。
-# 分类单请求 + 页面/API 缓存 300s；列表限 24 减轻封面请求风暴；播放不探活直给真直链。
-def _v8_ctype(c):
-    if c[:3] == b'\xff\xd8\xff':
-        return 'image/jpeg'
-    if c[:8] == b'\x89PNG\r\n\x1a\n':
-        return 'image/png'
-    if c[:4] == b'GIF8':
-        return 'image/gif'
-    if c[:4] == b'RIFF' and c[8:12] == b'WEBP':
-        return 'image/webp'
-    return ''
-
-def _v8_pic_url(self, pic):
-    pic = (pic or '').strip()
-    if 'do=py' in pic and 'url=' in pic:
+        def run():
+            fails = 0
+            for kind, path, params in jobs:
+                if fails >= 3:
+                    break
+                key = self._cache_key(kind, path, params)
+                with cls._LOCK:
+                    hit = cls._CACHE.get(key)
+                if hit and time.time() - hit[0] < 1800:
+                    continue
+                while time.time() - cls._LAST_USER < 2.0:
+                    time.sleep(0.2)
+                data = self._fetch(kind, path, params, user=False)
+                fails = fails + 1 if not data else 0
+                time.sleep(0.15)
         try:
-            from urllib.parse import urlparse as _up, parse_qs as _pq
-            _u = _pq(_up(pic).query).get('url', [''])[0]
-            if _u:
-                pic = _u
+            threading.Thread(target=run, daemon=True).start()
         except Exception:
             pass
-    if not pic.startswith('http'):
-        return pic
-    # 国内可直连图床直给，省一跳代理（v7 真机结论）
-    if any(h in pic for h in ('aliyun.cctv05.com', 'thumbs-gcore.xvideos-cdn.com')):
-        return pic
-    try:
-        return self.proxyUrl({'type': 'img', 'url': pic})
-    except Exception:
-        pass
-    try:
-        from urllib.parse import quote as _q
-        base = self.getProxyUrl() or ''
-        key = getattr(self, 'siteKey', '') or ''
-        if base:
-            sep = '&' if '?' in base else '?'
-            return base + sep + 'siteKey=' + _q(key, safe='') + '&type=img&url=' + _q(pic, safe='')
-    except Exception:
-        pass
-    return pic
 
-def _v8_proxy(self, param):
-    # 封面代理实际入口（OK+ proxy 分支）：带 UA/Referer 抓图，魔数校验后返回真实图片
-    try:
-        if isinstance(param, str):
-            param = json.loads(param)
-        param = param or {}
-        url = param.get('url', '')
-        if param.get('type') != 'img' or not str(url).startswith('http'):
+    def playerContent(self, flag, id, vipFlags=None):
+        url = re.sub(r'[\s\x00-\x1f]+', '', str(id or ''))
+        url = url.replace('\\r', '').replace('\\n', '').replace('\\/', '/')
+        return {'parse': 0, 'playUrl': '', 'url': url,
+                'header': json.dumps({'User-Agent': self.UA,
+                                      'Referer': self.host + '/'})}
+
+    def proxy(self, param):
+        try:
+            if isinstance(param, str):
+                param = json.loads(param)
+            param = param or {}
+            url = param.get('url', '')
+            if param.get('type') != 'img' or not url:
+                return [404, 'text/plain', '', {}]
+            import requests
+            getter = self.session.get if self.session else requests.get
+            r = getter(url, headers={'User-Agent': self.UA,
+                                     'Referer': self.REFERER,
+                                     'Accept': 'image/jpeg,image/png,image/*'},
+                       timeout=(2, 4), verify=False)
+            c = r.content or b''
+            if c[:3] == b'\xff\xd8\xff':
+                return [200, 'image/jpeg', c, {}]
+            if c[:8] == b'\x89PNG\r\n\x1a\n':
+                return [200, 'image/png', c, {}]
+            if c[:4] == b'GIF8':
+                return [200, 'image/gif', c, {}]
+            if c[:4] == b'RIFF' and c[8:12] == b'WEBP':
+                return [200, 'image/webp', c, {}]
             return [404, 'text/plain', '', {}]
-        session = self._get_session() if hasattr(self, '_get_session') else getattr(self, 'session', None)
-        if session is None:
+        except Exception:
             return [404, 'text/plain', '', {}]
-        headers = {'User-Agent': (getattr(self, 'headers', {}) or {}).get(
-                       'User-Agent', 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36'),
-                   'Accept': 'image/avif,image/webp,image/*,*/*;q=0.8'}
-        ref = getattr(self, 'host', '') or ''
-        if ref:
-            headers['Referer'] = ref if str(ref).endswith('/') else str(ref) + '/'
-        rsp = session.get(url, headers=headers, timeout=(2, 5), verify=False,
-                          proxies=getattr(session, 'proxies', None) or None)
-        content = rsp.content or b''
-        ctype = _v8_ctype(content)
-        if not rsp.ok or not ctype:
-            return [404, 'text/plain', '', {}]
-        return [200, ctype, content, {}]
-    except Exception:
-        return [404, 'text/plain', '', {}]
 
-Spider.proxy = _v8_proxy
-if 'localProxy' in Spider.__dict__:
-    del Spider.localProxy
-Spider._proxy_pic = _v8_pic_url
+    def isVideoFormat(self, url):
+        return bool(re.search(r'\.(?:m3u8|mp4)(?:$|[?#])',
+                              urlparse(str(url)).path, re.I))
 
-def _v8_fix_result(self, r):
-    try:
-        if isinstance(r, dict) and isinstance(r.get('list'), list):
-            r = dict(r)
-            items = []
-            for it in r['list'][:24]:
-                if isinstance(it, dict):
-                    it = dict(it)
-                    if it.get('vod_pic'):
-                        it['vod_pic'] = _v8_pic_url(self, it['vod_pic'])
-                items.append(it)
-            r['list'] = items
-    except Exception:
-        pass
-    return r
+    def manualVideoCheck(self):
+        return False
 
-for _v8_m in ('homeVideoContent', 'categoryContent', 'detailContent', 'searchContent'):
-    _v8_orig = Spider.__dict__.get(_v8_m)
-    if callable(_v8_orig):
-        def _v8_make(orig):
-            def wrapped(self, *a, **k):
-                return _v8_fix_result(self, orig(self, *a, **k))
-            return wrapped
-        setattr(Spider, _v8_m, _v8_make(_v8_orig))
-
-
-# ---- 封面 localProxy 别名修复（2026-12-19 全量排查）----
-# vod_pic 走 proxy 取图，但此前只重写 proxy、删了 localProxy，
-# OK影视+ 壳端按 localProxy 分发取图会落到基类默认 404（色块占位）。
-if hasattr(Spider, 'proxy'):
-    Spider.localProxy = Spider.proxy
-
-
-# ---- 封面并发/缓存修复层 (2026-12-19 真机: 仅第一张出图/全占位) ----
-# 根因组合: 旧失败被壳图片缓存按 URL 记住(同 URL 不再重试) +
-# 一屏并发取图时纯 Python AES 解密串行排队、单张耗时膨胀超时。
-# 修法: vod_pic 代理地址加 cv 版本参数绕开失败缓存; 解密结果内存缓存+
-# 单飞(single-flight)去重; 列表返回后后台预热封面; 并发解密限 4 路防抖动;
-# 有 PIL 时大图降尺寸转 JPEG 减小回传体积。无 PIL 自动跳过。
-import threading as _cv_th
-_CV_CACHE = {}
-_CV_LOCKS = {}
-_CV_GUARD = _cv_th.Lock()
-_CV_SEM = _cv_th.Semaphore(4)
-_CV_ORIG_PROXY = Spider.__dict__.get('proxy') or Spider.__dict__.get('localProxy')
-
-def _cv_shrink(ctype, content):
-    try:
-        if len(content) <= 120000:
-            return ctype, content
-        from PIL import Image
-        import io as _cv_io
-        im = Image.open(_cv_io.BytesIO(content))
-        if im.width > 480:
-            im = im.resize((480, max(1, int(im.height * 480 / im.width))))
-        if im.mode not in ('RGB', 'L'):
-            im = im.convert('RGB')
-        buf = _cv_io.BytesIO()
-        im.save(buf, 'JPEG', quality=72)
-        data = buf.getvalue()
-        if data[:3] == b'\xff\xd8\xff' and len(data) < len(content):
-            return 'image/jpeg', data
-    except Exception:
-        pass
-    return ctype, content
-
-def _cv_proxy(self, param):
-    try:
-        if isinstance(param, str):
-            import json as _cv_json
-            param = _cv_json.loads(param)
-        param = param or {}
-        if param.get('type') != 'img' or not param.get('url') or _CV_ORIG_PROXY is None:
-            return _CV_ORIG_PROXY(self, param) if _CV_ORIG_PROXY else [404, 'text/plain', '', {}]
-        url = param['url']
-        with _CV_GUARD:
-            hit = _CV_CACHE.get(url)
-            lock = _CV_LOCKS.setdefault(url, _cv_th.Lock())
-        if hit:
-            return [200, hit[0], hit[1], {}]
-        with lock:
-            with _CV_GUARD:
-                hit = _CV_CACHE.get(url)
-            if hit:
-                return [200, hit[0], hit[1], {}]
-            with _CV_SEM:
-                r = _CV_ORIG_PROXY(self, param)
-            if isinstance(r, (list, tuple)) and len(r) > 2 and r[0] == 200 and isinstance(r[2], (bytes, bytearray)) and r[2]:
-                ctype, content = (r[1] or 'image/jpeg'), bytes(r[2])
-                with _CV_GUARD:
-                    if len(_CV_CACHE) >= 60:
-                        _CV_CACHE.pop(next(iter(_CV_CACHE)), None)
-                    _CV_CACHE[url] = (ctype, content)
-                return [200, ctype, content, {}]
-            return r
-    except Exception:
-        return [404, 'text/plain', '', {}]
-
-if _CV_ORIG_PROXY is not None:
-    Spider.proxy = _cv_proxy
-    Spider.localProxy = _cv_proxy
-
-def _cv_warm(self, urls):
-    try:
-        from concurrent.futures import ThreadPoolExecutor as _cv_pool
-        with _cv_pool(max_workers=4) as _ex:
-            list(_ex.map(lambda u: _cv_proxy(self, {'type': 'img', 'url': u}), urls))
-    except Exception:
+    def destroy(self):
         pass
 
-def _cv_fix(self, r):
-    try:
-        if isinstance(r, dict) and isinstance(r.get('list'), list):
-            urls = []
-            for it in r['list']:
-                if isinstance(it, dict):
-                    pic = it.get('vod_pic') or ''
-                    if 'do=py' in pic and 'type=img' in pic:
-                        if 'cv=' not in pic:
-                            it['vod_pic'] = pic + '&cv=3'
-                        try:
-                            from urllib.parse import urlparse as _cv_up, parse_qs as _cv_pq
-                            u = _cv_pq(_cv_up(pic).query).get('url', [''])[0]
-                            if u:
-                                urls.append(u)
-                        except Exception:
-                            pass
-            if urls:
-                _cv_th.Thread(target=_cv_warm, args=(self, urls[:24]), daemon=True).start()
-    except Exception:
-        pass
-    return r
+    # ---- MacCMS API 站 ----
+    AC = 'detail'
 
-for _cv_m in ('homeContent', 'homeVideoContent', 'categoryContent', 'searchContent', 'detailContent'):
-    _cv_orig = Spider.__dict__.get(_cv_m)
-    if callable(_cv_orig):
-        def _cv_make(orig):
-            def wrapped(self, *a, **k):
-                return _cv_fix(self, orig(self, *a, **k))
-            return wrapped
-        setattr(Spider, _cv_m, _cv_make(_cv_orig))
+    def _items(self, data):
+        items = []
+        for v in (data.get('list') or []):
+            title = html.unescape(str(v.get('vod_name') or '')).strip()
+            if not title or self._blocked(title):
+                continue
+            items.append({
+                'vod_id': str(v.get('vod_id') or ''),
+                'vod_name': title[:100],
+                'vod_pic': self._pic(v.get('vod_pic')),
+                'vod_remarks': str(v.get('vod_remarks') or ''),
+            })
+            if len(items) >= 24:
+                break
+        return items
+
+    def _prefetch_jobs(self):
+        return [('api', '/api.php/provide/vod/',
+                 {'ac': self.AC, 't': tid, 'pg': 1})
+                for tid in ['8', '9', '10', '7', '26', '15', '21', '22']]
+
+    def homeVideoContent(self):
+        items = self._items(self._api({'ac': self.AC, 'pg': 1}))
+        self._start_prefetch()
+        return {'list': items}
+
+    def categoryContent(self, tid, pg=1, filter=False, extend=None):
+        pg = self._pg(pg)
+        tid = str(tid or '')
+        mp = {n: c for c, n in self.CLASSES}
+        tid = mp.get(tid, tid)
+        subs = self.PARENT_SUBS.get(tid)
+        if subs:
+            # 父分类合并子分类: 串行抓(预取已缓存子分类时秒回),不并行放大
+            merged, seen, total, pagecount = [], set(), 0, pg
+            for sub in subs:
+                data = self._api({'ac': self.AC, 't': sub, 'pg': pg})
+                total += int(data.get('total') or 0)
+                pagecount = max(pagecount, int(data.get('pagecount') or pg))
+                for it in self._items(data):
+                    if it['vod_id'] not in seen:
+                        seen.add(it['vod_id'])
+                        merged.append(it)
+            return {'page': pg, 'pagecount': pagecount, 'limit': 24,
+                    'total': total, 'list': merged[:24]}
+
+        data = self._api({'ac': self.AC, 't': tid, 'pg': pg})
+        items = self._items(data)
+        return {'page': pg,
+                'pagecount': int(data.get('pagecount') or pg),
+                'limit': 24,
+                'total': int(data.get('total') or len(items)),
+                'list': items}
+
+    def searchContent(self, key, quick=False, pg=1):
+        pg = self._pg(pg)
+        if self._blocked(str(key)):
+            return {'page': pg, 'pagecount': pg, 'limit': 0,
+                    'total': 0, 'list': []}
+        data = self._api({'ac': self.AC, 'wd': str(key), 'pg': pg})
+        items = self._items(data)
+        return {'page': pg,
+                'pagecount': int(data.get('pagecount') or pg),
+                'limit': 24,
+                'total': int(data.get('total') or len(items)),
+                'list': items}
+
+    def _play_eps(self, play_url):
+        # 只取vod_play_url原线路;裸URL补集名;广告集名剔除;同线路去重
+        lines = []
+        for line in str(play_url or '').split('$$$'):
+            eps, seen = [], set()
+            for part in line.split('#'):
+                part = part.strip()
+                if not part:
+                    continue
+                if '$' in part:
+                    name, url = part.split('$', 1)
+                elif part.startswith('http'):
+                    name, url = '播放', part
+                else:
+                    continue
+                name, url = name.strip() or '播放', url.strip()
+                if not url.startswith('http') or url in seen:
+                    continue
+                if self._blocked(name) or '广告' in name or '推广' in name:
+                    continue
+                seen.add(url)
+                eps.append('%s$%s' % (name, url))
+            if eps:
+                lines.append('#'.join(eps))
+        return '$$$'.join(lines)
+
+    def detailContent(self, ids):
+        vid = ids[0] if isinstance(ids, (list, tuple)) else ids
+        vid = str(vid or '').strip()
+        data = self._api({'ac': 'detail', 'ids': vid})
+        lst = data.get('list') or []
+        if not lst:
+            return {'list': []}
+        v = lst[0]
+        title = html.unescape(str(v.get('vod_name') or '')).strip()
+        if self._blocked(title):
+            return {'list': []}
+        return {'list': [{
+            'vod_id': str(v.get('vod_id') or vid),
+            'vod_name': title[:100],
+            'vod_pic': self._pic(v.get('vod_pic')),
+            'type_name': str(v.get('type_name') or ''),
+            'vod_content': re.sub(r'<[^>]+>', '',
+                                  str(v.get('vod_content') or ''))[:500],
+            'vod_play_from': str(v.get('vod_play_from') or '黄色仓库3'),
+            'vod_play_url': self._play_eps(v.get('vod_play_url')),
+        }]}
+
+    PARENT_SUBS = {'1': ['7', '8', '9', '10'], '2': ['15', '26'],
+                   '3': ['21'], '4': ['22']}
