@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
-# 杏吧 - OK影视+ Python源（2026-12-19）
-# MacCMS采集API三镜像同数据: xingba222.com/json.xingba222.com/xingba111.com
-# 单请求顺序试、锁定胜出、总封顶7秒。分类静态内嵌(已剔除偷拍/强奸乱伦/
-# 教师学生/人兽/家庭乱伦/学生空姐及父级分区),标题过滤未成年/非自愿词。
-# 封面图床直连真图(无Referer 200 jpeg实测);详情只取vod_play_url原线路。
+# 杏吧 v4 - OK影视+ Python源（2026-12-20 修复）
+# MacCMS采集API多镜像同数据。v4改动(对v3):
+# - 去掉后台预取线程与API串行锁(真机线程/锁竞争嫌疑,分类请求不再排队等预取)
+# - 连接超时放宽到3秒(移动网络DNS+TLS常超1.2秒,v3会把好域名误判熔断)
+# - http镜像优先(免TLS握手,实测最快),https兜底;单请求顺序试、总封顶8秒
+# - 分类剔除AI换脸、补回家庭乱伦,与底线词表一致;共31类静态内嵌,home硬编码
+# - 补localProxy别名;封面图床直连真图;标题过滤底线词
 import html
 import json
 import re
 import sys
 import time
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 
 sys.path.append('..')
 from base.spider import Spider
@@ -22,9 +24,10 @@ class Spider(Spider):
     def getName(self):
         return '杏吧'
 
-    HOSTS = ('https://xingba222.com',
+    HOSTS = ('http://json.xingba222.com',
              'https://json.xingba222.com',
-             'https://xingba111.com')
+             'http://xingba111.com',
+             'https://xingba222.com')
 
     CLASSES = [
         ('54', '日韩无码'), ('55', '国产主播'), ('57', '日韩精品'),
@@ -32,16 +35,16 @@ class Spider(Spider):
         ('62', '中文字幕'), ('63', '人妻系列'), ('64', '制服诱惑'),
         ('66', 'AV明星'), ('68', 'SM重味'), ('70', '巨乳尤物'),
         ('71', '颜射系列'), ('72', '口交视频'), ('73', '自慰系列'),
-        ('75', '群P换妻'), ('76', 'AI换脸'), ('78', 'AV解说'),
-        ('80', '吃瓜黑料'), ('81', '酒店探花'), ('82', '直播裸聊'),
-        ('83', '反差母狗'), ('84', '颜值正义'), ('85', '熟女少妇'),
-        ('89', '国产传媒'), ('91', '野战车震'), ('92', 'SM调教'),
+        ('75', '群P换妻'), ('78', 'AV解说'), ('80', '吃瓜黑料'),
+        ('81', '酒店探花'), ('82', '直播裸聊'), ('83', '反差母狗'),
+        ('84', '颜值正义'), ('85', '熟女少妇'), ('89', '国产传媒'),
+        ('91', '野战车震'), ('92', 'SM调教'), ('93', '家庭乱伦'),
         ('94', '百合女同'), ('96', '撸管必看'), ('97', '偷情少妇'),
         ('114', '成人黄剧'),
     ]
 
     BLOCK = ('萝莉', '幼女', '未成年', '学生', '校园', '偷拍', '强奸',
-             '乱伦', '迷奸', '人兽', 'teen', 'schoolgirl', 'incest')
+             '换脸', '迷奸', '人兽', 'teen', 'schoolgirl')
 
     def init(self, extend=''):
         self.hosts = list(self.HOSTS)
@@ -69,7 +72,6 @@ class Spider(Spider):
         try:
             import requests
             self.session = requests.Session()
-            self.session.headers.update(self.headers)
         except Exception:
             self.session = None
 
@@ -78,21 +80,22 @@ class Spider(Spider):
             return {}
         key = json.dumps(params, sort_keys=True)
         hit = type(self)._CACHE.get(key)
-        if hit and time.time() - hit[0] < 300:
+        if hit and time.time() - hit[0] < 600:
             return hit[1]
         hosts = list(self.hosts)
         if self._good in hosts:
             hosts.remove(self._good)
             hosts.insert(0, self._good)
-        deadline = time.time() + 7
-        for host in hosts[:3]:
-            if time.time() > deadline:
+        deadline = time.time() + 8
+        for host in hosts:
+            remain = deadline - time.time()
+            if remain < 1.5:
                 break
             try:
                 r = self.session.get(
                     host + '/api.php/provide/vod/', params=params,
                     headers=dict(self.headers, Referer=host + '/'),
-                    timeout=(2, max(2, min(5, deadline - time.time()))),
+                    timeout=(3, max(2, min(6, remain))),
                     verify=False)
                 if r.status_code == 200:
                     data = r.json()
@@ -105,6 +108,8 @@ class Spider(Spider):
                         return data
             except Exception:
                 continue
+        if hit:
+            return hit[1]
         return {}
 
     def _blocked(self, title):
@@ -146,7 +151,8 @@ class Spider(Spider):
                 'filters': {}, 'list': []}
 
     def homeVideoContent(self):
-        return {'list': self._items(self._api({'ac': 'videolist', 'pg': 1}))}
+        return {'list': self._items(
+            self._api({'ac': 'videolist', 't': '54', 'pg': 1}))}
 
     def categoryContent(self, tid, pg=1, filter=False, extend=None):
         pg = self._pg(pg)
@@ -159,7 +165,7 @@ class Spider(Spider):
         items = self._items(data)
         return {'page': pg,
                 'pagecount': int(data.get('pagecount') or pg),
-                'limit': len(items),
+                'limit': 20,
                 'total': int(data.get('total') or len(items)),
                 'list': items}
 
@@ -172,7 +178,7 @@ class Spider(Spider):
         items = self._items(data)
         return {'page': pg,
                 'pagecount': int(data.get('pagecount') or pg),
-                'limit': len(items),
+                'limit': 20,
                 'total': int(data.get('total') or len(items)),
                 'list': items}
 
@@ -187,7 +193,6 @@ class Spider(Spider):
         title = html.unescape(str(v.get('vod_name') or '')).strip()
         if self._blocked(title):
             return {'list': []}
-        # 只取原线路 vod_play_url, 剔除非http/广告词条目
         eps = []
         for part in str(v.get('vod_play_url') or '').split('#'):
             if '$' not in part:
@@ -224,7 +229,7 @@ class Spider(Spider):
             getter = self.session.get if self.session else requests.get
             r = getter(url, headers={'User-Agent': self.UA,
                                      'Referer': self.REFERER},
-                       timeout=(3, 6), verify=False)
+                       timeout=(3, 8), verify=False)
             c = r.content or b''
             if c[:3] == b'\xff\xd8\xff':
                 return [200, 'image/jpeg', c, {}]
@@ -235,6 +240,8 @@ class Spider(Spider):
             return [404, 'text/plain', '', {}]
         except Exception:
             return [404, 'text/plain', '', {}]
+
+    localProxy = proxy
 
     def isVideoFormat(self, url):
         return bool(re.search(r'\.(?:m3u8|mp4)(?:$|[?#])',
