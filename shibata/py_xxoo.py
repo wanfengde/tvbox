@@ -15,8 +15,9 @@
 #         子清单、AES-128 key、ts 分片均 200；bf4.qrtuv.com 对本机
 #         美国机房出口 403（8 种请求头、bf3/bf4、http/https 全 403，
 #         openresty，疑似按 IP/地区拦截），国内网络未验证。
-#         playerContent 点击时实时解析 + 真直链门禁探测，探测过才
-#         parse:0，未过交壳嗅探（parse:1），不冒充直链。
+#         playerContent 点击时实时解析明文 m3u8 直接 parse:0，
+#         不做播放前探测（2026-12-22 删除 _probe_media）；解析
+#         不到直链才交壳嗅探播放页（parse:1），不冒充直链。
 # 2026-12-21 性能修复：封面原图 160KB~1.7MB 无缩略图变体（实测
 #   ?w=/thumb/cdn-cgi 等均无效），纯 Python 解密手机单张最长约 7 秒，
 #   12 张并发被 GIL 串行化超壳图片超时致无封面。修复：解密表缓存 +
@@ -25,12 +26,13 @@
 #   图片超时 (2,6) 流式限 3MB、页面改 gzip（原 identity 慢约 3 倍）、
 #   详情缓存播放地址。
 # 多镜像轮换：ext 域名 > 已验证可用 > 默认双域名 > 页面发现的
-#   xxoo* 镜像；坏域名拉黑 60 秒降序后试。全镜像失败不静默空列表，
+#   xxoo* 镜像（发现镜像垫底）；拉黑只降级未验证域名，可信
+#   域名永不跳过。全镜像失败不静默空列表，
 #   返回诊断条目（vod_id=__diag__），点详情看各镜像错误与耗时。
-# 请求层照 adult fetch 模式：顺序请求（无后台预取线程）、总时限 8 秒、
-# 单请求 timeout(1, 2.5)、stream 读取限 1.5MB、30 分钟缓存、网络失败
-# 的坏域名类级拉黑 60 秒降序后试、类级记住可用域名优先；ext 域名
-# 排第一。2026-12-21 二次修复（用户实测只能开第一个分类且慢）：
+# 请求层：顺序请求（无后台预取/竞速线程）、总时限 8 秒、可信
+# 域名 timeout(2, 4) 永远第一且永不因拉黑跳过、其余镜像
+# (0.8, 1.8) 快试、stream 限 1.5MB、30 分钟缓存（2026-12-22
+# 修复，详见 _fetch 注释）。2026-12-21 二次修复（用户实测只能开第一个分类且慢）：
 # 原后台预取下一页与前台共用会话抢带宽，预取一失败就把唯一支持
 # /show/ 的镜像拉黑并清掉可用域名，后续分类被迫先串行试不支持
 # /show/ 的旧站（404 大页）才轮到镜像，6 秒时限内常轮不到。
@@ -78,6 +80,20 @@ class Spider(Spider):
     _bad_hosts = {}          # host -> 拉黑到期时间戳（60 秒）
     _shared_cache = {}       # path -> (时间戳, html)，30 分钟
     _shared_session = None
+    _shared_img_session = None  # 封面独立会话，不挤页面连接池
+    _img_sem = threading.BoundedSemaphore(4)  # 封面并发上限
+    _img_bad = {}            # 封面失败负缓存 url -> 解封时间戳
+    # 未 init 时的类级兜底（壳可能对新实例直接调分类/localProxy，
+    # 旧版无 hosts/headers 属性直接 AttributeError，分类全灭）
+    hosts = ['https://hexi-bqal-xleq.xxxooav-108.com',
+             'https://xxoo360.com', 'https://www.xxoo360.com']
+    host = hosts[0]
+    headers = {'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Pixel 7) '
+               'AppleWebKit/537.36 (KHTML, like Gecko) '
+               'Chrome/120.0.0.0 Mobile Safari/537.36',
+               'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+               'Accept-Encoding': 'gzip, deflate'}
+    _ext_hosts = []
     _img_key_iv = None       # (key_bytes, iv_bytes)，页面 data-key/data-iv
     _img_cache = {}          # url -> (时间戳, bytes, ctype)，解密后缓存
     _img_cache_bytes = 0
@@ -183,37 +199,61 @@ class Spider(Spider):
     def destroy(self):
         pass
 
-    def _get_session(self):
-        session = getattr(self, 'session', None)
+    def _ensure_init(self):
+        # 壳可能对新实例直接调 category/localProxy 而不调 init
+        if 'hosts' not in self.__dict__:
+            self.init('')
+
+    def _get_session(self, img=False):
+        # 页面/封面两个 Session 互不挤连接池、不淘汰对方长连接；
+        # pool_block=False：池满开溢出连接，分类永不排队等池
+        attr = '_shared_img_session' if img else '_shared_session'
+        session = getattr(Spider, attr)
         if session is None:
             try:
                 import requests
                 with Spider._lock:
-                    if Spider._shared_session is None:
-                        Spider._shared_session = requests.Session()
+                    if getattr(Spider, attr) is None:
+                        sess = requests.Session()
                         try:
                             adapter = requests.adapters.HTTPAdapter(
-                                pool_connections=16, pool_maxsize=32)
-                            Spider._shared_session.mount('http://', adapter)
-                            Spider._shared_session.mount('https://', adapter)
+                                pool_connections=16,
+                                pool_maxsize=16 if img else 8,
+                                max_retries=0, pool_block=False)
+                            sess.mount('http://', adapter)
+                            sess.mount('https://', adapter)
                         except Exception:
                             pass
-                session = Spider._shared_session
+                        setattr(Spider, attr, sess)
+                session = getattr(Spider, attr)
             except Exception:
                 session = None
+        if not img:
             self.session = session
         return session
 
     def _fetch(self, path):
-        # adult fetch 模式（顺序、无后台线程）：总时限 8 秒、
-        # timeout(1, 2.5)、stream 限 1.5MB、30 分钟缓存、网络失败
-        # 坏域名 60 秒拉黑降序后试、类级记住可用域名优先、ext 排前。
-        # 排序按路径分族：镜像族（ext/xxxooav/页面发现）只认 MacCMS
-        # 路径（/show/ /voddetail/ /v/ /s/ /xxoo），旧站族
-        # （xxoo360）只认 /cn/ 与 /?q=；不兼容的族永远垫底，避免
-        # 镜像被拉黑后分类先串行耗在旧站 404 上轮不到镜像。
-        # 404/无效页是路径不兼容，不是域名坏：不拉黑、不清可用
-        # 域名（旧版搜索兜底 /?q= 打到镜像就会误拉黑镜像）。
+        # 纯顺序 fetch：无后台线程、无竞速、无预取。30 分钟缓存，
+        # 失败返旧缓存；全失败写 _last_diag 供诊断卡。
+        #
+        # 2026-12-22 根因修复（国内只能开第一个分类）：
+        # 旧排序 (不兼容, 拉黑, 优先级)：唯一国内镜像一次网络
+        # 抖动被拉黑 60 秒且 _good_host 被清空后，页面里发现的
+        # 未验证 xxoo* 域名（未拉黑）反而排到镜像前面，后续分类
+        # 把 8 秒总时限全烧在这些域名上、轮不到镜像（故障注入
+        # 实测：好域名被拉黑时一次分类 8.5 秒、返回空，好域名
+        # 根本没被重试）。现规则与 XVideos 源一致：
+        # - 可信域名（记住的可用域名，否则 ext 首个/默认首个
+        #   镜像；与路径不兼容的族除外）永远排第一、永不因拉黑
+        #   被跳过，timeout(2, 4) 给足 TTFB 抖动余量；失败后
+        #   其余镜像短超时 (0.8, 1.8) 快试，时限有剩余再重试
+        #   可信域名一次。
+        # - 拉黑只降级未验证域名（网络失败 60 秒垫底；404/无效
+        #   页是路径不兼容，不拉黑）；不再清空 _good_host。
+        # - 页面发现的镜像永远垫底（优先级最低），不抢可信域名。
+        # - 总时限 8 秒只在全失败时用满；正常路径可信域名直连
+        #   一次成功（本机分类约 0.3 秒，缓存命中约 1 毫秒）。
+        self._ensure_init()
         if path.startswith('http'):
             p = urlparse(path)
             path = p.path + (('?' + p.query) if p.query else '')
@@ -223,7 +263,7 @@ class Spider(Spider):
             hit = Spider._shared_cache.get(path)
         if hit and time.time() - hit[0] < 1800:
             return hit[1]
-        session = self._get_session()
+        session = getattr(self, 'session', None) or self._get_session()
         if session is None:
             return hit[1] if hit else ''
         maccms = path.startswith(('/show/', '/voddetail/', '/v/',
@@ -241,49 +281,65 @@ class Spider(Spider):
         ext_hosts = getattr(self, '_ext_hosts', [])
         now = time.time()
 
+        def compatible(host):
+            return ('xxoo360.com' in host) != maccms
+
+        trusted = ''
+        for cand in [good] + list(ext_hosts) + hosts:
+            if cand and cand in hosts and compatible(cand):
+                trusted = cand
+                break
+
         def sort_key(item):
             idx, host = item
-            old_family = 'xxoo360.com' in host
-            incompatible = 1 if old_family == maccms else 0
-            blacklisted = 1 if bad.get(host, 0) > now else 0
-            if host == good:
-                prio = 0
-            elif host in ext_hosts:
+            if host in ext_hosts:
                 prio = 1 + ext_hosts.index(host)
+            elif host in extra:
+                prio = 20 + extra.index(host)  # 发现镜像永远垫底
             else:
                 prio = 10 + idx
-            return (incompatible, blacklisted, prio)
+            return (0 if host == trusted else 1,
+                    0 if compatible(host) else 1,
+                    1 if bad.get(host, 0) > now else 0,
+                    prio)
 
-        hosts = [h for _, h in sorted(enumerate(hosts), key=sort_key)]
+        queue = [h for _, h in sorted(enumerate(hosts), key=sort_key)]
         deadline = time.time() + 8
         errors = []
-        for host in hosts:
+        trusted_retryable = False
+        idx = 0
+        while idx < len(queue):
+            host = queue[idx]
+            idx += 1
             rem = deadline - time.time()
-            if rem < 1:
+            if rem < 0.8:
                 break
+            if host == trusted:
+                timeout = (max(0.3, min(2.0, rem - 0.5)),
+                           max(0.5, min(4.0, rem - 0.5)))
+            else:
+                timeout = (max(0.3, min(0.8, rem - 0.3)),
+                           max(0.5, min(1.8, rem - 0.3)))
             started = time.time()
+            rsp = None
             try:
                 rsp = session.get(
                     host + path,
                     headers=dict(self.headers, Referer=host + '/'),
-                    timeout=(1, max(0.8, min(2.5, rem - 0.5))),
+                    timeout=timeout,
                     verify=False, stream=True,
                     proxies=session.proxies or None)
                 status = rsp.status_code
                 if status != 200:
                     # 不读响应体：旧站 404 页有 84KB，读完纯浪费时限
-                    rsp.close()
                     raise ValueError('HTTP %d' % status)
                 chunks, size = [], 0
-                try:
-                    for chunk in rsp.iter_content(65536):
-                        if chunk:
-                            chunks.append(chunk)
-                            size += len(chunk)
-                        if time.time() > deadline or size > 1500000:
-                            break
-                finally:
-                    rsp.close()
+                for chunk in rsp.iter_content(65536):
+                    if chunk:
+                        chunks.append(chunk)
+                        size += len(chunk)
+                    if time.time() > deadline or size > 1500000:
+                        break
                 text = b''.join(chunks).decode('utf-8', 'ignore')
                 low = text[:4000].lower()
                 if not (len(text) > 500
@@ -329,9 +385,23 @@ class Spider(Spider):
                     host, reason, time.time() - started))
                 if not incompatible:
                     with Spider._lock:
-                        Spider._bad_hosts[host] = time.time() + 60
-                        if Spider._good_host == host:
-                            Spider._good_host = ''
+                        # 可信域名只记 12 秒且仍排第一不跳过；
+                        # 不再清空 _good_host（旧版清掉后发现
+                        # 镜像抢位，见上根因）
+                        Spider._bad_hosts[host] = time.time() + (
+                            12 if host == trusted else 60)
+                if host == trusted and queue.count(trusted) == 1:
+                    trusted_retryable = True
+            finally:
+                if rsp is not None:
+                    try:
+                        rsp.close()
+                    except Exception:
+                        pass
+            if idx >= len(queue) and trusted_retryable \
+                    and deadline - time.time() >= 2.5:
+                queue.append(trusted)
+                trusted_retryable = False
         if errors and not hit:
             with Spider._lock:
                 Spider._last_diag = (
@@ -359,7 +429,7 @@ class Spider(Spider):
                         if host not in Spider._extra_hosts \
                                 and host not in self._default_hosts:
                             Spider._extra_hosts.append(host)
-                    del Spider._extra_hosts[6:]
+                    del Spider._extra_hosts[4:]
         except Exception:
             pass
 
@@ -619,15 +689,23 @@ class Spider(Spider):
         return 'image/jpeg'
 
     def _fetch_img(self, url):
-        # 解密图缓存 32MB LRU、2 小时过期；不做同图等待去重
-        # （旧版后到请求最长等 12 秒，超壳图片超时反而不出图），
-        # 并发同图各下各的，缓存命中后不再下载。
+        # 解密图缓存 32MB LRU、2 小时过期。并发封顶 4、等待最多
+        # 0.8 秒快速失败：加密封面解密吃 GIL，几十张并发会把
+        # 分类请求饿死（只能开第一个分类的成因之一）；快速失败
+        # 让出壳线程，封面回滚重绑时重试。失败负缓存 30 秒，
+        # 不反复堵线程。镜像站普通 jpg 封面直出不走这里。
+        self._ensure_init()
         with Spider._lock:
             hit = Spider._img_cache.get(url)
+            bad_until = Spider._img_bad.get(url, 0)
         if hit and time.time() - hit[0] < 7200:
             return hit[1], hit[2]
+        if bad_until > time.time():
+            return b'', ''
+        if not Spider._img_sem.acquire(timeout=0.8):
+            return b'', ''
         try:
-            session = self._get_session()
+            session = self._get_session(img=True)
             if session is None:
                 return b'', ''
             rsp = session.get(
@@ -636,22 +714,27 @@ class Spider(Spider):
                          'Accept': 'image/avif,image/webp,image/*,*/*;q=0.8',
                          'Referer': self.host + '/',
                          'Origin': self.host},
-                timeout=(2, 6), verify=False, stream=True,
+                timeout=(1.5, 4), verify=False, stream=True,
                 proxies=session.proxies or None)
             chunks, size = [], 0
+            dl = time.time() + 5
             try:
                 if rsp.status_code != 200:
+                    with Spider._lock:
+                        Spider._img_bad[url] = time.time() + 30
                     return b'', ''
                 for chunk in rsp.iter_content(65536):
                     if chunk:
                         chunks.append(chunk)
                         size += len(chunk)
-                    if size > 3000000:
+                    if size > 3000000 or time.time() > dl:
                         break
             finally:
                 rsp.close()
             content = self._decrypt_img(b''.join(chunks)) or b''
             if not content:
+                with Spider._lock:
+                    Spider._img_bad[url] = time.time() + 30
                 return b'', ''
             ctype = self._img_ctype(content)
             with Spider._lock:
@@ -665,9 +748,15 @@ class Spider(Spider):
                     k = next(iter(Spider._img_cache))
                     Spider._img_cache_bytes -= len(
                         Spider._img_cache.pop(k)[1])
+            with Spider._lock:
+                Spider._img_bad.pop(url, None)
             return content, ctype
         except Exception:
+            with Spider._lock:
+                Spider._img_bad[url] = time.time() + 30
             return b'', ''
+        finally:
+            Spider._img_sem.release()
 
     def _clean(self, text):
         return re.sub(r'\s+', ' ', html.unescape(str(text or ''))).strip()
@@ -903,36 +992,12 @@ class Spider(Spider):
         return p.scheme in ('http', 'https') and bool(
             re.search(r'\.(?:m3u8|mp4)(?:$|[?#])', p.path, re.I))
 
-    def _probe_media(self, url, referer):
-        # 真直链门禁：m3u8 必须返回 #EXTM3U 才 parse:0
-        if not self._is_media(url):
-            return ''
-        session = self._get_session()
-        if session is None:
-            return ''
-        try:
-            rsp = session.get(
-                url, headers={'User-Agent': self.headers['User-Agent'],
-                              'Referer': referer, 'Origin': self.host,
-                              'Accept': '*/*'},
-                timeout=(2, 2), verify=False, stream=True,
-                proxies=session.proxies or None)
-            data = next(rsp.iter_content(4096), b'')
-            final = rsp.url
-            rsp.close()
-            if rsp.ok and b'#EXTM3U' in data:
-                return final
-            if rsp.ok and 'video/' in rsp.headers.get(
-                    'Content-Type', '').lower():
-                return final
-        except Exception:
-            pass
-        return ''
-
     def playerContent(self, flag, id, vipFlags):
+        self._ensure_init()
         # flag/vipFlags 本源不使用（单线路 XXOO，无 VIP 线路之分）。
-        # 去探测：详情 data-url 为明文 m3u8，直接 parse:0 交播放器，
-        # 不再预请求清单（旧版探测最长多等约 4 秒且地区拦截时误判）。
+        # 播放直链秒出：只解析播放页拿明文 m3u8 就 parse:0 交
+        # 播放器，绝不做播放前探测/预请求清单（旧 _probe_media
+        # 实测多花 0.7~1.7 秒且地区拦截时误判，已删除）。
         vid = str(id or '').strip()
         if vid == '__diag__':
             return {'parse': 1, 'playUrl': '', 'url': '', 'header': '{}'}
@@ -981,13 +1046,15 @@ class Spider(Spider):
             'User-Agent': self.headers['User-Agent'],
             'Referer': referer,
             'Origin': self.host})
-        verified = self._probe_media(url, referer) if url else ''
-        if verified:
-            return {'parse': 0, 'playUrl': '', 'url': verified,
+        if url:
+            return {'parse': 0, 'playUrl': '', 'url': url,
                     'header': header}
-        return {'parse': 1, 'playUrl': '', 'url': url, 'header': header}
+        # 没解析到直链才交壳嗅探播放页，不冒充直链
+        return {'parse': 1, 'playUrl': '', 'url': referer,
+                'header': header}
 
     def localProxy(self, param):
+        self._ensure_init()
         try:
             param = param or {}
             ptype = param.get('type', '')
@@ -1008,10 +1075,23 @@ class Spider(Spider):
                 headers={'User-Agent': self.headers['User-Agent'],
                          'Referer': self.host + '/',
                          'Origin': self.host},
-                timeout=(3, 8), verify=False,
+                timeout=(2, 5), verify=False, stream=True,
                 proxies=session.proxies or None)
-            content = rsp.content or b''
-            if rsp.status_code != 200 or not content:
+            try:
+                chunks, size = [], 0
+                for chunk in rsp.iter_content(65536):
+                    if chunk:
+                        chunks.append(chunk)
+                        size += len(chunk)
+                    if size > 8000000:
+                        break
+                content = b''.join(chunks)
+                status = rsp.status_code
+                ctype_hdr = rsp.headers.get('Content-Type',
+                                            'application/octet-stream')
+            finally:
+                rsp.close()
+            if status != 200 or not content:
                 return [404, 'text/plain', '', {}]
             if ptype == 'hls':
                 # 重写清单：KEY URI 与分片行包回 localProxy，其余行不动
@@ -1038,8 +1118,6 @@ class Spider(Spider):
                     lines.append(line)
                 return [200, 'application/vnd.apple.mpegurl',
                         '\n'.join(lines).encode('utf-8'), {}]
-            ctype = rsp.headers.get('Content-Type',
-                                    'application/octet-stream')
-            return [200, ctype, content, {}]
+            return [200, ctype_hdr, content, {}]
         except Exception:
             return [404, 'text/plain', '', {}]

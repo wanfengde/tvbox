@@ -4,6 +4,7 @@ import html
 import json
 import re
 import sys
+import threading
 import time
 from urllib.parse import quote, urlparse
 
@@ -19,6 +20,9 @@ class Spider(Spider):
     _bad_hosts = {}
     _cache = {}
     _session = None
+    _img_session = None
+    _lock = threading.Lock()
+    _img_sem = threading.BoundedSemaphore(4)  # 封面限流，防洪流饿死分类请求
     _last_diag = []
     # 永久入口 pov.haosemao.buzz 发布的主站镜像（2026-12-22 实测）
     _default_hosts = ['https://haosemao.sbs', 'https://haosemao2.sbs',
@@ -73,13 +77,35 @@ class Spider(Spider):
                 self.host = ext
         except Exception:
             pass
+        if Spider._good_host:
+            self.host = Spider._good_host
         self.headers = self._make_headers(self.host)
+
+    @staticmethod
+    def _make_session(pool_maxsize):
+        import requests
+        from requests.adapters import HTTPAdapter
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=10, pool_maxsize=pool_maxsize,
+                              max_retries=0, pool_block=False)
+        session.mount('https://', adapter)
+        session.mount('http://', adapter)
+        return session
 
     def _get_session(self):
         if Spider._session is None:
-            import requests
-            Spider._session = requests.Session()
+            with Spider._lock:
+                if Spider._session is None:
+                    Spider._session = self._make_session(10)
         return Spider._session
+
+    def _get_img_session(self):
+        # 封面专用连接池，与页面请求分离
+        if Spider._img_session is None:
+            with Spider._lock:
+                if Spider._img_session is None:
+                    Spider._img_session = self._make_session(6)
+        return Spider._img_session
 
     def _ordered_hosts(self):
         now = time.time()
@@ -95,15 +121,25 @@ class Spider(Spider):
         if hit and time.time() - hit[0] < 1800:
             return hit[1]
         session = self._get_session()
-        deadline = time.time() + 7
+        # 有过期缓存兜底时短时限快试；无缓存给足国内慢链路时间
+        deadline = time.time() + (4 if hit else 10)
         diag = []
-        for host in self._ordered_hosts():
+        hosts = self._ordered_hosts()
+        queue = list(hosts)
+        retried = False
+        while queue:
+            host = queue.pop(0)
             rem = deadline - time.time()
             if rem < 1:
+                diag.append('总时限已到')
                 break
+            first = host == hosts[0]
             try:
+                # 连接超时 1s 对国内链路太紧（TCP+TLS 常超 1s）；首选/可用
+                # 域名给 2.5/4s，后备镜像 1.5/3s 快速轮换
                 r = session.get(host + path, headers=dict(self.headers, Referer=host + '/'),
-                                timeout=(1, max(0.8, min(2.5, rem - 0.5))),
+                                timeout=(min(2.5 if first else 1.5, rem),
+                                         max(0.8, min(4.0 if first else 3.0, rem - 0.3))),
                                 verify=False, stream=True)
                 chunks, size = [], 0
                 for c in r.iter_content(65536):
@@ -112,23 +148,34 @@ class Spider(Spider):
                         size += len(c)
                     if time.time() > deadline or size > 1500000:
                         break
+                status = r.status_code
                 r.close()
                 text = b''.join(chunks).decode('utf-8', 'ignore')
                 low = text[:4000].lower()
-                if not (r.status_code == 200 and len(text) > 500 and
+                if not (status == 200 and len(text) > 500 and
                         'just a moment' not in low and 'checkpoint' not in low and
                         ('/vod/play/id/' in text or 'player_aaaa' in text)):
-                    raise ValueError('status=%s len=%s' % (r.status_code, len(text)))
+                    raise ValueError('HTTP%s/%dB' % (status, len(text)))
                 Spider._good_host = host
                 Spider._bad_hosts.pop(host, None)
                 Spider._cache[path] = (time.time(), text)
+                if len(Spider._cache) > 240:
+                    for k in sorted(Spider._cache,
+                                    key=lambda k: Spider._cache[k][0])[:40]:
+                        Spider._cache.pop(k, None)
                 self.host = host
                 return text
             except Exception as e:
-                Spider._bad_hosts[host] = time.time() + 60
-                if Spider._good_host == host:
-                    Spider._good_host = ''
-                diag.append('%s:%s' % (host, type(e).__name__))
+                # 短拉黑 15s、不清可用域名：封面洪流造成的瞬时超时
+                # 不应把好域名放逐 60s 并逼后续分类串行试全部镜像
+                Spider._bad_hosts[host] = time.time() + 15
+                diag.append('%s:%s' % (urlparse(host).netloc,
+                                       str(e)[:40] or type(e).__name__))
+            if not queue and not retried and hosts and deadline - time.time() > 2:
+                # 全镜像一轮失败后重试最佳域名一次（瞬时抖动/陈旧连接）
+                retried = True
+                queue = [hosts[0]]
+                diag.append('重试最佳镜像')
         Spider._last_diag = diag
         return hit[1] if hit else ''
 
@@ -202,7 +249,8 @@ class Spider(Spider):
     def detailContent(self, ids):
         vid = str(ids[0] if isinstance(ids, (list, tuple)) else ids)
         title, pic, url = self._detail(vid)
-        play = '播放$' + vid if url else '诊断$diag'
+        # 直链直接进播放ID，playerContent 秒出、不再回抓详情页/探测
+        play = '播放$' + (url if url and '$' not in url and '#' not in url else vid) if url else '诊断$diag'
         return {'list': [{'vod_id': vid, 'vod_name': title,
                            'vod_pic': self._pic(pic),
                            'vod_play_from': '好色猫', 'vod_play_url': play,
@@ -221,42 +269,43 @@ class Spider(Spider):
                 'pagecount': pg + (1 if items else 0), 'limit': len(items),
                 'total': len(items)}
 
-    _verified = set()
-
-    def _probe_media(self, url):
-        if url in Spider._verified:
-            return True
-        try:
-            r = self._get_session().get(url, headers=dict(self.headers, Referer=self.host + '/'),
-                                         timeout=(2, 4), verify=False, stream=True)
-            data = next(r.iter_content(4096), b'')
-            r.close()
-            if r.status_code == 200 and b'#EXTM3U' in data:
-                Spider._verified.add(url)
-                return True
-        except Exception:
-            pass
-        return False
-
     def playerContent(self, flag, id, vipFlags=None):
-        title, pic, url = self._detail(str(id))
+        play_id = str(id or '')
+        if play_id.startswith('http') and ('.m3u8' in play_id or '.mp4' in play_id):
+            return {'parse': 0, 'playUrl': '', 'url': play_id,
+                    'header': json.dumps(dict(self.headers, Referer=self.host + '/'))}
+        title, pic, url = self._detail(play_id)
         if url:
             return {'parse': 0, 'playUrl': '', 'url': url,
                     'header': json.dumps(dict(self.headers, Referer=self.host + '/'))}
-        return {'parse': 1, 'playUrl': '', 'url': self.host + '/index.php/vod/play/id/%s/sid/1/nid/1.html' % id,
+        return {'parse': 1, 'playUrl': '', 'url': self.host + '/index.php/vod/play/id/%s/sid/1/nid/1.html' % play_id,
                 'header': json.dumps(self.headers)}
 
     def localProxy(self, param):
+        if not Spider._img_sem.acquire(timeout=8):
+            return [404, 'text/plain', b'', {}]
         try:
             url = param.get('url') if isinstance(param, dict) else ''
             if not url:
-                return [404, 'text/plain', b'']
-            r = self._get_session().get(url, headers=dict(self.headers, Referer=self.host + '/'),
-                                         timeout=(3, 12), verify=False)
-            ctype = r.headers.get('Content-Type') or 'image/jpeg'
-            return [r.status_code, ctype, r.content]
+                return [404, 'text/plain', b'', {}]
+            deadline = time.time() + 10
+            r = self._get_img_session().get(
+                url, headers=dict(self.headers, Referer=self.host + '/'),
+                timeout=(2.5, 5), verify=False, stream=True)
+            chunks, size = [], 0
+            for c in r.iter_content(65536):
+                if c:
+                    chunks.append(c)
+                    size += len(c)
+                if size > 3000000 or time.time() > deadline:
+                    break
+            status, ctype = r.status_code, r.headers.get('Content-Type') or 'image/jpeg'
+            r.close()
+            return [status, ctype, b''.join(chunks), {}]
         except Exception:
-            return [404, 'text/plain', b'']
+            return [404, 'text/plain', b'', {}]
+        finally:
+            Spider._img_sem.release()
 
     def isVideoFormat(self, url):
         return '.m3u8' in str(url) or '.mp4' in str(url)

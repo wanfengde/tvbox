@@ -66,18 +66,21 @@ class Spider(Spider):
     _DEFAULT_HOSTS = tuple(hosts)
     _C = {}          # 类级页面缓存 path -> (ts, text)，30 分钟
     _G = ''          # 类级记住的可用域名
-    _B = {}          # 类级坏域名拉黑 host -> 解封时间戳（60 秒）
-    _SE = None       # 类级共享 requests Session
+    _B = {}          # 类级坏域名拉黑 host -> 解封时间戳
+    _SE = None       # 类级页面 Session（与封面会话分离，互不挤连接池）
+    _ISE = None      # 类级封面 Session
     _IC = {}         # 类级封面缓存 url -> (ts, ctype, bytes)，1 小时，上限 200 张
     _IB = {}         # 封面失败负缓存 url -> 解封时间戳（60 秒），防反复堵线程
     _IH = {}         # 封面图床熔断 host -> (连续失败数, 解封时间戳)
     _DIAG = []       # 最近一次 _fetch 的镜像轮换记录（诊断卡用）
     _L = threading.Lock()
-    # 封面下载并发上限：列表一页几十张封面若全部同时走 localProxy
-    # 且图床在用户网络下慢/不通，每张堵 (3,8) 秒会占满壳的执行
-    # 线程，后续分类请求排队等不到线程——表现为只能开第一个分类。
-    # 限并发 + 快速失败 + 负缓存，分类请求不被封面拖死。
-    _IMG_SEM = threading.BoundedSemaphore(8)
+    # 封面下载并发上限：列表一页几十张封面若全部同时走 localProxy，
+    # 等信号量的封面任务本身就占着壳的执行线程，后续分类请求排在
+    # 它们后面等不到线程——表现为只能开第一个分类（本机模拟：27 张
+    # 封面占满 8 线程池时，排队的分类 6.35 秒才完成）。限并发 6 +
+    # 等待最多 0.8 秒就快速失败让出线程（封面回滚重绑时会重试，
+    # 已缓存的秒回）+ 快速失败 + 负缓存，分类优先于封面。
+    _IMG_SEM = threading.BoundedSemaphore(6)
 
     # tid 直接编码列表路径，分页时在末尾追加页码（站点页码从 0 开始）
     categories = [
@@ -147,6 +150,7 @@ class Spider(Spider):
             pass
         self.hosts = list(self._DEFAULT_HOSTS)
         self.host = self.hosts[0]
+        self._ext_hosts = []
         self.headers = dict(type(self).headers)
         self.header = self.headers
         # ext 解析：域名字符串 / dict / JSON 字符串，ext 域名排第一
@@ -178,6 +182,7 @@ class Spider(Spider):
                     h = "https://" + h
                 if h not in norm:
                     norm.append(h)
+            self._ext_hosts = norm
             if norm:
                 self.hosts = norm + [h for h in self.hosts if h not in norm]
                 self.host = self.hosts[0]
@@ -188,36 +193,61 @@ class Spider(Spider):
         self.headers["Referer"] = self.host + "/"
         self.session = self._get_session()
 
-    def _get_session(self):
+    def _ensure_init(self):
+        # 壳可能对新实例直接调 category/localProxy 而不调 init：
+        # 补默认配置（不抓网络），避免用到类级 headers 被改写
+        if "hosts" not in self.__dict__:
+            self.init("")
+
+    def _get_session(self, img=False):
+        # 页面与封面用两个 Session：封面几十个并发连接不挤页面
+        # 连接池、不淘汰页面长连接（冷连接 TLS 握手在国内更慢，
+        # 还可能超 connect 超时误拉黑镜像）。pool_block=False：
+        # 池满时开溢出连接而不是排队等，分类永不被池堵住。
         C = type(self)
-        if C._SE is None:
+        attr = "_ISE" if img else "_SE"
+        if getattr(C, attr) is None:
             try:
                 import requests
                 from requests.adapters import HTTPAdapter
                 with C._L:
-                    if C._SE is None:
+                    if getattr(C, attr) is None:
                         s = requests.Session()
-                        # 连接池放大：列表页几十张封面并发走代理时复用连接
-                        ad = HTTPAdapter(pool_connections=10, pool_maxsize=30,
-                                         max_retries=0)
+                        ad = HTTPAdapter(
+                            pool_connections=16,
+                            pool_maxsize=16 if img else 8,
+                            max_retries=0, pool_block=False)
                         s.mount("https://", ad)
                         s.mount("http://", ad)
-                        C._SE = s
+                        setattr(C, attr, s)
             except Exception:
                 return None
-        return C._SE
+        return getattr(C, attr)
 
     # ---------- 基础请求 ----------
-    # 纯顺序 fetch（与 51吃瓜/adult 顺序版一致）：无后台线程、
-    # 无竞速、无预取。总时限 7 秒，单域名 timeout(1, 2.5)
-    # （记住的可用域名放宽到 (1.2, 3.5)，慢但能开的镜像不被
-    # 误杀），按剩余时间收缩。记住的可用域名排第一；坏域名
-    # 拉黑 60 秒直接跳过（旧版只是排最后仍逐个试，死域名
-    # 每个吃掉 1~2.5 秒，是分类慢的主因之一），全部被拉黑
-    # 时才按解封先后兜底试。30 分钟类级缓存，失败返旧缓存。
-    # 每次尝试记入 _DIAG，全部失败返回诊断卡而非静默空列表。
+    # 纯顺序 fetch：无后台线程、无竞速、无预取。30 分钟类级缓存，
+    # 失败返旧缓存；每次尝试记入 _DIAG，全部失败返回诊断卡。
+    #
+    # 2026-12-22 根因修复（国内只能开第一个分类）：
+    # 镜像 TTFB 抖动大（本机实测约 1.0~1.3 秒、偶发近 9 秒），
+    # 旧版好域名读超时只有 3.5 秒，一次抖动就把唯一国内可达的
+    # 镜像拉黑 60 秒并直接跳过，后续分类把 7 秒总时限全烧在
+    # 国内不通的境外域名上、轮不到镜像（故障注入实测：好域名
+    # 被拉黑时一次分类 7.0 秒、返回空，好域名根本没被重试）。
+    # 残页/验证页（ValueError）旧版同样拉黑好域名 60 秒。
+    # 现规则：
+    # - 可信域名（记住的可用域名，否则 ext 首个/默认首个镜像）
+    #   永远排第一、永不因拉黑被跳过，timeout(2, 4.5) 给足
+    #   TTFB 抖动余量；它失败后其余镜像短超时 (0.8, 1.8) 快试，
+    #   时限还有剩余时再重试可信域名一次（抖动多为一次性的）。
+    # - 拉黑只降级未验证域名：网络失败拉黑 60 秒垫底，残页/
+    #   验证页拉黑 20 秒垫底；可信域名不因残页拉黑，网络失败
+    #   只记 12 秒（且仍排第一，不跳过）。
+    # - 总时限 9 秒只在全失败时才用满；正常路径可信域名直连
+    #   一次成功（本机分类约 1.1 秒，缓存命中约 2 毫秒）。
     def _fetch(self, url, force=False):
         C = type(self)
+        self._ensure_init()
         if getattr(self, "session", None) is None:
             self.session = self._get_session()
             if self.session is None:
@@ -232,32 +262,39 @@ class Spider(Spider):
             self._last_fetch_ms = 0
             return hit[1]
         hs = list(getattr(self, "hosts", None) or self._DEFAULT_HOSTS)
-        now = time.time()
+        ext = [h for h in getattr(self, "_ext_hosts", []) if h in hs]
         good = C._G if C._G in hs else ""
-        ordered = ([good] if good else []) + [h for h in hs if h != good]
-        live = [h for h in ordered if C._B.get(h, 0) <= now]
-        dead = [h for h in ordered if C._B.get(h, 0) > now]
-        dead.sort(key=lambda h: C._B.get(h, 0))
-        # 拉黑域名直接跳过；只有全部拉黑时才兜底试（记住的可用
-        # 域名优先），避免唯一可达镜像被一次抖动拉黑后无路可走
-        hs = live if live else dead
+        trusted = good or (ext[0] if ext else hs[0])
+        now = time.time()
+        with C._L:
+            bad = dict(C._B)
+        rest = [h for h in hs if h != trusted]
+        # 未拉黑的先试（保持 ext/默认顺序），拉黑的垫底快试
+        queue = [trusted] \
+            + [h for h in rest if bad.get(h, 0) <= now] \
+            + [h for h in rest if bad.get(h, 0) > now]
         start = time.time()
-        dl = start + 7
+        dl = start + 9
         diag = []
         self._diag_path = path
-        for idx, host in enumerate(hs):
+        trusted_retryable = False
+        idx = 0
+        while idx < len(queue):
+            host = queue[idx]
+            idx += 1
             rem = dl - time.time()
-            if rem < 0.6:
-                diag.append("%s 未试（总时限 7 秒已到）" % host)
+            if rem < 0.8:
+                diag.append("%s 未试（总时限 9 秒已到）" % host)
                 continue
+            if host == trusted:
+                _to = (max(0.3, min(2.0, rem - 0.5)),
+                       max(0.5, min(4.5, rem - 0.5)))
+            else:
+                _to = (max(0.3, min(0.8, rem - 0.3)),
+                       max(0.5, min(1.8, rem - 0.3)))
             t0 = time.time()
+            r = None
             try:
-                if host == good:
-                    _to = (min(1.2, max(0.2, rem - 0.5)),
-                           max(0.5, min(3.5, rem - 0.5)))
-                else:
-                    _to = (min(1, max(0.2, rem - 0.5)),
-                           max(0.5, min(2.5, rem - 0.5)))
                 if host.endswith("xvideos.surf"):
                     # 编码代理通道：POST 同路径取 base64 HTML，绕关键词过滤
                     r = self.session.post(
@@ -278,7 +315,6 @@ class Spider(Spider):
                     if time.time() > dl or sz > 2500000:
                         break
                 status = r.status_code
-                r.close()
                 tx = b"".join(ch).decode("utf-8", "ignore")
                 if host.endswith("xvideos.surf"):
                     tx = base64.b64decode(
@@ -315,11 +351,31 @@ class Spider(Spider):
                 diag.append("%s 失败（%.1f 秒）：%s %s"
                             % (host, time.time() - t0, type(e).__name__,
                                str(e)[:120]))
+                # 残页/验证页/HTTP 状态是页面问题不是域名死了：
+                # 可信域名不拉黑，未验证域名只降级 20 秒；网络
+                # 失败未验证域名拉黑 60 秒，可信域名记 12 秒但
+                # 仍排第一不跳过（见上根因）。
+                page_bad = isinstance(e, ValueError)
                 with C._L:
-                    # 坏域名拉黑 60 秒，期间直接跳过不再逐个试；
-                    # 不清 _G：记住的可用域名解封后仍排第一，且
-                    # 全部拉黑时兜底优先试它，不被死域名拖住
-                    C._B[host] = time.time() + 60
+                    if host == trusted:
+                        if not page_bad:
+                            C._B[host] = time.time() + 12
+                    else:
+                        C._B[host] = time.time() + (20 if page_bad else 60)
+                if host == trusted and queue.count(trusted) == 1:
+                    # 可信域名一次抖动（读超时/残页）值得在其它
+                    # 镜像快试完后、时限还有剩余时再试一次
+                    trusted_retryable = True
+            finally:
+                if r is not None:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
+            if idx >= len(queue) and trusted_retryable \
+                    and dl - time.time() >= 2.5:
+                queue.append(trusted)
+                trusted_retryable = False
         with C._L:
             C._DIAG = diag
         self._last_fetch_ms = time.time() - start
@@ -440,7 +496,9 @@ class Spider(Spider):
                 videos = self._parse_list(self._fetch(url, force=True))
             except Exception:
                 videos = []
-        videos = videos[:40]
+        # 截 30 条：分类页天然约 27 条，首页 48 条全出会让壳
+        # 连下 48 张封面堵住后续分类（见 _IMG_SEM 说明）
+        videos = videos[:30]
         if not videos:
             # 全部镜像失败/解析为空：诊断卡代替静默空列表
             return {"list": [self._diag_card()], "page": pg,
@@ -478,7 +536,7 @@ class Spider(Spider):
             videos = self._parse_list(self._fetch(self.host + "/"))
         except Exception:
             videos = []
-        return {"list": videos or [self._diag_card("首页")]}
+        return {"list": videos[:30] or [self._diag_card("首页")]}
 
     def categoryContent(self, tid, pg, filter, extend):
         args = (tid, pg, filter, extend)
@@ -622,13 +680,15 @@ class Spider(Spider):
     def localProxy(self, param):
         # 封面代理（格式与 51吃瓜对齐）：带 Referer/UA 取图，
         # 成功缓存 1 小时（上限 200 张）。与 51 的区别只在防堵：
-        # 限并发 8、超时 (2,4) 快速失败、失败负缓存 60 秒、
-        # 图床连续失败 3 次熔断 30 秒——图床在用户网络下慢/不通
+        # 限并发 6、等待封顶 0.8 秒、超时 (1.5,3) 快速失败、
+        # 失败负缓存 60 秒、图床连续失败 4 次熔断 15 秒——图床在用户网络下慢/不通
         # 时封面请求秒退，不占满壳线程拖死后续分类；图床正常
         # 时与 51 一样正常出图，熔断到期自动恢复重试。
         C = type(self)
+        self._ensure_init()
         url = ""
         acquired = False
+        rsp = None
         try:
             if (param or {}).get("type") != "img":
                 return [404, "text/plain", "", {}]
@@ -650,10 +710,13 @@ class Spider(Spider):
                 return [200, hit[1], hit[2], {}]
             if bad_until > now or ih[1] > now:
                 return [404, "text/plain", "", {}]
-            if not C._IMG_SEM.acquire(timeout=3):
+            # 等待封顶 0.8 秒：等信号量的封面任务占着壳线程，
+            # 久等会把排队的分类请求堵到超时；快速失败让出
+            # 线程，封面在列表回滚重绑时重试（缓存命中秒回）
+            if not C._IMG_SEM.acquire(timeout=0.8):
                 return [404, "text/plain", "", {}]
             acquired = True
-            session = self._get_session()
+            session = self._get_session(img=True)
             if session is None:
                 raise IOError("requests 不可用")
             headers = {
@@ -662,19 +725,21 @@ class Spider(Spider):
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             }
-            dl = time.time() + 5
-            rsp = session.get(url, headers=headers, timeout=(2, 4),
+            dl = time.time() + 4
+            rsp = session.get(url, headers=headers, timeout=(1.5, 3),
                               verify=False, stream=True,
                               proxies=session.proxies or None)
             chunks, size = [], 0
-            for chunk in rsp.iter_content(65536):
-                if chunk:
-                    chunks.append(chunk)
-                    size += len(chunk)
-                if size > 5000000 or time.time() > dl:
-                    break
-            status = rsp.status_code
-            rsp.close()
+            try:
+                for chunk in rsp.iter_content(65536):
+                    if chunk:
+                        chunks.append(chunk)
+                        size += len(chunk)
+                    if size > 5000000 or time.time() > dl:
+                        break
+            finally:
+                status = rsp.status_code
+                rsp.close()
             content = b"".join(chunks)
             if status != 200 or not content:
                 raise IOError("HTTP %s" % status)
@@ -702,7 +767,7 @@ class Spider(Spider):
                     C._IB[url] = time.time() + 60
                     fails = C._IH.get(host, (0, 0))[0] + 1
                     C._IH[host] = (fails,
-                                   time.time() + 30 if fails >= 3 else 0)
+                                   time.time() + 15 if fails >= 4 else 0)
             return [404, "text/plain", "", {}]
         finally:
             if acquired:
