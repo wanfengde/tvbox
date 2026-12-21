@@ -1,3 +1,5 @@
+# 黄色仓库3域名更新:入口301现行444.019hsck.cc/111.2hck.cc置首(2026-12-22实测API通)。
+# 排查组D修复(2026-12-22): 删预取/后台线程;两击才拉黑45s;好域名钉首位并第一重试;封面proxyUrl({'type':'img','url':pic})+独立封面池(3并发限流);播放parse0无探测;页面超时收紧/最多5镜像。
 # 黄色仓库3 v12 瘦身(2026-12-21): 逻辑/镜像/封面链/过滤不变,预取只预首屏6类+20s预算 封面改直连原图+@Referer后缀,proxy仅兜底(候选直连优先)
 import html
 import json
@@ -12,12 +14,16 @@ class Spider(Spider):
   _CACHE={}
   _GOOD=''
   _BAD={}
+  _FAIL={}
+  _FAIL_AT={}
+  _PIC_SESSION=None
+  _PIC_SEM=threading.BoundedSemaphore(3)
   _SESSION=None
   _LOCK=threading.Lock()
   _PREFETCHED=False
   _LAST_USER=0.0
   _RESOLVED=''
-  HOSTS=('http://333.019hsck.cc','https://333.019hsck.cc','https://222.019hsck.cc')
+  HOSTS=('https://444.019hsck.cc','https://111.2hck.cc','https://333.019hsck.cc','https://222.019hsck.cc')
   CLASSES=[('1','日韩AV'),('2','国产系列'),('3','欧美'),('4','成人动漫'),('8','无码中文字幕'),('9','有码中文字幕'),('10','日本无码'),('7','日本有码'),('26','骑兵破解'),('15','国产视频'),('21','欧美高清'),('22','动漫剧情'),]
   BLOCK=('萝莉','幼女','未成年','学生','少女','校园','偷拍','强奸','乱伦','迷奸','初中','高中','校服','海角')
   DIRECT_PIC=('aliyun.cctv05.com',)
@@ -78,14 +84,20 @@ class Spider(Spider):
       hosts.remove(good)
       hosts.insert(0,good)
     now=time.time()
-    hosts.sort(key=lambda h:1 if cls._BAD.get(h,0)>now else 0)
+    _first,_rest=hosts[:1],hosts[1:]
+    _rest.sort(key=lambda h:1 if cls._BAD.get(h,0)>now else 0)
+    hosts=_first+_rest
     return hosts
   def _mark_bad(self,host):
     cls=type(self)
     if len(self.hosts)<=1: return
     with cls._LOCK:
-      cls._BAD[host]=time.time()+60
-      if cls._GOOD==host: cls._GOOD=''
+      if time.time()-cls._FAIL_AT.get(host,0)<3: return
+      cls._FAIL_AT[host]=time.time()
+      cls._FAIL[host]=cls._FAIL.get(host,0)+1
+      if cls._FAIL[host]>=2:
+        cls._BAD[host]=time.time()+45
+        if cls._GOOD==host: cls._GOOD=''
   def _fetch(self,kind,path,params=None,user=True):
     cls=type(self)
     if user: cls._LAST_USER=time.time()
@@ -93,21 +105,23 @@ class Spider(Spider):
     key=self._cache_key(kind,path,params)
     with cls._LOCK: hit=cls._CACHE.get(key)
     if hit and time.time()-hit[0]<1800: return hit[1]
-    deadline=time.time()+(8 if user else 3.5)
-    read_cap=2.5 if user else 1.5
+    deadline=time.time()+(7 if user else 3.5)
+    read_cap=1.8 if user else 1.1
     hosts=self._order_hosts()
     tried=[]
-    for host in hosts[:8]:
+    _try=hosts[:5]
+    if cls._GOOD and _try and _try[0]==cls._GOOD: _try=[_try[0]]+_try
+    for host in _try:
       remain=deadline-time.time()
       if remain<1.0: break
       tried.append(host)
       try:
-        r=self.session.get(host+path,params=params,headers=dict(self.headers,Referer=host+'/'),timeout=(1.0,max(0.8,min(read_cap,remain-0.4))),verify=False)
+        r=self.session.get(host+path,params=params,headers=dict(self.headers,Referer=host+'/'),timeout=(0.8,max(0.8,min(read_cap,remain-0.4))),verify=False)
         data=self._validate(kind,r)
         if data is not None:
           with cls._LOCK:
             cls._GOOD=host
-            cls._BAD.pop(host,None)
+            cls._BAD.pop(host,None);cls._FAIL.pop(host,None)
             cls._CACHE[key]=(time.time(),data)
           self.host=host
           self.REFERER=host+'/'
@@ -128,7 +142,7 @@ class Spider(Spider):
           data=self._validate(kind,r)
           if data is not None:
             with cls._LOCK:
-              cls._GOOD=new_host
+              cls._GOOD=new_host;cls._BAD.pop(new_host,None);cls._FAIL.pop(new_host,None)
               cls._CACHE[key]=(time.time(),data)
             self.host=new_host
             self.REFERER=new_host+'/'
@@ -136,7 +150,6 @@ class Spider(Spider):
             except Exception: pass
             return data
         except Exception: pass
-    elif self.ENTRIES: self._resolve_entry_async()
     if hit: return hit[1]
     if kind=='api':
       shell=self._shell_get(self.KEY+':'+key)
@@ -176,57 +189,24 @@ class Spider(Spider):
           return host
       except Exception: continue
     return ''
-  def _resolve_entry_async(self):
-    cls=type(self)
-    with cls._LOCK:
-      if getattr(cls,'_RESOLVING',False): return
-      cls._RESOLVING=True
-    def run():
-      try: self._resolve_entry(time.time()+4)
-      finally:
-        with cls._LOCK: cls._RESOLVING=False
-    try: threading.Thread(target=run,daemon=True).start()
-    except Exception:
-      with cls._LOCK: cls._RESOLVING=False
+  def _resolve_entry_async(self): return
   def _api(self,params,user=True): return self._fetch('api','/api.php/provide/vod/',params,user=user)
   def _blocked(self,title):
     low=(title or '').lower()
     return any(w in low for w in self.BLOCK)
   def _pic(self,pic):
-    pic=html.unescape((pic or '').strip())
+    pic=html.unescape((pic or '').strip()).split('@Referer=')[0]
     if pic.startswith('//'): pic='https:'+pic
-    if not pic.startswith('http')or '@Referer='in pic: return pic
-    return pic+'@Referer='+(getattr(self,'REFERER','')or self.host+'/')
+    if not pic.startswith('http') or 'do=py' in pic: return pic
+    try: return self.proxyUrl({'type':'img','url':pic})
+    except Exception: return pic
   @staticmethod
   def _pg(pg):
     try: return max(1,int(pg))
     except Exception: return 1
   def homeContent(self,filter=False):
-    self._start_prefetch()
     return{'class':[{'type_id':c,'type_name':n}for c,n in self.CLASSES],'filters':{},'list':[]}
-  def _start_prefetch(self):
-    cls=type(self)
-    with cls._LOCK:
-      if cls._PREFETCHED or self.session is None: return
-      cls._PREFETCHED=True
-    jobs=self._prefetch_jobs()
-    if not jobs: return
-    def run():
-      fails=0
-      end=time.time()+20
-      for kind,path,params in jobs:
-        if fails>=3: break
-        key=self._cache_key(kind,path,params)
-        with cls._LOCK: hit=cls._CACHE.get(key)
-        if hit and time.time()-hit[0]<1800: continue
-        while time.time()-cls._LAST_USER<2.0:
-          if time.time()>end: return
-          time.sleep(0.2)
-        data=self._fetch(kind,path,params,user=False)
-        fails=fails+1 if not data else 0
-        time.sleep(0.15)
-    try: threading.Thread(target=run,daemon=True).start()
-    except Exception: pass
+  def _start_prefetch(self): return
   def playerContent(self,flag,id,vipFlags=None):
     url=re.sub(r'[\s\x00-\x1f]+','',str(id or ''))
     url=url.replace('\\r','').replace('\\n','').replace('\\/','/')
@@ -237,17 +217,29 @@ class Spider(Spider):
     p=urlparse(url)
     src=('ssl:'if p.scheme=='https'else '')+p.netloc+p.path
     for domain in('images.weserv.nl','wsrv.nl'): out.append('https://%s/?url=%s&w=400&output=jpg'%(domain,quote(src,safe='')))
-    return out
+    return out[:1]+out[-2:-1] if len(out)>2 else out
+  def _pic_get(self,cand):
+    cls=type(self)
+    if not cls._PIC_SEM.acquire(timeout=3): raise Exception('pic busy')
+    try:
+      import requests
+      with cls._LOCK:
+        if cls._PIC_SESSION is None:
+          cls._PIC_SESSION=requests.Session()
+          try:
+            ad=requests.adapters.HTTPAdapter(pool_connections=2,pool_maxsize=3,max_retries=0)
+            cls._PIC_SESSION.mount('http://',ad);cls._PIC_SESSION.mount('https://',ad)
+          except Exception: pass
+      return cls._PIC_SESSION.get(cand,headers={'User-Agent':getattr(self,'UA',''),'Referer':getattr(self,'REFERER',''),'Accept':'image/jpeg,image/png,image/*'},timeout=(0.8,2.0),verify=False)
+    finally: cls._PIC_SEM.release()
   def proxy(self,param):
     try:
       if isinstance(param,str): param=json.loads(param)
       param=param or{}
-      url=param.get('url','')
+      url=str(param.get('url','') or '').split('@Referer=')[0]
       if param.get('type')!='img'or not url: return[404,'text/plain','',{}]
-      import requests
-      getter=self.session.get if self.session else requests.get
       for cand in self._pic_candidates(url):
-        try: r=getter(cand,headers={'User-Agent':self.UA,'Referer':self.REFERER,'Accept':'image/jpeg,image/png,image/*'},timeout=(1.2,3.0),verify=False)
+        try: r=self._pic_get(cand)
         except Exception: continue
         c=r.content or b''
         if c[:3]==b'\xff\xd8\xff': return[200,'image/jpeg',c,{}]
@@ -272,7 +264,6 @@ class Spider(Spider):
   def _prefetch_jobs(self): return[('api','/api.php/provide/vod/',{'ac':self.AC,'t':tid,'pg':1})for tid in['8','9','10','7','26','15']]
   def homeVideoContent(self):
     items=self._items(self._api({'ac':self.AC,'pg':1}))
-    self._start_prefetch()
     return{'list':items}
   def categoryContent(self,tid,pg=1,filter=False,extend=None):
     pg=self._pg(pg)

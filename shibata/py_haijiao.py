@@ -17,6 +17,7 @@ _AD_RE = re.compile(r'(广告|推广|棋牌|博彩|赌场|彩票|开户|注册�
 class Spider(Spider):
     _good_host = ''
     _bad_hosts = {}
+    _fail_strikes = {}      # host -> 连续传输失败次数，两击才拉黑
     _shared_cache = {}
     _redirect_hosts = {}
     _shared_session = None
@@ -303,6 +304,8 @@ class Spider(Spider):
             Spider._good_host = real_host
             Spider._bad_hosts.pop(host, None)
             Spider._bad_hosts.pop(real_host, None)
+            Spider._fail_strikes.pop(host, None)
+            Spider._fail_strikes.pop(real_host, None)
             for h in {host, real_host}:
                 old = Spider._host_latency.get(h)
                 Spider._host_latency[h] = ms if old is None else old * 0.5 + ms * 0.5
@@ -321,9 +324,12 @@ class Spider(Spider):
 
     def _record_fail(self, host, ms):
         with Spider._lock:
-            # 短拉黑 15s：封面洪流/瞬时抖动造成的超时不长期放逐唯一镜像；
-            # 不清 _good_host，下次仍优先直连它（本轮轮换照样试其他镜像）
-            Spider._bad_hosts[host] = time.time() + 15
+            # 两击才拉黑 15s、不清 _good_host：一次抖动不放逐唯一镜像，
+            # 否则后续分类串行试入口域名烧时限（只有首分类能开的根因）
+            strikes = Spider._fail_strikes.get(host, 0) + 1
+            Spider._fail_strikes[host] = strikes
+            if strikes >= 2:
+                Spider._bad_hosts[host] = time.time() + 15
             Spider._host_latency[host] = max(Spider._host_latency.get(host, 0), ms, 2.0)
 
     @staticmethod
@@ -563,6 +569,13 @@ class Spider(Spider):
         pic = self._fix_url(pic)
         if not (pic or '').startswith('http'):
             return pic or ''
+        # osha.../image/ 是明文 JPEG（无 Referer 也 200、魔数正常），
+        # 但单张 4.5~5MB：走 localProxy 要 Python 全量下载完才出图，
+        # 4 并发限流下整页封面排队 20s+、读超时直接 404，还饿死分类。
+        # 直出让壳的图片库流式加载/降采样/缓存，少一跳。其他域名
+        # （疑加密封面）仍走 proxy 解密。
+        if 'oshaeo.com' in pic:
+            return pic
         # 优先壳的 proxyUrl（自动带 siteKey），其次 getProxyUrl 拼接；
         # getProxyUrl 可能不带 '?'，不能盲目拼 '&'
         try:
@@ -825,7 +838,7 @@ class Spider(Spider):
             if session is None:
                 return [404, 'text/plain', '', {}]
             deadline = time.time() + 20
-            rsp = session.get(url, headers=self.headers, timeout=(2.5, 8),
+            rsp = session.get(url, headers=self.headers, timeout=(2.5, 15),
                               verify=False, stream=True,
                               proxies=session.proxies or None)
             chunks, size = [], 0

@@ -18,6 +18,7 @@ _BLOCK = ('萝莉', '幼女', '未成年', '童颜', '少女', '学生', '偷拍
 class Spider(Spider):
     _good_host = ''
     _bad_hosts = {}
+    _fail_strikes = {}  # host -> 连续失败次数，两击才拉黑
     _cache = {}
     _session = None
     _img_session = None
@@ -158,6 +159,7 @@ class Spider(Spider):
                     raise ValueError('HTTP%s/%dB' % (status, len(text)))
                 Spider._good_host = host
                 Spider._bad_hosts.pop(host, None)
+                Spider._fail_strikes.pop(host, None)
                 Spider._cache[path] = (time.time(), text)
                 if len(Spider._cache) > 240:
                     for k in sorted(Spider._cache,
@@ -166,9 +168,12 @@ class Spider(Spider):
                 self.host = host
                 return text
             except Exception as e:
-                # 短拉黑 15s、不清可用域名：封面洪流造成的瞬时超时
-                # 不应把好域名放逐 60s 并逼后续分类串行试全部镜像
-                Spider._bad_hosts[host] = time.time() + 15
+                # 两击才拉黑 15s、不清可用域名：一次瞬时超时不放逐
+                # 好域名，否则后续分类串行试全部镜像烧时限
+                strikes = Spider._fail_strikes.get(host, 0) + 1
+                Spider._fail_strikes[host] = strikes
+                if strikes >= 2:
+                    Spider._bad_hosts[host] = time.time() + 15
                 diag.append('%s:%s' % (urlparse(host).netloc,
                                        str(e)[:40] or type(e).__name__))
             if not queue and not retried and hosts and deadline - time.time() > 2:

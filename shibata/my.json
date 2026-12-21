@@ -179,23 +179,6 @@
       }
     },
     {
-      "key": "chiguabaoliao",
-      "name": "吃瓜爆料网",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/wanfengde/tvbox/main/adult/chiguabaoliao_v12.py",
-      "searchable": 1,
-      "quickSearch": 0,
-      "filterable": 0,
-      "changeable": 1,
-      "style": {
-        "type": "rect",
-        "ratio": 1.78
-      },
-      "header": {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
-      }
-    },
-    {
       "key": "baoliao911",
       "name": "911爆料网",
       "type": 3,
@@ -217,23 +200,6 @@
       "name": "黑料网",
       "type": 3,
       "api": "https://gh-proxy.com/https://raw.githubusercontent.com/wanfengde/tvbox/main/adult/heiliaowang_v13.py",
-      "searchable": 1,
-      "quickSearch": 0,
-      "filterable": 0,
-      "changeable": 1,
-      "style": {
-        "type": "rect",
-        "ratio": 1.78
-      },
-      "header": {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
-      }
-    },
-    {
-      "key": "MissAV",
-      "name": "MissAV",
-      "type": 3,
-      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/wanfengde/tvbox/main/adult/missav_v12.py",
       "searchable": 1,
       "quickSearch": 0,
       "filterable": 0,

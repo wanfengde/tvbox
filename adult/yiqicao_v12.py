@@ -1,3 +1,4 @@
+# 排查组D修复(2026-12-22): 删预取/后台线程;两击才拉黑45s;好域名钉首位并第一重试;封面proxyUrl({'type':'img','url':pic})+独立封面池(3并发限流);播放parse0无探测;页面超时收紧/最多5镜像。
 # 一起草 v11 瘦身(2026-12-21): 逻辑/镜像/封面链/过滤不变,预取只预首屏6类+20s预算 封面改直连原图+@Referer后缀,proxy仅兜底(候选直连优先)
 import base64
 import html
@@ -13,6 +14,10 @@ class Spider(Spider):
   _CACHE={}
   _GOOD=''
   _BAD={}
+  _FAIL={}
+  _FAIL_AT={}
+  _PIC_SESSION=None
+  _PIC_SEM=threading.BoundedSemaphore(3)
   _SESSION=None
   _LOCK=threading.Lock()
   _PREFETCHED=False
@@ -42,9 +47,24 @@ class Spider(Spider):
     try:
       import requests
       with type(self)._LOCK:
-        if type(self)._SESSION is None: type(self)._SESSION=requests.Session()
+        if type(self)._SESSION is None:
+          type(self)._SESSION=requests.Session()
+          try:
+            ad=requests.adapters.HTTPAdapter(pool_connections=2,pool_maxsize=4,max_retries=0)
+            type(self)._SESSION.mount('http://',ad);type(self)._SESSION.mount('https://',ad)
+          except Exception: pass
       self.session=type(self)._SESSION
     except Exception: self.session=None
+  def _mark_bad(self,host):
+    cls=type(self)
+    if len(self.hosts)<=1: return
+    with cls._LOCK:
+      if time.time()-cls._FAIL_AT.get(host,0)<3: return
+      cls._FAIL_AT[host]=time.time()
+      cls._FAIL[host]=cls._FAIL.get(host,0)+1
+      if cls._FAIL[host]>=2:
+        cls._BAD[host]=time.time()+45
+        if cls._GOOD==host: cls._GOOD=''
   def _fetch(self,path,user=True,referer_path=None):
     cls=type(self)
     if user:
@@ -71,32 +91,32 @@ class Spider(Spider):
       hosts.remove(cls._GOOD)
       hosts.insert(0,cls._GOOD)
     now=time.time()
-    hosts.sort(key=lambda h:1 if cls._BAD.get(h,0)>now else 0)
-    deadline=time.time()+(6 if user else 3.5)
-    read_cap=2.2 if user else 1.5
-    for host in hosts[:3]:
+    _first,_rest=hosts[:1],hosts[1:]
+    _rest.sort(key=lambda h:1 if cls._BAD.get(h,0)>now else 0)
+    hosts=_first+_rest
+    deadline=time.time()+(7 if user else 3.5)
+    read_cap=1.8 if user else 1.1
+    _try=hosts[:5]
+    if cls._GOOD and _try and _try[0]==cls._GOOD: _try=[_try[0]]+_try
+    for host in _try:
       remain=deadline-time.time()
       if remain<1.0: break
       try:
-        r=self.session.get(host+path,headers=dict(self.headers,Referer=host+(referer_path or '/'),Origin=host),timeout=(1.0,max(0.8,min(read_cap,remain-0.5))),verify=False)
+        r=self.session.get(host+path,headers=dict(self.headers,Referer=host+(referer_path or '/'),Origin=host),timeout=(0.8,max(0.8,min(read_cap,remain-0.5))),verify=False)
         r.encoding='utf-8'
         text=r.text or ''
         low=text[:4000].lower()
         if r.status_code==200 and len(text)>500 and any(a in text for a in self.ANCHORS)and 'just a moment'not in low and 'cf-challenge'not in low and 'checkpoint'not in low:
           with cls._LOCK:
             cls._GOOD=host
-            cls._BAD.pop(host,None)
+            cls._BAD.pop(host,None);cls._FAIL.pop(host,None)
             cls._CACHE[path]=(time.time(),text)
           self.host=host
           self.REFERER=host+'/'
           return text
-        with cls._LOCK:
-          cls._BAD[host]=time.time()+60
-          if cls._GOOD==host: cls._GOOD=''
+        self._mark_bad(host)
       except Exception:
-        with cls._LOCK:
-          cls._BAD[host]=time.time()+60
-          if cls._GOOD==host: cls._GOOD=''
+        self._mark_bad(host)
     return hit[1]if hit else ''
   def _blocked(self,title):
     low=(title or '').lower()
@@ -116,30 +136,8 @@ class Spider(Spider):
     host_path=pic.split('://',1)[1].split('?',1)[0]
     return 'https://%s/?url=ssl:'%domain+host_path+'&w=480'
   def homeContent(self,filter=False):
-    self._start_prefetch()
     return{'class':[{'type_id':c,'type_name':n}for c,n in self.CLASSES],'filters':{},'list':[]}
-  def _start_prefetch(self):
-    cls=type(self)
-    with cls._LOCK:
-      if cls._PREFETCHED or self.session is None: return
-      cls._PREFETCHED=True
-      if not cls._LAST_USER: cls._LAST_USER=time.time()
-    def run():
-      fails=0
-      end=time.time()+20
-      for tid,_name in self.CLASSES[:6]:
-        if fails>=3: break
-        path=self._cat_path(tid,1)
-        with cls._LOCK: hit=cls._CACHE.get(path)
-        if hit and time.time()-hit[0]<1800: continue
-        while cls._BUSY>0 or time.time()-cls._LAST_USER<2.0:
-          if time.time()>end: return
-          time.sleep(0.2)
-        text=self._fetch(path,user=False)
-        fails=fails+1 if not text else 0
-        time.sleep(0.15)
-    try: threading.Thread(target=run,daemon=True).start()
-    except Exception: pass
+  def _start_prefetch(self): return
   def categoryContent(self,tid,pg=1,filter=False,extend=None):
     pg=self._pg(pg)
     tid=str(tid or self.CLASSES[0][0])
@@ -154,17 +152,29 @@ class Spider(Spider):
     if self._blocked(str(key)): return{'page':pg,'pagecount':pg,'limit':0,'total':0,'list':[]}
     items=self._parse_list(self._fetch(self._search_path(str(key),pg)))
     return{'page':pg,'pagecount':pg+1 if items else pg,'limit':24,'total':len(items),'list':items}
+  def _pic_get(self,cand):
+    cls=type(self)
+    if not cls._PIC_SEM.acquire(timeout=3): raise Exception('pic busy')
+    try:
+      import requests
+      with cls._LOCK:
+        if cls._PIC_SESSION is None:
+          cls._PIC_SESSION=requests.Session()
+          try:
+            ad=requests.adapters.HTTPAdapter(pool_connections=2,pool_maxsize=3,max_retries=0)
+            cls._PIC_SESSION.mount('http://',ad);cls._PIC_SESSION.mount('https://',ad)
+          except Exception: pass
+      return cls._PIC_SESSION.get(cand,headers={'User-Agent':getattr(self,'UA',''),'Referer':getattr(self,'REFERER',''),'Accept':'image/jpeg,image/png,image/*'},timeout=(0.8,2.0),verify=False)
+    finally: cls._PIC_SEM.release()
   def proxy(self,param):
     try:
       if isinstance(param,str): param=json.loads(param)
       param=param or{}
-      url=param.get('url','')
+      url=str(param.get('url','') or '').split('@Referer=')[0]
       if param.get('type')!='img'or not url: return[404,'text/plain','',{}]
-      import requests
-      getter=self.session.get if self.session else requests.get
       for cand in self._pic_candidates(url):
         try:
-          r=getter(cand,headers={'User-Agent':self.UA,'Referer':self.REFERER,'Accept':'image/*,*/*;q=0.8'},timeout=(1.2,3.0),verify=False)
+          r=self._pic_get(cand)
           c=r.content or b''
           if c[:3]==b'\xff\xd8\xff': return[200,'image/jpeg',c,{}]
           if c[:8]==b'\x89PNG\r\n\x1a\n': return[200,'image/png',c,{}]
@@ -178,7 +188,7 @@ class Spider(Spider):
     out=[url]
     if url.startswith('https://'): out.append('http://'+url[8:])
     out+=[self._weserv(url),self._weserv(url,'wsrv.nl')]
-    return out
+    return out[:1]+out[-2:-1] if len(out)>2 else out
   def isVideoFormat(self,url): return bool(re.search(r'\.(?:m3u8|mp4)(?:$|[?#])',urlparse(str(url)).path,re.I))
   def manualVideoCheck(self): return False
   def destroy(self): pass
@@ -188,10 +198,11 @@ class Spider(Spider):
     pages=[int(x)for x in re.findall(r'/t/%s-(\d+)/'%re.escape(tid),page)]
     return max(pages)if pages else pg
   def _pic(self,pic):
-    pic=html.unescape((pic or '').strip())
+    pic=html.unescape((pic or '').strip()).split('@Referer=')[0]
     if pic.startswith('//'): pic='https:'+pic
-    if not pic.startswith('http')or 'do=py'in pic or '@Referer='in pic: return pic
-    return pic+'@Referer='+(getattr(self,'REFERER','')or self.host+'/')
+    if not pic.startswith('http') or 'do=py' in pic: return pic
+    try: return self.proxyUrl({'type':'img','url':pic})
+    except Exception: return pic
   def _parse_list(self,page_html):
     items,seen=[],set()
     pat=re.compile(r'href="/v/(\d+)-1-1/">\s*<div class="poster[\s\S]{0,500}?'r'data-src="([^"]+)"\s+alt="([^"]*)"')
@@ -208,7 +219,6 @@ class Spider(Spider):
     return items
   def homeVideoContent(self):
     items=self._parse_list(self._fetch(self._cat_path('1',1)))
-    self._start_prefetch()
     return{'list':items}
   def detailContent(self,ids):
     raw=str(ids[0]if isinstance(ids,(list,tuple))else ids)

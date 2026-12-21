@@ -11,7 +11,7 @@ sys.path.append('..')
 from base.spider import Spider
 
 
-_AD_RE = re.compile(r'(广告|推广|棋牌|博彩|赌场|彩票|开户|注册送|下载APP|下载app|官方网址|最新地址|防走失|点击进入|福利群|加微信|加QQ|telegram|电报群)', re.I)
+_AD_RE = re.compile(r'(广告|推广|棋牌|博彩|赌场|彩票|开户|注册送|下载APP|下载app|APP下载|官网导航|榜单TOP|发送邮件|获取最新地址|官方网址|最新地址|防走失|点击进入|福利群|加微信|加QQ|telegram|电报群)', re.I)
 
 
 class Spider(Spider):
@@ -26,6 +26,7 @@ class Spider(Spider):
     _host_latency = {}      # host -> 最近成功耗时秒（EWMA），慢镜像自动靠后
     _discovered = []        # 入口页新发现的 .cc 内容镜像
     _last_diag = []         # 最近一次前台失败的逐域名诊断
+    _no_source_at = {}      # vid -> (已换镜像仍无源的确认时间, 试过的镜像数)，240s 内不重复轮换
     _CACHE_FRESH = 1800
     _CACHE_DETAIL = 240     # 详情页 m3u8 带 auth_key 时效，短缓存
     # 直连真实内容镜像优先（2026-12-21 实测：入口域名只返回 316B 跳转页，
@@ -653,40 +654,128 @@ class Spider(Spider):
         }
 
     def _detail_m3u8(self, page):
-        """详情页 data-config 单引号 JSON 里取 video.url 直链，
-        本地解析秒出，不发任何播放前探测请求。旧版正则要求
-        "video":{"url" 相邻且 URL 无反斜杠转义，现站结构两者皆变，
-        恒提不到播放源；player.php 旧路已不存在，一并删除。"""
+        """详情页提取播放直链，本地解析秒出，不发播放前探测请求。
+        主路 data-config 单/双引号 JSON 的 video.url；兜底扫
+        "url"/"src" 字段与裸 m3u8/mp4 链接（含斜杠转义）。
+        只有 video_h265 时也收（聊胜于无播放源）。"""
         urls, seen = [], set()
 
         def add(u):
-            u = html.unescape(str(u or '')).replace('\\/', '/').strip()
-            if '.m3u8' in u and u not in seen:
+            u = html.unescape(str(u or '')).replace('\\/', '/')
+            u = u.replace('\\u002f', '/').replace('\\u002F', '/').strip()
+            if re.search(r'\.(?:m3u8|mp4)(?:$|[?#])', u, re.I) \
+                    and u not in seen:
                 seen.add(u)
                 urls.append(u)
 
-        for m in re.finditer(r"data-config='(\{.*?\})'\s*(?:>|/>)",
-                             page or '', re.S):
-            try:
-                cfg = json.loads(html.unescape(m.group(1)))
-            except Exception:
-                continue
-            video = cfg.get('video') if isinstance(cfg, dict) else None
-            if isinstance(video, dict):
-                add(video.get('url'))
-            elif isinstance(video, list):
-                for v in video:
-                    if isinstance(v, dict):
-                        add(v.get('url'))
+        text = page or ''
+        for pat in (r"data-config='(\{.*?\})'\s*(?:>|/>)",
+                    r'data-config="(\{.*?\})"\s*(?:>|/>)'):
+            for m in re.finditer(pat, text, re.S):
+                try:
+                    cfg = json.loads(html.unescape(m.group(1)))
+                except Exception:
+                    continue
+                if not isinstance(cfg, dict):
+                    continue
+                for key in ('video', 'video_h265'):
+                    video = cfg.get(key)
+                    if isinstance(video, dict):
+                        add(video.get('url') or video.get('src'))
+                    elif isinstance(video, list):
+                        for v in video:
+                            if isinstance(v, dict):
+                                add(v.get('url') or v.get('src'))
+                    if urls:
+                        break
+                if urls:
+                    break
+            if urls:
+                break
         if not urls:
-            text = (page or '').replace('\\/', '/')
-            for m in re.finditer(r'"url"\s*:\s*"([^"]+\.m3u8[^"]*)"', text):
+            flat = text.replace('\\/', '/').replace('\\u002f', '/') \
+                .replace('\\u002F', '/')
+            for m in re.finditer(
+                    r'"(?:url|src)"\s*:\s*"([^"]+\.(?:m3u8|mp4)[^"]*)"',
+                    flat, re.I):
                 add(m.group(1))
             if not urls:
-                for m in re.finditer(r'(https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*)',
-                                     text):
+                for m in re.finditer(
+                        r'(https?://[^\s"\'<>]+\.(?:m3u8|mp4)[^\s"\'<>]*)',
+                        flat, re.I):
                     add(m.group(1))
         return urls
+
+    def _fetch_detail_page(self, vid):
+        """详情页取页+提源。首镜像页面能开但提不到播放源时，不直接
+        诊断卡：绕过缓存换其他镜像（不同主域优先，含海外站）逐个
+        重试提取，最多再试 4 个、总时限 6s，任一镜像提到源即采用
+        并记住该域名、覆盖无源缓存。全部镜像都无源才返回无源，
+        并记 240s 负缓存，免得图文/公告帖每次点击都轮换一遍。
+        无源是域名已正常响应，不计击、不拉黑。返回 (page, urls, 已换镜像数)。"""
+        path = '/archives/%s/' % vid
+        page = self._fetch(path)
+        urls = self._detail_m3u8(page)
+        if urls or not page:
+            return page, urls, 0
+        now = time.time()
+        with Spider._lock:
+            hit = Spider._no_source_at.get(vid)
+        if hit and now - hit[0] < self._CACHE_DETAIL:
+            return page, [], hit[1]
+        session = self._get_session()
+        if session is None:
+            return page, [], 0
+        with Spider._lock:
+            good = Spider._good_host
+        tried = {self.host, good}
+        # 不同主域优先：同后端跳转的镜像内容相同，换主域才有新机会；
+        # 海外站独立部署，排在前几个镜像之后作异构兜底。
+        ordered, seen_suffix = [], set()
+        for host in self._ordered_hosts():
+            suffix = '.'.join(self._short_host(host).split('.')[-2:])
+            if suffix not in seen_suffix:
+                seen_suffix.add(suffix)
+                ordered.append(host)
+        for host in self._ordered_hosts():
+            if host not in ordered:
+                ordered.append(host)
+        candidates = [h for h in ordered if h not in tried]
+        overseas = [h for h in self._overseas_hosts if h in candidates]
+        candidates = candidates[:1] + overseas[:1] + \
+            [h for h in candidates[1:] if h not in overseas]
+        deadline = time.time() + 6
+        retried = 0
+        queue = list(candidates)
+        while queue and retried < 4 and deadline - time.time() > 0.5:
+            host = queue.pop(0)
+            if host in tried:
+                continue
+            tried.add(host)
+            retried += 1
+            r = self._attempt(session, host, path, deadline,
+                              budget=(0.8, 2.0))
+            if r['kind'] == 'jump':
+                target = r.get('target', '')
+                if target and target not in tried \
+                        and not urlparse(target).netloc.startswith('www.'):
+                    queue.insert(0, target)
+                continue
+            if r['kind'] == 'fail':
+                self._record_fail(host)
+                continue
+            if r['kind'] == 'ok':
+                urls2 = self._detail_m3u8(r['text'])
+                if urls2:
+                    self._record_ok(host, r['real'], path, r['text'],
+                                    r['ms'])
+                    with Spider._lock:
+                        Spider._no_source_at.pop(vid, None)
+                    return r['text'], urls2, retried
+                # 该镜像也无源：不覆盖缓存、不改好域名，继续换下一个
+        with Spider._lock:
+            Spider._no_source_at[vid] = (time.time(), retried)
+        return page, [], retried
 
     def detailContent(self, ids):
         if isinstance(ids, (list, tuple)):
@@ -697,7 +786,7 @@ class Spider(Spider):
         vid = m.group(1) if m else vid
         if not vid:
             return {'list': []}
-        page = self._fetch('/archives/%s/' % vid)
+        page, urls, retried = self._fetch_detail_page(vid)
         if not page:
             return {'list': [self._diag_item('详情')]}
         title = ''
@@ -720,7 +809,6 @@ class Spider(Spider):
         dm = re.search(r'property="og:description"\s+content="([^"]*)"', page)
         if dm:
             desc = self._clean(dm.group(1))
-        urls = self._detail_m3u8(page)
         eps = []
         for i, u in enumerate(urls, 1):
             eps.append('%s$%s' % ('播放' if i == 1 else '播放%d' % i, u))
@@ -730,7 +818,7 @@ class Spider(Spider):
             'vod_pic': self._proxy_pic(pic),
             'type_name': '每日大赛',
             'vod_year': '',
-            'vod_remarks': '' if eps else '⚠诊断: 无播放源 host=%s' % self.host,
+            'vod_remarks': '' if eps else '⚠已换%d个镜像仍无播放源（疑图文/公告帖）' % retried,
             'vod_content': desc,
             'vod_play_from': '每日大赛' if eps else '',
             'vod_play_url': '#'.join(eps),

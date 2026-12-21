@@ -1,3 +1,4 @@
+# fixC: no-prefetch, two-hit-blacklist, good-host-first-retry, cover proxyUrl img + separate img pool(sem4)+cache, player no-probe
 # xhamster_v5 cover-direct: ic-vt-nss.xhcdn.com direct+@Referer (was proxy-only); proxy kept fallback. v4: v3+分类补全(题材类全收+亚洲国籍,剔除未成年/乱伦/偷拍/非自愿);封面/镜像/预取不变
 import base64,html,zlib
 import json
@@ -14,8 +15,10 @@ class Spider(Spider):
  _BAD={}
  _SESSION=None
  _LOCK=threading.Lock()
- _PREFETCHED=False
- _LAST_USER=0.0
+ _FAIL={}
+ _IMG_SESSION=None
+ _IMG_SEM=threading.BoundedSemaphore(4)
+ _IMG_CACHE={}
  def getName(self):
   return 'xHamster'
  HOSTS=('https://xhamster19.com','https://xhamster.desi','https://xhamster1.desi','https://xhaccess.com','https://xhamster.com')
@@ -51,22 +54,18 @@ class Spider(Spider):
    self.session=None
  def _fetch(self,path,user=True):
   cls=type(self)
-  if user:
-   cls._LAST_USER=time.time()
   if self.session is None:
    return ''
   with cls._LOCK:
    hit=cls._PAGE_CACHE.get(path)
   if hit and time.time()-hit[0]<1800:
    return hit[1]
-  hosts=list(self.hosts)
-  good=cls._GOOD
-  if good in hosts:
-   hosts.remove(good)
-   hosts.insert(0,good)
   now=time.time()
-  hosts.sort(key=lambda h:1 if cls._BAD.get(h,0)>now else 0)
-  deadline=time.time()+(8 if user else 3.5)
+  good=cls._GOOD
+  rest=[h for h in self.hosts if h!=good]
+  rest.sort(key=lambda h:1 if cls._BAD.get(h,0)>now else 0)
+  hosts=([good] if good in self.hosts else [])+rest
+  deadline=time.time()+(6 if user else 3.5)
   read_cap=3.0 if user else 1.8
   for host in hosts[:8]:
    remain=deadline-time.time()
@@ -78,20 +77,20 @@ class Spider(Spider):
     if r.status_code==200 and('videoThumbProps' in r.text or 'xplayerSettings' in r.text):
      with cls._LOCK:
       cls._GOOD=host
-      cls._BAD.pop(host,None)
+      cls._BAD.pop(host,None);cls._FAIL.pop(host,None)
       cls._PAGE_CACHE[path]=(time.time(),r.text)
      self.host=host
      self.REFERER=host+'/'
      return r.text
     with cls._LOCK:
-     cls._BAD[host]=time.time()+60
-     if cls._GOOD==host:
-      cls._GOOD=''
+     cls._FAIL[host]=cls._FAIL.get(host,0)+1
+     if cls._FAIL[host]>=2:
+      cls._BAD[host]=time.time()+45
    except Exception:
     with cls._LOCK:
-     cls._BAD[host]=time.time()+60
-     if cls._GOOD==host:
-      cls._GOOD=''
+     cls._FAIL[host]=cls._FAIL.get(host,0)+1
+     if cls._FAIL[host]>=2:
+      cls._BAD[host]=time.time()+45
     continue
   return hit[1]if hit else ''
  def _blocked(self,title):
@@ -103,12 +102,10 @@ class Spider(Spider):
    pic='https:'+pic
   if not pic.startswith('http')or 'do=py'in pic or '@Referer='in pic:
    return pic
-  if '@'in pic.split('://',1)[1]:
-   try:
-    return self.proxyUrl({'type':'img','url':pic})
-   except Exception:
-    return pic
-  return pic.replace(' ','%20')+'@Referer='+self.REFERER
+  try:
+   return self.proxyUrl({'type':'img','url':pic.replace(' ','%20')})
+  except Exception:
+   return pic.replace(' ','%20')+'@Referer='+self.REFERER
  @staticmethod
  def _initials(page):
   i=(page or '').find('window.initials=')
@@ -172,37 +169,12 @@ class Spider(Spider):
    path+='/%d'%pg
   return path
  def homeContent(self,filter=False):
-  self._start_prefetch()
   return{'class':[{'type_id':c,'type_name':n}for c,n in self.CLASSES],'filters':{},'list':[]}
  def homeVideoContent(self):
   items=self._cards(self._fetch('/best'))
-  self._start_prefetch()
   return{'list':items}
  def _start_prefetch(self):
-  cls=type(self)
-  with cls._LOCK:
-   if cls._PREFETCHED or self.session is None:
-    return
-   cls._PREFETCHED=True
-  def run():
-   fails=0;end=time.time()+25
-   for tid,_name in self.CLASSES[:6]:
-    if fails>=3 or time.time()>end:
-     break
-    path=self._cat_path(tid,1)
-    with cls._LOCK:
-     hit=cls._PAGE_CACHE.get(path)
-    if hit and time.time()-hit[0]<1800:
-     continue
-    while time.time()-cls._LAST_USER<2.0 and time.time()<end:
-     time.sleep(0.2)
-    page=self._fetch(path,user=False)
-    fails=fails+1 if not page else 0
-    time.sleep(0.3)
-  try:
-   threading.Thread(target=run,daemon=True).start()
-  except Exception:
-   pass
+  return
  def categoryContent(self,tid,pg=1,filter=False,extend=None):
   pg=self._pg(pg)
   if isinstance(tid,int)and 0<=tid<len(self.CLASSES):
@@ -257,6 +229,21 @@ class Spider(Spider):
   if url.startswith('https://'):
    out.append('http://'+url[8:])
   return out
+ def _img_session(self):
+  cls=type(self)
+  if cls._IMG_SESSION is None:
+   with cls._LOCK:
+    if cls._IMG_SESSION is None:
+     import requests
+     s=requests.Session()
+     try:
+      from requests.adapters import HTTPAdapter
+      ad=HTTPAdapter(pool_connections=4,pool_maxsize=4,max_retries=0)
+      s.mount('http://',ad);s.mount('https://',ad)
+     except Exception:
+      pass
+     cls._IMG_SESSION=s
+  return cls._IMG_SESSION
  def proxy(self,param):
   try:
    if isinstance(param,str):
@@ -265,24 +252,36 @@ class Spider(Spider):
    url=param.get('url','')
    if param.get('type')!='img' or not url:
     return[404,'text/plain','',{}]
-   import requests
-   getter=self.session.get if self.session else requests.get
-   for cand in self._pic_candidates(url):
+   cls=type(self)
+   with cls._LOCK:
+    hit=cls._IMG_CACHE.get(url)
+   if hit and time.time()-hit[0]<1800:
+    return[200,hit[1],hit[2],{}]
+   if not cls._IMG_SEM.acquire(timeout=6):
+    return[404,'text/plain','',{}]
+   try:
+    return self._proxy_img(url)
+   finally:
+    cls._IMG_SEM.release()
+  except Exception:
+   return[404,'text/plain','',{}]
+ def _proxy_img(self,url):
+   cls=type(self)
+   getter=self._img_session().get
+   for cand in self._pic_candidates(url)[:3]:
     try:
-     r=getter(cand,headers={'User-Agent':self.UA,'Accept':'image/webp,image/jpeg,image/png,*/*;q=0.8','Referer':self.REFERER},timeout=(1.2,3.0),verify=False)
+     r=getter(cand,headers={'User-Agent':self.UA,'Accept':'image/webp,image/jpeg,image/png,*/*;q=0.8','Referer':self.REFERER},timeout=(1.0,2.5),verify=False)
     except Exception:
      continue
     c=r.content or b''
     if c[:3]==b'\xff\xd8\xff':
-     return[200,'image/jpeg',c,{}]
+     cls._IMG_CACHE[url]=(time.time(),'image/jpeg',c);return[200,'image/jpeg',c,{}]
     if c[:8]==b'\x89PNG\r\n\x1a\n':
-     return[200,'image/png',c,{}]
+     cls._IMG_CACHE[url]=(time.time(),'image/png',c);return[200,'image/png',c,{}]
     if c[:4]==b'GIF8':
-     return[200,'image/gif',c,{}]
+     cls._IMG_CACHE[url]=(time.time(),'image/gif',c);return[200,'image/gif',c,{}]
     if c[:4]==b'RIFF' and c[8:12]==b'WEBP':
-     return[200,'image/webp',c,{}]
-   return[404,'text/plain','',{}]
-  except Exception:
+     cls._IMG_CACHE[url]=(time.time(),'image/webp',c);return[200,'image/webp',c,{}]
    return[404,'text/plain','',{}]
  localProxy=proxy
  def isVideoFormat(self,url):
