@@ -137,7 +137,7 @@ class Spider(Spider):
     _last_discover = 0
     _session_obj = None
     _img_session_obj = None  # 封面专用 Session，与页面请求分池
-    _img_sem = threading.BoundedSemaphore(8)  # 封面并发上限，防饿死分类
+    _img_sem = threading.BoundedSemaphore(4)  # 封面并发上限，防饿死分类
     _img_cache = OrderedDict()  # 去查询串路径 -> (时间戳, 类型, 字节)
     _img_cache_bytes = 0
     _img_fail = {}         # 缓存键 -> 失败时间戳，8 秒内不重抓
@@ -239,7 +239,8 @@ class Spider(Spider):
         try:
             from requests.adapters import HTTPAdapter
             ad = HTTPAdapter(pool_connections=pool_connections,
-                             pool_maxsize=pool_maxsize, max_retries=0)
+                             pool_maxsize=pool_maxsize, max_retries=0,
+                             pool_block=False)
             sess.mount("https://", ad)
             sess.mount("http://", ad)
         except Exception:
@@ -268,7 +269,7 @@ class Spider(Spider):
         if cls._img_session_obj is None:
             with cls._lock:
                 if cls._img_session_obj is None:
-                    cls._img_session_obj = self._make_session(16, 32)
+                    cls._img_session_obj = self._make_session(6, 6)
         return cls._img_session_obj
 
     @staticmethod
@@ -304,6 +305,9 @@ class Spider(Spider):
             hs.insert(0, good)
         now = time.time()
         hs.sort(key=lambda h: 1 if cls._bad_hosts.get(h, 0) > now else 0)
+        if good and good in hs:  # 好域名永远第一重试
+            hs.remove(good)
+            hs.insert(0, good)
         return hs
 
     def _mark_good(self, host, origin=""):
@@ -329,7 +333,7 @@ class Spider(Spider):
         with cls._lock:
             fails = cls._host_fails.get(host, 0) + 1
             cls._host_fails[host] = fails
-            cls._bad_hosts[host] = time.time() + (10 if fails < 2 else 60)
+            cls._bad_hosts[host] = (time.time() + 20) if fails >= 2 else 0  # 两击才拉黑：一击冷却会把好域名挤出队列、级联全灭
 
     def _fetch_once(self, url, deadline, referer="", connect=1.5):
         """单请求 timeout(connect, 2.5)，stream 读取。已验证域名
@@ -474,8 +478,7 @@ class Spider(Spider):
                 self._record_diag("页面", host + path.split("?")[0],
                                   type(e).__name__, time.time() - t0)
                 if (retry == 0 and host == cls._good_host
-                        and "Connect" not in type(e).__name__
-                        and deadline - time.time() >= 1):
+                        and deadline - time.time() >= 1):  # 连接超时也重试好域名
                     continue
                 self._mark_bad(host)
                 return None
@@ -513,6 +516,9 @@ class Spider(Spider):
             hit = cls._cache.get(path)
         if hit and time.time() - hit[0] < cls._cache_ttl:
             return hit[1]
+        # 分类/搜索旧页 2 小时内先返旧页秒开；详情页不走此路
+        if hit and time.time() - hit[0] < 7200 and 'detail' not in path:
+            return hit[1]
         deadline = time.time() + 8
         hosts = self._ordered_hosts()
         now = time.time()
@@ -521,7 +527,7 @@ class Spider(Spider):
             if self._discover_hosts(deadline):
                 hosts = self._ordered_hosts()
                 now = time.time()
-        cand = [h for h in hosts if cls._bad_hosts.get(h, 0) <= now]
+        cand = hosts[:1] + [h for h in hosts[1:] if cls._bad_hosts.get(h, 0) <= now]  # 好域名第一且不因拉黑跳过
         if not cand and hosts:
             # 全在拉黑中且发现新镜像失败：只探冷却最早结束的一个，
             # 网络恢复能自愈，又不顺序重试全部坏域名
@@ -957,7 +963,7 @@ class Spider(Spider):
         deadline = time.time() + 6
         hosts = self._ordered_hosts()
         now = time.time()
-        cand = [h for h in hosts if cls._bad_hosts.get(h, 0) <= now]
+        cand = hosts[:1] + [h for h in hosts[1:] if cls._bad_hosts.get(h, 0) <= now]
         if not cand:
             cand = hosts[:1]
         for host in cand:
@@ -1118,7 +1124,7 @@ class Spider(Spider):
                     return [200, hit[1], hit[2], {}]
                 if time.time() - cls._img_fail.get(key, 0) < 8:
                     return [404, 'text/plain', '', {}]
-            if not cls._img_sem.acquire(timeout=6):
+            if not cls._img_sem.acquire(timeout=1):
                 return [404, 'text/plain', '', {}]
             try:
                 with cls._lock:
@@ -1134,7 +1140,7 @@ class Spider(Spider):
                 headers["Sec-Fetch-Site"] = "cross-site"
                 headers.pop("Sec-Fetch-User", None)
                 headers.pop("Upgrade-Insecure-Requests", None)
-                rsp = session.get(url, headers=headers, timeout=(3, 8),
+                rsp = session.get(url, headers=headers, timeout=(2, 4),
                                   verify=False, stream=True,
                                   proxies=self._proxies(session))
                 chunks, size = [], 0

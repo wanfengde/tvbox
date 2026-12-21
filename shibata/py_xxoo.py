@@ -77,7 +77,8 @@ class Spider(Spider):
     # 类级状态（壳子每次新建实例也保留）：可用域名 / 坏域名拉黑到期 /
     # 页面缓存 / 共享会话 / 封面解密 key-iv
     _good_host = ''
-    _bad_hosts = {}          # host -> 拉黑到期时间戳（60 秒）
+    _bad_hosts = {}          # host -> 拉黑到期时间戳（两击才拉黑）
+    _fail_strikes = {}       # host -> 连续失败次数
     _shared_cache = {}       # path -> (时间戳, html)，30 分钟
     _shared_session = None
     _shared_img_session = None  # 封面独立会话，不挤页面连接池
@@ -222,7 +223,7 @@ class Spider(Spider):
                         try:
                             adapter = requests.adapters.HTTPAdapter(
                                 pool_connections=16,
-                                pool_maxsize=16 if img else 8,
+                                pool_maxsize=6 if img else 8,
                                 max_retries=0, pool_block=False)
                             sess.mount('http://', adapter)
                             sess.mount('https://', adapter)
@@ -266,6 +267,11 @@ class Spider(Spider):
         with Spider._lock:
             hit = Spider._shared_cache.get(path)
         if hit and time.time() - hit[0] < 1800:
+            return hit[1]
+        # 分类/搜索旧页 2 小时内先返旧页秒开；详情/播放页不走此路
+        if hit and time.time() - hit[0] < 7200 and path.startswith(
+                ('/show/', '/s/')) or (hit and time.time() - hit[0] < 7200
+                and path.startswith('/cn/') and '/cn/video/' not in path):
             return hit[1]
         session = getattr(self, 'session', None) or self._get_session()
         if session is None:
@@ -357,6 +363,7 @@ class Spider(Spider):
                 with Spider._lock:
                     Spider._good_host = host
                     Spider._bad_hosts.pop(host, None)
+                    Spider._fail_strikes.pop(host, None)
                     Spider._shared_cache[path] = (time.time(), text)
                     if len(Spider._shared_cache) > 240:
                         for k in sorted(
@@ -389,12 +396,17 @@ class Spider(Spider):
                     host, reason, time.time() - started))
                 if not incompatible:
                     with Spider._lock:
-                        # 可信域名只记 12 秒且仍排第一不跳过；
-                        # 不再清空 _good_host（旧版清掉后发现
-                        # 镜像抢位，见上根因）
-                        Spider._bad_hosts[host] = time.time() + (
-                            12 if host == trusted else 60)
-                if host == trusted and queue.count(trusted) == 1:
+                        # 两击才拉黑普通镜像；可信域名永不拉黑、
+                        # 永不清空 _good_host
+                        strikes = Spider._fail_strikes.get(host, 0) + 1
+                        Spider._fail_strikes[host] = strikes
+                        if host != trusted and strikes >= 2:
+                            Spider._bad_hosts[host] = time.time() + 60
+                if host == trusted and not trusted_retryable \
+                        and deadline - time.time() >= 2:
+                    # 好域名抖动失败立即原地重试一次，不先串行
+                    # 试死镜像烧时限（旧版重试排在队尾，3.7s/类）
+                    queue.insert(idx, trusted)
                     trusted_retryable = True
             finally:
                 if rsp is not None:
@@ -402,10 +414,7 @@ class Spider(Spider):
                         rsp.close()
                     except Exception:
                         pass
-            if idx >= len(queue) and trusted_retryable \
-                    and deadline - time.time() >= 2.5:
-                queue.append(trusted)
-                trusted_retryable = False
+            pass  # 可信域名已立即重试，不再队尾二次重试
         if errors and not hit:
             with Spider._lock:
                 Spider._last_diag = (

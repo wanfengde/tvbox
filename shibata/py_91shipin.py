@@ -151,7 +151,7 @@ class Spider(Spider):
     _bad_hosts = {}        # 域名 -> 冷却到期时间戳（首败 10 秒/连败 60 秒）
     _host_fails = {}       # 域名 -> 连续失败次数（成功清零）
     _img_session_obj = None  # 封面专用 Session，与页面请求分池
-    _img_sem = threading.BoundedSemaphore(8)  # 封面并发上限，防饿死分类
+    _img_sem = threading.BoundedSemaphore(4)  # 封面并发上限，防饿死分类
     _card_cache = {}       # vod_id -> (时间戳, 标题, 原始封面)，详情免抓页
     _good_host = ""        # 最近验证可用的真实域名，优先直连
     _redirect_hosts = {}   # 跳转域名 -> 已验证的真实域名
@@ -248,7 +248,7 @@ class Spider(Spider):
             from requests.adapters import HTTPAdapter
             adapter = HTTPAdapter(pool_connections=pool_connections,
                                   pool_maxsize=pool_maxsize,
-                                  max_retries=0)
+                                  max_retries=0, pool_block=False)
             sess.mount("https://", adapter)
             sess.mount("http://", adapter)
         except Exception:
@@ -276,7 +276,7 @@ class Spider(Spider):
         if cls._img_session_obj is None:
             with cls._lock:
                 if cls._img_session_obj is None:
-                    cls._img_session_obj = self._make_session(16, 32)
+                    cls._img_session_obj = self._make_session(6, 6)
         return cls._img_session_obj
 
     def _ordered_hosts(self):
@@ -298,6 +298,9 @@ class Spider(Spider):
             hs.insert(0, good)
         now = time.time()
         hs.sort(key=lambda h: 1 if bad.get(h, 0) > now else 0)
+        if good and good in hs:  # 好域名永远第一重试，不因拉黑被挤到队尾
+            hs.remove(good)
+            hs.insert(0, good)
         return hs
 
     def _mark_good(self, host, origin=""):
@@ -321,7 +324,7 @@ class Spider(Spider):
         with cls._lock:
             fails = cls._host_fails.get(host, 0) + 1
             cls._host_fails[host] = fails
-            cls._bad_hosts[host] = time.time() + (10 if fails < 2 else 60)
+            cls._bad_hosts[host] = (time.time() + 20) if fails >= 2 else 0  # 两击才拉黑：一击冷却会把好域名挤出队列、级联全灭
 
     @staticmethod
     def _host_of(url):
@@ -458,6 +461,9 @@ class Spider(Spider):
             hit = cls._cache.get(path)
         if hit and time.time() - hit[0] < cls._cache_ttl:
             return hit[1]
+        # 分类/搜索旧页 2 小时内先返旧页秒开；详情页不走此路
+        if hit and time.time() - hit[0] < 7200 and 'detail' not in path:
+            return hit[1]
         deadline = time.time() + 8
         attempts = []
 
@@ -479,8 +485,7 @@ class Spider(Spider):
                         attempts.append("%s → %s（%dms）" % (
                             host, type(e).__name__,
                             (time.time() - t0) * 1000))
-                        if (retry == 0 and host == cls._good_host
-                                and "Connect" not in type(e).__name__):
+                        if retry == 0 and host == cls._good_host:  # 连接超时多为封面洪水抖动，立即重试好域名
                             continue
                         self._mark_bad(host)
                         break
@@ -507,7 +512,7 @@ class Spider(Spider):
 
         hosts = self._ordered_hosts()
         now = time.time()
-        cand = [h for h in hosts if cls._bad_hosts.get(h, 0) <= now]
+        cand = hosts[:1] + [h for h in hosts[1:] if cls._bad_hosts.get(h, 0) <= now]  # 好域名第一且不因拉黑跳过
         if hosts and not cand:
             adopted = self._discover_hosts(deadline)
             attempts.append("全部镜像冷却中，发布页发现新镜像：%s"
@@ -776,7 +781,7 @@ class Spider(Spider):
         headers.pop("Sec-Fetch-User", None)
         headers.pop("Upgrade-Insecure-Requests", None)
         sess = self._img_session()
-        rsp = sess.get(url, headers=headers, timeout=(3, 8),
+        rsp = sess.get(url, headers=headers, timeout=(2, 4),
                        verify=False, stream=True,
                        proxies=sess.proxies or None)
         try:
@@ -842,7 +847,7 @@ class Spider(Spider):
         # 封面并发限 8：一屏 23 张全并发会抢 GIL/带宽饿死分类
         # 请求（切分类时封面还在加载正是用户场景）；超限的封面
         # 线程排队，分类请求优先。等太久放弃，壳会再请求。
-        if not cls._img_sem.acquire(timeout=6):
+        if not cls._img_sem.acquire(timeout=1):
             return None
         try:
             return self._get_img_locked(url, key)
@@ -953,6 +958,9 @@ class Spider(Spider):
                     with type(self)._lock:
                         type(self)._card_cache[vod_id] = (
                             time.time(), title, self._fix_url(pic))
+                        if len(type(self)._card_cache) > 500:
+                            for _k in list(type(self)._card_cache)[:100]:
+                                del type(self)._card_cache[_k]
                     block = page[m.end():m.end() + 600]
                     dm = re.search(r'(\d{1,2}:\d{2}(?::\d{2})?)', block)
                     videos.append({
@@ -1076,7 +1084,7 @@ class Spider(Spider):
         sess = self._session()
         attempts = []
         hosts = self._ordered_hosts()
-        cand = [h for h in hosts
+        cand = hosts[:1] + [h for h in hosts[1:]
                 if type(self)._bad_hosts.get(h, 0) <= time.time()]
         for host in (cand or hosts[:1]):
             rem = deadline - time.time()

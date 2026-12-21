@@ -22,6 +22,11 @@ class Spider(Spider):
     _redirect_hosts = {}    # host -> (真实域名, 记录时间)，10 分钟过期
     _shared_session = None
     _img_session = None     # 封面代理独立连接池，不与分类页抢连接
+    _img_sem = threading.BoundedSemaphore(4)  # 封面并发闸：解密吃 GIL，无闸时 24 张积压饿死后续分类
+    _img_cache = {}         # 去查询串封面键 -> (时间, 类型, 字节)，有界 LRU
+    _img_cache_bytes = 0
+    _img_fail = {}          # 封面键 -> 失败时间，负缓存防反复堵线程
+    _aes_tables_cache = None  # AES 解密表只建一次，旧版每张封面重建
     _lock = threading.Lock()
     _host_latency = {}      # host -> 最近成功耗时秒（EWMA），慢镜像自动靠后轮换
     _discovered = []        # 入口页新发现的 .cc 内容镜像
@@ -159,7 +164,8 @@ class Spider(Spider):
                     session = requests.Session()
                     adapter = HTTPAdapter(
                         pool_connections=10 if img else 6,
-                        pool_maxsize=24 if img else 8, max_retries=0)
+                        pool_maxsize=6 if img else 8, max_retries=0,
+                        pool_block=False)
                     session.mount('https://', adapter)
                     session.mount('http://', adapter)
                     setattr(Spider, attr, session)
@@ -300,9 +306,16 @@ class Spider(Spider):
                 expanded.append(target)
             expanded.append(h)
         ordered = list(dict.fromkeys(expanded))
-        # 拉黑期内的域名整体沉底（仅作最后兜底），不挡入口发现通道
-        return ([h for h in ordered if bad.get(h, 0) <= now]
-                + [h for h in ordered if bad.get(h, 0) > now])
+        # 拉黑期内的普通域名沉底；好域名永远第一重试（抖动误拉黑
+        # 也不放逐，否则后续分类串行试死镜像烧时限）
+        ordered = ([h for h in ordered if bad.get(h, 0) <= now]
+                   + [h for h in ordered if bad.get(h, 0) > now])
+        if good and good in ordered:
+            ordered.remove(good)
+            ordered.insert(0, good)
+        elif good:
+            ordered.insert(0, good)
+        return ordered
 
     def _record_ok(self, host, real_host, path, text, ms, source=''):
         now = time.time()
@@ -335,9 +348,8 @@ class Spider(Spider):
             strikes = Spider._fail_strikes.get(host, 0) + 1
             Spider._fail_strikes[host] = strikes
             if strikes >= 2:
+                # 拉黑只沉底普通镜像；不清好域名、好域名仍排第一重试
                 Spider._bad_hosts[host] = time.time() + 20
-                if Spider._good_host == host:
-                    Spider._good_host = ''
 
     @staticmethod
     def _err_reason(exc):
@@ -463,6 +475,10 @@ class Spider(Spider):
             else self._CACHE_FRESH
         if hit and time.time() - hit[0] < ttl:
             return hit[1]
+        # 分类/搜索旧页 2 小时内先返旧页秒开，不阻塞等刷新（详情不走此路）
+        if hit and time.time() - hit[0] < 7200 and path.startswith(
+                ('/category/', '/search/')):
+            return hit[1]
         diag = []
         deadline = time.time() + 8
         queue = self._ordered_hosts()
@@ -479,7 +495,7 @@ class Spider(Spider):
                     self._short_host(h) for h in queue[:4]))
                 break
             # 好域名给足预算；轮换镜像短超时快速跳过死域名
-            budget = (1.5, 4.0) if host == good else (0.8, 2.0)
+            budget = (1.5, 4.0) if host == good else (1.2, 2.5)
             r = self._attempt(session, host, path, deadline, budget)
             if r['kind'] == 'fail' and host == good \
                     and deadline - time.time() > 2:
@@ -563,21 +579,26 @@ class Spider(Spider):
                 if e&1:r=mul(r,a)
                 a=mul(a,a);e>>=1
             return r
-        sbox=[]
-        for i in range(256):
-            inv=0 if i==0 else pw(i,254);s=inv
-            for sh in (1,2,3,4):s^=((inv<<sh)|(inv>>(8-sh)))&0xFF
-            sbox.append((s^0x63)&0xFF)
-        inv_sbox=[0]*256
-        for i,v in enumerate(sbox):inv_sbox[v]=i
-        Td=[[],[],[],[]]
-        for x in range(256):
-            v=inv_sbox[x]
-            a,b,c,d=mul(v,14),mul(v,9),mul(v,13),mul(v,11)
-            Td[0].append(a<<24|b<<16|c<<8|d)
-            Td[1].append(d<<24|a<<16|b<<8|c)
-            Td[2].append(c<<24|d<<16|a<<8|b)
-            Td[3].append(b<<24|c<<16|d<<8|a)
+        cached = Spider._aes_tables_cache
+        if cached is None:
+            sbox=[]
+            for i in range(256):
+                inv=0 if i==0 else pw(i,254);s=inv
+                for sh in (1,2,3,4):s^=((inv<<sh)|(inv>>(8-sh)))&0xFF
+                sbox.append((s^0x63)&0xFF)
+            inv_sbox=[0]*256
+            for i,v in enumerate(sbox):inv_sbox[v]=i
+            Td=[[],[],[],[]]
+            for x in range(256):
+                v=inv_sbox[x]
+                a,b,c,d=mul(v,14),mul(v,9),mul(v,13),mul(v,11)
+                Td[0].append(a<<24|b<<16|c<<8|d)
+                Td[1].append(d<<24|a<<16|b<<8|c)
+                Td[2].append(c<<24|d<<16|a<<8|b)
+                Td[3].append(b<<24|c<<16|d<<8|a)
+            Spider._aes_tables_cache=(sbox,inv_sbox,Td)
+        else:
+            sbox,inv_sbox,Td=cached
         w=list(key);rcon=1
         for i in range(4,44):
             t=w[(i-1)*4:i*4]
@@ -801,39 +822,70 @@ class Spider(Spider):
                 'header': self._play_header()}
 
     def localProxy(self, param):
+        # 封面闸 4 并发+1s 快失败+解密后缓存：旧版无闸无缓存，
+        # 一屏 24 张并发下载/纯 Python 解密抢 GIL 与带宽，
+        # 后续分类被饿死（首类能开、后面慢/空的共同根因）。
         try:
             if (param or {}).get('type') != 'img':
                 return [404, 'text/plain', '', {}]
             url = (param or {}).get('url', '')
             if not url:
                 return [404, 'text/plain', '', {}]
-            session = self._get_session(img=True)
-            if session is None:
+            p = urlparse(url)
+            key = p.scheme + '://' + p.netloc + p.path
+            with Spider._lock:
+                hit = Spider._img_cache.get(key)
+                if hit and time.time() - hit[0] < 1800:
+                    return [200, hit[1], hit[2], {}]
+                if time.time() - Spider._img_fail.get(key, 0) < 8:
+                    return [404, 'text/plain', '', {}]
+            if not Spider._img_sem.acquire(timeout=1):
                 return [404, 'text/plain', '', {}]
-            rsp = session.get(url, headers=dict(self.headers),
-                              timeout=(2, 5), verify=False, stream=True)
-            chunks, size = [], 0
-            for chunk in rsp.iter_content(65536):
-                if chunk:
-                    chunks.append(chunk)
-                    size += len(chunk)
-                if size > 5000000:
-                    break
-            rsp.close()
-            content = b''.join(chunks)
-            if not content:
-                return [404, 'text/plain', '', {}]
-            if content[:3] != b'\xff\xd8\xff' and content[:8] != b'\x89PNG\r\n\x1a\n':
-                content = self._decrypt_img(content) or b''
-            if not content:
-                return [404, 'text/plain', '', {}]
-            ctype = 'image/jpeg'
-            if content[:8] == b'\x89PNG\r\n\x1a\n':
-                ctype = 'image/png'
-            elif content[:4] == b'GIF8':
-                ctype = 'image/gif'
-            elif content[:4] == b'RIFF' and content[8:12] == b'WEBP':
-                ctype = 'image/webp'
-            return [200, ctype, content, {}]
+            try:
+                session = self._get_session(img=True)
+                if session is None:
+                    return [404, 'text/plain', '', {}]
+                deadline = time.time() + 6
+                rsp = session.get(url, headers=dict(self.headers),
+                                  timeout=(2, 4), verify=False, stream=True)
+                chunks, size = [], 0
+                for chunk in rsp.iter_content(65536):
+                    if chunk:
+                        chunks.append(chunk)
+                        size += len(chunk)
+                    if size > 5000000 or time.time() > deadline:
+                        break
+                rsp.close()
+                content = b''.join(chunks)
+                if content and content[:3] != b'\\xff\\xd8\\xff' and content[:8] != b'\\x89PNG\\r\\n\\x1a\\n':
+                    content = self._decrypt_img(content) or b''
+                if not content:
+                    with Spider._lock:
+                        Spider._img_fail[key] = time.time()
+                        if len(Spider._img_fail) > 240:
+                            for k in list(Spider._img_fail)[:80]:
+                                Spider._img_fail.pop(k, None)
+                    return [404, 'text/plain', '', {}]
+                ctype = 'image/jpeg'
+                if content[:8] == b'\\x89PNG\\r\\n\\x1a\\n':
+                    ctype = 'image/png'
+                elif content[:4] == b'GIF8':
+                    ctype = 'image/gif'
+                elif content[:4] == b'RIFF' and content[8:12] == b'WEBP':
+                    ctype = 'image/webp'
+                with Spider._lock:
+                    old = Spider._img_cache.pop(key, None)
+                    if old:
+                        Spider._img_cache_bytes -= len(old[2])
+                    Spider._img_cache[key] = (time.time(), ctype, content)
+                    Spider._img_cache_bytes += len(content)
+                    while (len(Spider._img_cache) > 240
+                           or Spider._img_cache_bytes > 32 * 1024 * 1024):
+                        k = next(iter(Spider._img_cache))
+                        Spider._img_cache_bytes -= len(
+                            Spider._img_cache.pop(k)[2])
+                return [200, ctype, content, {}]
+            finally:
+                Spider._img_sem.release()
         except Exception:
             return [404, 'text/plain', '', {}]

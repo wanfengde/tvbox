@@ -23,6 +23,10 @@ class Spider(Spider):
     _shared_session = None
     _img_session = None
     _img_sem = threading.BoundedSemaphore(4)  # 封面限流：防封面洪流抢带宽/GIL 饿死分类请求
+    _img_cache = {}
+    _img_cache_bytes = 0
+    _img_fail = {}
+    _aes_tables_cache = None
     _lock = threading.Lock()
     _host_latency = {}      # host -> 最近成功耗时秒（EWMA），慢镜像自动靠后轮换
     _discovered = []        # 入口页新发现的 .cc 内容镜像
@@ -156,7 +160,8 @@ class Spider(Spider):
                         try:
                             from requests.adapters import HTTPAdapter
                             adapter = HTTPAdapter(pool_connections=10,
-                                                  pool_maxsize=20, max_retries=0)
+                                                  pool_maxsize=8, max_retries=0,
+                                                  pool_block=False)
                             Spider._shared_session.mount('https://', adapter)
                             Spider._shared_session.mount('http://', adapter)
                         except Exception:
@@ -351,7 +356,7 @@ class Spider(Spider):
             return '超时'
         return name
 
-    def _attempt(self, session, host, path, deadline):
+    def _attempt(self, session, host, path, deadline, budget=(2.0, 4.0)):
         """单域名尝试。返回 dict: kind=ok/jump/fail, text/real/target/reason, ms。"""
         t0 = time.time()
         rem = deadline - t0
@@ -361,7 +366,7 @@ class Spider(Spider):
             rsp = session.get(
                 host + path,
                 headers=dict(self.headers, Referer=host + '/'),
-                timeout=(min(2.5, rem), max(1.0, min(4.5, rem - 0.3))),
+                timeout=(min(budget[0], rem), max(1.0, min(budget[1], rem - 0.3))),
                 verify=False, stream=True,
                 proxies=session.proxies or None)
             status = rsp.status_code
@@ -487,7 +492,8 @@ class Spider(Spider):
         pending_redirect = {}
 
         def attempt(host):
-            r = self._attempt(session, host, path, deadline)
+            r = self._attempt(session, host, path, deadline,
+                              budget=(2.0, 4.0) if host == hosts[0] else (1.2, 2.5))
             if r['kind'] == 'ok':
                 self._record_ok(host, r['real'], path, r['text'], r['ms'],
                                 source=pending_redirect.get(host, ''))
@@ -609,21 +615,26 @@ class Spider(Spider):
                 if e&1:r=mul(r,a)
                 a=mul(a,a);e>>=1
             return r
-        sbox=[]
-        for i in range(256):
-            inv=0 if i==0 else pw(i,254);s=inv
-            for sh in (1,2,3,4):s^=((inv<<sh)|(inv>>(8-sh)))&0xFF
-            sbox.append((s^0x63)&0xFF)
-        inv_sbox=[0]*256
-        for i,v in enumerate(sbox):inv_sbox[v]=i
-        Td=[[],[],[],[]]
-        for x in range(256):
-            v=inv_sbox[x]
-            a,b,c,d=mul(v,14),mul(v,9),mul(v,13),mul(v,11)
-            Td[0].append(a<<24|b<<16|c<<8|d)
-            Td[1].append(d<<24|a<<16|b<<8|c)
-            Td[2].append(c<<24|d<<16|a<<8|b)
-            Td[3].append(b<<24|c<<16|d<<8|a)
+        cached = Spider._aes_tables_cache
+        if cached is None:
+            sbox=[]
+            for i in range(256):
+                inv=0 if i==0 else pw(i,254);s=inv
+                for sh in (1,2,3,4):s^=((inv<<sh)|(inv>>(8-sh)))&0xFF
+                sbox.append((s^0x63)&0xFF)
+            inv_sbox=[0]*256
+            for i,v in enumerate(sbox):inv_sbox[v]=i
+            Td=[[],[],[],[]]
+            for x in range(256):
+                v=inv_sbox[x]
+                a,b,c,d=mul(v,14),mul(v,9),mul(v,13),mul(v,11)
+                Td[0].append(a<<24|b<<16|c<<8|d)
+                Td[1].append(d<<24|a<<16|b<<8|c)
+                Td[2].append(c<<24|d<<16|a<<8|b)
+                Td[3].append(b<<24|c<<16|d<<8|a)
+            Spider._aes_tables_cache=(sbox,inv_sbox,Td)
+        else:
+            sbox,inv_sbox,Td=cached
         w=list(key);rcon=1
         for i in range(4,44):
             t=w[(i-1)*4:i*4]
@@ -830,7 +841,7 @@ class Spider(Spider):
     def localProxy(self, param):
         # 封面限流 4 并发 + 专用连接池：首个分类 20+ 张大图(实测单张可达
         # 4.5MB)并发下载/纯Python解密会抢带宽与 GIL，饿死后续分类请求
-        if not Spider._img_sem.acquire(timeout=25):
+        if not Spider._img_sem.acquire(timeout=1):  # 快失败让出壳线程，旧版排队 25s
             return [404, 'text/plain', '', {}]
         try:
             if (param or {}).get('type') != 'img':
@@ -838,11 +849,19 @@ class Spider(Spider):
             url = (param or {}).get('url', '')
             if not url:
                 return [404, 'text/plain', '', {}]
+            _p = urlparse(url)
+            _key = _p.scheme + '://' + _p.netloc + _p.path
+            with Spider._lock:
+                _hit = Spider._img_cache.get(_key)
+                if _hit and time.time() - _hit[0] < 1800:
+                    return [200, _hit[1], _hit[2], {}]
+                if time.time() - Spider._img_fail.get(_key, 0) < 8:
+                    return [404, 'text/plain', '', {}]
             session = self._get_img_session()
             if session is None:
                 return [404, 'text/plain', '', {}]
-            deadline = time.time() + 20
-            rsp = session.get(url, headers=self.headers, timeout=(2.5, 15),
+            deadline = time.time() + 6
+            rsp = session.get(url, headers=self.headers, timeout=(2, 4),
                               verify=False, stream=True,
                               proxies=session.proxies or None)
             chunks, size = [], 0
@@ -850,7 +869,7 @@ class Spider(Spider):
                 if chunk:
                     chunks.append(chunk)
                     size += len(chunk)
-                if size > 8000000 or time.time() > deadline:
+                if size > 5000000 or time.time() > deadline:
                     break
             rsp.close()
             content = b''.join(chunks)
@@ -867,6 +886,17 @@ class Spider(Spider):
                 ctype = 'image/gif'
             elif content[:4] == b'RIFF' and content[8:12] == b'WEBP':
                 ctype = 'image/webp'
+            with Spider._lock:
+                _old = Spider._img_cache.pop(_key, None)
+                if _old:
+                    Spider._img_cache_bytes -= len(_old[2])
+                Spider._img_cache[_key] = (time.time(), ctype, content)
+                Spider._img_cache_bytes += len(content)
+                while (len(Spider._img_cache) > 240
+                       or Spider._img_cache_bytes > 32 * 1024 * 1024):
+                    _k = next(iter(Spider._img_cache))
+                    Spider._img_cache_bytes -= len(
+                        Spider._img_cache.pop(_k)[2])
             return [200, ctype, content, {}]
         except Exception:
             return [404, 'text/plain', '', {}]

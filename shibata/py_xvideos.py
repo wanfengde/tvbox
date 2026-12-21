@@ -39,10 +39,14 @@ class Spider(Spider):
     hosts = [
         "https://www.xvideos3.top",
         "https://www.xvideos.surf",
-        "https://www.xvideos.com",
-        "https://www.xvideos.es",
-        "https://www.xv-ru.com",
+        # 官方区域域（Cloudflare前置，结构一致；国内可达未验证，
+        # 仅作多一次机会）：本机详情0.35-0.75s快于镜像；.com用户
+        # 手机已证ConnectTimeout，排最后不白烧时限
+        "https://www.xvideos-ar.com",
         "https://www.xvideos-india.com",
+        "https://www.xv-ru.com",
+        "https://www.xvideos.es",
+        "https://www.xvideos.com",
     ]
     headers = {
         "User-Agent": (
@@ -77,10 +81,10 @@ class Spider(Spider):
     # 封面下载并发上限：列表一页几十张封面若全部同时走 localProxy，
     # 等信号量的封面任务本身就占着壳的执行线程，后续分类请求排在
     # 它们后面等不到线程——表现为只能开第一个分类（本机模拟：27 张
-    # 封面占满 8 线程池时，排队的分类 6.35 秒才完成）。限并发 6 +
+    # 封面占满 8 线程池时，排队的分类 6.35 秒才完成）。限并发 4 +
     # 等待最多 0.8 秒就快速失败让出线程（封面回滚重绑时会重试，
     # 已缓存的秒回）+ 快速失败 + 负缓存，分类优先于封面。
-    _IMG_SEM = threading.BoundedSemaphore(6)
+    _IMG_SEM = threading.BoundedSemaphore(4)
 
     # tid 直接编码列表路径，分页时在末尾追加页码（站点页码从 0 开始）
     categories = [
@@ -245,7 +249,7 @@ class Spider(Spider):
     #   只记 12 秒（且仍排第一，不跳过）。
     # - 总时限 9 秒只在全失败时才用满；正常路径可信域名直连
     #   一次成功（本机分类约 1.1 秒，缓存命中约 2 毫秒）。
-    def _fetch(self, url, force=False):
+    def _fetch(self, url, force=False, kind='list'):
         C = type(self)
         self._ensure_init()
         if getattr(self, "session", None) is None:
@@ -257,6 +261,14 @@ class Spider(Spider):
         if parsed.query:
             path += "?" + parsed.query
         with C._L:
+            # 类级状态累积清理：负缓存/熔断表只增不减时，后面
+            # 分类封面全被旧负缓存挡、字典膨胀；过期即清
+            _now = time.time()
+            for _d in (C._IB, C._B):
+                for _k in [k for k, v in _d.items() if v <= _now]:
+                    _d.pop(_k, None)
+            for _k in [k for k, v in C._IH.items() if v[1] and v[1] <= _now]:
+                C._IH.pop(_k, None)
             hit = C._C.get(path)
         if hit and not force and time.time() - hit[0] < 1800:
             self._last_fetch_ms = 0
@@ -274,7 +286,15 @@ class Spider(Spider):
             + [h for h in rest if bad.get(h, 0) <= now] \
             + [h for h in rest if bad.get(h, 0) > now]
         start = time.time()
-        dl = start + 9
+        # 2026-12-22 用户国内截图：详情 trusted 读超时4.5s+surf2.9s+
+        # .com连接超时，总时限9s烧光、后面镜像未试。根因是预算分配：
+        # 唯一国内镜像TTFB抖动>4.5s时被误杀，时限烧在境外死域名。
+        # 学成熟源宽松单host：可信镜像给足读超时（详情8s/分类6s），
+        # surf次之，境外域名只快试(0.6,1.5)不烧时限，剩余时限重试
+        # 可信镜像。正常路径仍一次成功约1-2s，只有抖动时才多等，
+        # 多等换成功优于9s后诊断卡失败。
+        total = 15 if kind == 'detail' else 11
+        dl = start + total
         diag = []
         self._diag_path = path
         trusted_retryable = False
@@ -284,14 +304,19 @@ class Spider(Spider):
             idx += 1
             rem = dl - time.time()
             if rem < 0.8:
-                diag.append("%s 未试（总时限 9 秒已到）" % host)
+                diag.append("%s 未试（总时限 %d 秒已到）" % (host, total))
                 continue
             if host == trusted:
-                _to = (max(0.3, min(2.0, rem - 0.5)),
-                       max(0.5, min(4.5, rem - 0.5)))
+                _to = (max(0.3, min(2.5, rem - 0.5)),
+                       max(0.5, min(8.0 if kind == 'detail' else 6.0,
+                                    rem - 0.5)))
+            elif host.endswith("xvideos.surf"):
+                _to = (max(0.3, min(1.0, rem - 0.3)),
+                       max(0.5, min(3.0, rem - 0.3)))
             else:
-                _to = (max(0.3, min(0.8, rem - 0.3)),
-                       max(0.5, min(1.8, rem - 0.3)))
+                # 境外官方域名国内多为连接超时，只快试不烧时限
+                _to = (max(0.3, min(0.6, rem - 0.3)),
+                       max(0.5, min(1.5, rem - 0.3)))
             t0 = time.time()
             r = None
             try:
@@ -308,12 +333,22 @@ class Spider(Spider):
                         timeout=_to, verify=False, stream=True)
                 ch = []
                 sz = 0
-                for c in r.iter_content(65536):
+                for c in r.iter_content(16384):
                     if c:
                         ch.append(c)
                         sz += len(c)
                     if time.time() > dl or sz > 2500000:
                         break
+                    # 流式早停：详情读到setVideoHLS即够（其后是
+                    # 推荐/脚本尾巴）；列表读满31个thumb-block即够
+                    # 截30条，不等整页传完，国内慢网少传尾巴
+                    if sz > 30000:
+                        tail = b"".join(ch[-4:])
+                        if kind == 'detail' and b"setVideoHLS" in tail:
+                            break
+                        if kind == 'list' and \
+                                b"".join(ch).count(b"thumb-block") >= 32:
+                            break
                 status = r.status_code
                 tx = b"".join(ch).decode("utf-8", "ignore")
                 if host.endswith("xvideos.surf"):
@@ -587,11 +622,25 @@ class Spider(Spider):
                 "vod_play_from": "",
                 "vod_play_url": "",
             }]}
-        url = vod_id if vod_id.startswith("http") else "%s/%s" % (self.host, vod_id)
-        try:
-            page = self._fetch(url)
-        except Exception:
-            page = ""
+        # 详情提速：embedframe页约59KB（详情页115KB一半），含
+        # setVideoTitle/Thumb/HLS/UrlHigh/Low全部所需字段，国内
+        # 慢网少传一半；embed失败再回退完整详情页
+        page = ""
+        _m = re.search(r"video\.([0-9a-zA-Z]+)", vod_id)
+        if _m and not vod_id.startswith("http"):
+            try:
+                page = self._fetch("%s/embedframe/%s" % (self.host, _m.group(1)),
+                                   kind='detail')
+            except Exception:
+                page = ""
+            if page and "setVideoHLS" not in page and "setVideoUrl" not in page:
+                page = ""
+        if not page:
+            url = vod_id if vod_id.startswith("http") else "%s/%s" % (self.host, vod_id)
+            try:
+                page = self._fetch(url, kind='detail')
+            except Exception:
+                page = ""
         if not page:
             return {"list": [{
                 "vod_id": vod_id,
@@ -680,7 +729,7 @@ class Spider(Spider):
     def localProxy(self, param):
         # 封面代理（格式与 51吃瓜对齐）：带 Referer/UA 取图，
         # 成功缓存 1 小时（上限 200 张）。与 51 的区别只在防堵：
-        # 限并发 6、等待封顶 0.8 秒、超时 (1.5,3) 快速失败、
+        # 限并发 6、等待封顶 0.3 秒、超时 (1.5,3) 快速失败、
         # 失败负缓存 60 秒、图床连续失败 4 次熔断 15 秒——图床在用户网络下慢/不通
         # 时封面请求秒退，不占满壳线程拖死后续分类；图床正常
         # 时与 51 一样正常出图，熔断到期自动恢复重试。
@@ -713,7 +762,7 @@ class Spider(Spider):
             # 等待封顶 0.8 秒：等信号量的封面任务占着壳线程，
             # 久等会把排队的分类请求堵到超时；快速失败让出
             # 线程，封面在列表回滚重绑时重试（缓存命中秒回）
-            if not C._IMG_SEM.acquire(timeout=0.8):
+            if not C._IMG_SEM.acquire(timeout=0.3):
                 return [404, "text/plain", "", {}]
             acquired = True
             session = self._get_session(img=True)

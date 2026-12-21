@@ -20,6 +20,9 @@ class Spider(Spider):
     _bad_hosts = {}
     _fail_strikes = {}  # host -> 连续失败次数，两击才拉黑
     _cache = {}
+    _img_cache = {}
+    _img_cache_bytes = 0
+    _img_fail = {}
     _session = None
     _img_session = None
     _lock = threading.Lock()
@@ -115,15 +118,20 @@ class Spider(Spider):
             hosts.remove(Spider._good_host)
             hosts.insert(0, Spider._good_host)
         hosts.sort(key=lambda h: 1 if Spider._bad_hosts.get(h, 0) > now else 0)
+        if Spider._good_host in hosts:  # 好域名永远第一重试
+            hosts.remove(Spider._good_host)
+            hosts.insert(0, Spider._good_host)
         return hosts
 
     def _fetch(self, path):
         hit = Spider._cache.get(path)
         if hit and time.time() - hit[0] < 1800:
             return hit[1]
+        if hit and time.time() - hit[0] < 7200 and '/vod/show/' in path:
+            return hit[1]  # 分类旧页先返秒开
         session = self._get_session()
         # 有过期缓存兜底时短时限快试；无缓存给足国内慢链路时间
-        deadline = time.time() + (4 if hit else 10)
+        deadline = time.time() + (4 if hit else 8)
         diag = []
         hosts = self._ordered_hosts()
         queue = list(hosts)
@@ -176,7 +184,13 @@ class Spider(Spider):
                     Spider._bad_hosts[host] = time.time() + 15
                 diag.append('%s:%s' % (urlparse(host).netloc,
                                        str(e)[:40] or type(e).__name__))
-            if not queue and not retried and hosts and deadline - time.time() > 2:
+            if host == hosts[0] and not retried and deadline - time.time() > 2:
+                # 好域名抖动立即原地重试，不先串行试 3 个死镜像
+                # （旧版每类 5 次尝试 6.6s）
+                retried = True
+                queue.insert(0, host)
+                diag.append('立即重试好域名')
+            elif not queue and not retried and hosts and deadline - time.time() > 2:
                 # 全镜像一轮失败后重试最佳域名一次（瞬时抖动/陈旧连接）
                 retried = True
                 queue = [hosts[0]]
@@ -287,16 +301,24 @@ class Spider(Spider):
                 'header': json.dumps(self.headers)}
 
     def localProxy(self, param):
-        if not Spider._img_sem.acquire(timeout=8):
+        if not Spider._img_sem.acquire(timeout=1):
             return [404, 'text/plain', b'', {}]
         try:
             url = param.get('url') if isinstance(param, dict) else ''
             if not url:
                 return [404, 'text/plain', b'', {}]
-            deadline = time.time() + 10
+            _p = urlparse(url)
+            _key = _p.scheme + '://' + _p.netloc + _p.path
+            with Spider._lock:
+                _hit = Spider._img_cache.get(_key)
+                if _hit and time.time() - _hit[0] < 1800:
+                    return [200, _hit[1], _hit[2], {}]
+                if time.time() - Spider._img_fail.get(_key, 0) < 8:
+                    return [404, 'text/plain', b'', {}]
+            deadline = time.time() + 6
             r = self._get_img_session().get(
                 url, headers=dict(self.headers, Referer=self.host + '/'),
-                timeout=(2.5, 5), verify=False, stream=True)
+                timeout=(2, 4), verify=False, stream=True)
             chunks, size = [], 0
             for c in r.iter_content(65536):
                 if c:
@@ -306,7 +328,23 @@ class Spider(Spider):
                     break
             status, ctype = r.status_code, r.headers.get('Content-Type') or 'image/jpeg'
             r.close()
-            return [status, ctype, b''.join(chunks), {}]
+            content = b''.join(chunks)
+            if status == 200 and content:
+                with Spider._lock:
+                    _old = Spider._img_cache.pop(_key, None)
+                    if _old:
+                        Spider._img_cache_bytes -= len(_old[2])
+                    Spider._img_cache[_key] = (time.time(), ctype, content)
+                    Spider._img_cache_bytes += len(content)
+                    while (len(Spider._img_cache) > 240
+                           or Spider._img_cache_bytes > 32 * 1024 * 1024):
+                        _k = next(iter(Spider._img_cache))
+                        Spider._img_cache_bytes -= len(
+                            Spider._img_cache.pop(_k)[2])
+            elif status != 200:
+                with Spider._lock:
+                    Spider._img_fail[_key] = time.time()
+            return [status, ctype, content, {}]
         except Exception:
             return [404, 'text/plain', b'', {}]
         finally:
