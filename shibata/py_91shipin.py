@@ -2,10 +2,14 @@
 """91视频（91porna 系）TVBox / 影视仓 Python 源。
 
 2026-12-21 真站实测结构：
-- 国内镜像 core.zfkdappyks.cc 每请求 301 到随机子域 *.acdkrxsaba.cc；
+- 国内镜像以发布页 dizhi8.pages.dev/publish.js 当期 .cc 后缀为准
+  （2026-12-21 复查：taxjmxznkl.cc / mpivzdvwqk.cc / usjbnjokx.cc，
+  默认 thu.* 三条排前；旧 core.zfkdappyks.cc 已不在发布页名单、
+  仅作后备）。镜像每请求 301 到随机子域 *.acdkrxsaba.cc；
   必须记住跳转后的真实域名直连复用，否则每个分类都重新 DNS+TLS，
   connect 超时 1 秒在国内极易失败（表现为只有首分类/推荐能加载，
-  因为它与 homeVideoContent 同路径命中缓存）。其次 91porna.com 主域；
+  因为它与 homeVideoContent 同路径命中缓存）。最后 91porna.com
+  海外主域（发布页明示大陆用户对永久地址建议 VPN/代理）；
   全挂时从永久发布页 dizhi8.pages.dev 的 publish.js 解析当期 .cc
   后缀+子域表拼候选，验证含 video_key= 才采用（旧入口 91pornd.com
   已停放为 GoDaddy lander，不再使用）；发布页不可达再看主域页脚
@@ -25,7 +29,8 @@
   30 分钟类级缓存、坏域名拉黑 60 秒、类级记住可用/跳转真实域名、
   ext 域名排第一、真浏览器请求头、广告标题过滤、真实分页解析。
 
-ext 示例：字符串域名 "https://core.zfkdappyks.cc"（排第一），或
+ext 示例：字符串域名 "https://thu.taxjmxznkl.cc"（排第一；勿再填
+已过期的 core.zfkdappyks.cc，否则 ext 优先会盖过新默认顺序），或
 {"host": "https://镜像"} / {"hosts": ["https://镜像1"], "cookie": ""}
 成人站点，仅供成年用户在当地法律允许的范围内使用。
 """
@@ -86,8 +91,14 @@ _CATEGORIES = [
 
 
 class Spider(Spider):
-    # 国内镜像排第一；它会 301 到随机子域，真实域名记住后直连
-    _default_hosts = ["https://core.zfkdappyks.cc", "https://91porna.com"]
+    # 发布页当期大陆 .cc 镜像排前（2026-12-21 publish.js 三后缀），
+    # 旧 core.* 后备、海外主域最后；镜像会 301 到随机子域，
+    # 真实域名记住后直连
+    _default_hosts = ["https://thu.taxjmxznkl.cc",
+                      "https://thu.mpivzdvwqk.cc",
+                      "https://thu.usjbnjokx.cc",
+                      "https://core.zfkdappyks.cc",
+                      "https://91porna.com"]
     hosts = list(_default_hosts)
     host = hosts[0]
     headers = {
@@ -107,7 +118,7 @@ class Spider(Spider):
         "sec-ch-ua": '"Chromium";v="120", "Google Chrome";v="120", "Android WebView";v="120"',
         "sec-ch-ua-mobile": "?1",
         "sec-ch-ua-platform": '"Android"',
-        "Referer": "https://core.zfkdappyks.cc/",
+        "Referer": "https://thu.taxjmxznkl.cc/",
     }
     header = headers
     # 封面 AES-128-CBC（前端 lazyload.js CRYPTO_CONFIG，ASCII 16 字节）

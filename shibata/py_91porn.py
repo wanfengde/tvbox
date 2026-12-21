@@ -3,8 +3,13 @@
 
 不再靠 91porn.com 原站出数据，改按 91porna 国内镜像站 /comic/ 结构解析
 （2026-12-21 真站实测，镜像站分类与 91porn 原分类一一对应）：
-- 国内镜像优先：core.zfkdappyks.cc（大陆随机 .cc 镜像，会 302 到当期
-  随机子域，源会记住跳转后的可用域名），其次 91porna.com 主域；
+- 国内镜像优先：thu.taxjmxznkl.cc / pku.mpivzdvwqk.cc /
+  fdu.usjbnjokx.cc（2026-12-21 发布页 dizhi8.pages.dev publish.js
+  当期大陆 .cc 后缀 taxjmxznkl/mpivzdvwqk/usjbnjokx + 子域表拼成，
+  阿里/腾讯 DoH 均正常解析到 CloudFront、未见污染；会 302 到当期
+  随机子域，源会记住跳转后的可用域名），其次旧镜像
+  core.zfkdappyks.cc（仍可达但已不在发布页当期名单），最后
+  91porna.com 海外主域；
   镜像全挂时自动从永久发布页 dizhi8.pages.dev（publish.js 域名后缀+
   子域表）与主域页脚「最新地址」发现新镜像（每小时最多一次；
   旧入口 91pornd.com 实测已停放，不再使用）
@@ -20,7 +25,7 @@
   收缩、stream 限流读取、30 分钟类级缓存、坏域名 60 秒类级拉黑、
   类级记住可用域名、共享 Session、全套 Chrome 头、广告标题过滤
 
-ext 示例：字符串域名 "https://core.zfkdappyks.cc"（排第一），或
+ext 示例：字符串域名 "https://thu.taxjmxznkl.cc"（排第一），或
 {"host": "https://镜像"} / {"hosts": ["https://镜像1"], "cookie": ""}
 成人站点，仅供成年用户在当地法律允许的范围内使用。
 """
@@ -81,7 +86,11 @@ _LEGACY_TID = {
 class Spider(Spider):
     name = "91porn"
     # 国内镜像排第一，原站 91porn.com 不入列（国内打不开，不靠它出数据）
-    _default_hosts = ["https://core.zfkdappyks.cc", "https://91porna.com"]
+    _default_hosts = ["https://thu.taxjmxznkl.cc",
+                      "https://pku.mpivzdvwqk.cc",
+                      "https://fdu.usjbnjokx.cc",
+                      "https://core.zfkdappyks.cc",
+                      "https://91porna.com"]
     hosts = list(_default_hosts)
     host = hosts[0]
     headers = {
@@ -163,7 +172,7 @@ class Spider(Spider):
             elif isinstance(cfg, (list, tuple)):
                 raw = list(cfg)
             else:
-                raw = cfg  # 字符串域名，如 https://core.zfkdappyks.cc
+                raw = cfg  # 字符串域名，如 https://thu.taxjmxznkl.cc
             if isinstance(raw, str):
                 raw = re.split(r'[\s,;]+', raw.strip()) if raw.strip() else []
             for h in raw or []:

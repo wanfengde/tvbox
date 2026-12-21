@@ -21,11 +21,19 @@ class Spider(Spider):
     _redirect_hosts = {}
     _shared_session = None
     _lock = threading.Lock()
+    # 顺序按国内可达优先（2026-12-20 官方公告 + 站内标注核对）：
+    # 1) 国内最新/备用入口域名：返回跳转页，指向官方入口页或最新 .cc 内容镜像；
+    # 2) 入口页公布的最新 .cc 内容镜像；3) 旧 .cc 镜像；
+    # 4) 海外主站与永久域名（官方标注需 VPN）垫底。
     _default_hosts = [
+        'https://51cgf39.com', 'https://51cge39.com',
+        'https://51cgo38.com', 'https://51cgf38.com',
+        'https://cgicg24.com', 'https://cgicg25.com',
+        'https://yropxbil.ixsjqnkg.cc', 'https://wflpdlvgj.ptsmgqtok.cc',
+        'https://ensf0.ptsmgqtok.cc',
         'https://c9kjq.lbppurfvw.cc', 'https://o0bf9.adsvdxesk.cc',
         'https://gffyscvv.adsvdxesk.cc', 'https://awzqmld.lbppurfvw.cc',
         'https://51cg1.com', 'https://chigua.com',
-        'https://51cgf39.com', 'https://cgicg25.com',
     ]
     IMG_KEY = b'f5d965df75336270'
     IMG_IV = b'97b60394abc2fbe1'
@@ -191,6 +199,31 @@ class Spider(Spider):
         return {'parse': 1, 'playUrl': '', 'url': str(url or ''),
                 'header': json.dumps(self.headers)}
 
+    def _entry_mirrors(self, session, entry_host, deadline):
+        """抓官方入口页首页，提取 .cc 内容镜像（页面靠后的“最新地址”优先）。"""
+        rem = deadline - time.time()
+        if rem < 1:
+            return []
+        try:
+            rsp = session.get(
+                entry_host + '/',
+                headers=dict(self.headers, Referer=entry_host + '/'),
+                timeout=(1, max(0.8, min(2.5, rem - 0.5))),
+                verify=False, proxies=session.proxies or None)
+            text = rsp.text or ''
+            rsp.close()
+        except Exception:
+            return []
+        if '官方入口' not in text:
+            return []
+        mirrors = []
+        for m in re.finditer(r'https?://([\w-]+\.[\w-]+\.cc)\b', text):
+            mirror = 'https://' + m.group(1)
+            if mirror != entry_host and mirror not in mirrors:
+                mirrors.append(mirror)
+        mirrors.reverse()
+        return mirrors
+
     def _fetch(self, url):
         path = str(url or '')
         if path.startswith('http'):
@@ -218,10 +251,11 @@ class Spider(Spider):
         hosts = list(dict.fromkeys(hosts))
         now = time.time()
         hosts.sort(key=lambda h: 1 if bad.get(h, 0) > now else 0)
-        deadline = time.time() + 6
+        deadline = time.time() + 8
         tried = set()
         queue = list(hosts)
         pending_redirect = {}
+        entry_seen = set()
         while queue:
             host = queue.pop(0)
             if host in tried:
@@ -272,6 +306,23 @@ class Spider(Spider):
                         tp = urlparse(html.unescape(m.group(1)))
                         real = tp.scheme + '://' + tp.netloc
                         if real and real != host and '.' in tp.netloc:
+                            # 国内入口常跳到 www.*.cc 官方入口页（无分类页），
+                            # 需抓其首页提取最新 .cc 内容镜像再排到队首。
+                            if tp.netloc.startswith('www.'):
+                                if real in entry_seen:
+                                    continue
+                                entry_seen.add(real)
+                                mirrors = self._entry_mirrors(
+                                    session, real, deadline)
+                                for mirror in reversed(mirrors):
+                                    pending_redirect[mirror] = host
+                                    if mirror in tried:
+                                        continue
+                                    if mirror in queue:
+                                        queue.remove(mirror)
+                                    queue.insert(0, mirror)
+                                if mirrors:
+                                    continue
                             pending_redirect[real] = host
                             if real not in tried:
                                 queue.insert(0, real)
