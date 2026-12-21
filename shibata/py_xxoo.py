@@ -248,7 +248,7 @@ class Spider(_BaseSpider):
         return {"list": [{
             "vod_id": vid, "vod_name": title or vid, "vod_pic": pic,
             "vod_play_from": "XXOO",
-            "vod_play_url": "播放$" + (play or vid),
+            "vod_play_url": "播放$" + vid,
         }]}
 
     def searchContent(self, key, quick, pg=1):
@@ -272,8 +272,10 @@ class Spider(_BaseSpider):
             url = m.group(0) if m else url
         return {"parse": 0 if ".m3u8" in url else 1, "playUrl": "",
                 "url": url,
-                "header": json.dumps({"User-Agent": self.header["User-Agent"],
-                                      "Referer": self.host + "/"})}
+                "header": json.dumps({
+                    "User-Agent": self.header["User-Agent"],
+                    "Referer": self.host + "/cn/video/" + str(id),
+                    "Origin": self.host})}
 
     def isVideoFormat(self, url):
         return any(x in str(url) for x in (".m3u8", ".mp4"))
