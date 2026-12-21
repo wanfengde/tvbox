@@ -1,4 +1,4 @@
-# heiliaowang v11:加密封面proxyUrl+localProxy解密(壳只分发localProxy)。
+# heiliaowang v14:两击拉黑45s不清好域名+好域名第一原地重试+connect2.5s;页面/封面分Session池,封面信号量限流6;关联帖降并发4加总时限且只解析内嵌config。
 import base64,html,json,re,sys,threading,time
 from urllib.parse import quote as Q
 sys.path.append('..')
@@ -55,7 +55,7 @@ def _aes(data,key,iv):
   cur=int.from_bytes(blk,'big');out+=(int.from_bytes(pl,'big')^prev).to_bytes(16,'big');prev=cur
  return bytes(out)
 class Spider(Spider):
- _C={};_R={};_G='';_B={};_SE=None;_L=threading.Lock();_PF=0;_LU=0.
+ _C={};_R={};_G='';_B={};_F={};_SE=None;_SI=None;_L=threading.Lock();_IS=threading.BoundedSemaphore(6)
  NAME='黑料网';CP='heiliaowangv8:';IK=b'f5d965df75336270';IV=b'97b60394abc2fbe1';DS='/';ROOT=1;IDX=1;RF='https://heiliao.com/'
  HS='a1.jbkjahkk.cc b2.jbkjahkk.cc og4mb.jbkjahkk.cc heiliao.com'.split()
  CL=[tuple(x.split(':'))for x in'hlcg:最新黑料|jrrs:今日热瓜|jqrm:热门黑料|lsdg:经典黑料|whhl:网红黑料|mxcw:明星丑闻|djbl:独家爆料|fczq:反差专区|thzq:探花专区|whhj:网黄合集|yqby:有求必应|ysdj:成人短剧|ycsq:原创社区|ttsq:推特社区|shxw:社会新闻|gchl:官场爆料|qqqw:全球奇闻|hlbg:黑料爆改|syzy:深夜综艺|mrrb:日榜黑料|zbjx:周榜精选|ybrg:月榜热瓜|mrds:每日大赛|sjb:体育直播|ttzz:成人动漫|hlkt:黑料课堂'.split('|')]
@@ -73,38 +73,49 @@ class Spider(Spider):
   except E:pass
   try:
    import requests
+   from requests.adapters import HTTPAdapter as HA
+   def mk(n):
+    x=requests.Session()
+    try:
+     a=HA(pool_connections=n,pool_maxsize=n);x.mount('https://',a);x.mount('http://',a)
+    except E:pass
+    return x
    with type(s)._L:
-    if type(s)._SE is None:type(s)._SE=requests.Session()
-   s.session=type(s)._SE
-  except E:s.session=None
+    if type(s)._SE is None:type(s)._SE=mk(8)
+    if type(s)._SI is None:type(s)._SI=mk(6)
+   s.session=type(s)._SE;s.isession=type(s)._SI
+  except E:s.session=None;s.isession=None
  def _fetch(s,path,user=1,referer=''):
   C=type(s)
-  if user:C._LU=T()
   if s.session is None:return''
   with C._L:hit=C._C.get(path)
   if hit and T()-hit[0]<1800:return hit[1]
   hs=list(s.hosts)
   if C._G in hs:hs.remove(C._G);hs.insert(0,C._G)
-  now=T();hs.sort(key=lambda h:1 if C._B.get(h,0)>now else 0)
-  pl=path.startswith('/player.php');dl=T()+(6 if user else 3.5);rc=2.5 if user else 1.5
-  for host in hs:
-   rem=dl-T()
-   if rem<1:break
-   try:
-    r=s.session.get(host+path,headers=dict(s.headers,Referer=referer or host+'/'),timeout=(1,max(.8,min(rc,rem-.5))),verify=False,stream=True)
-    ch=[];sz=0
-    for c in r.iter_content(65536):
-     if c:ch.append(c);sz+=len(c)
-     if user:C._LU=T()
-     if T()>dl or sz>1500000:break
-    r.close();tx=b''.join(ch).decode('utf-8','ignore');low=tx[:4000].lower()
-    if not(r.status_code==200 and len(tx)>500 and'checkpoint'not in low and'just a moment'not in low and('eval(function'in tx if pl else('/archives/'in tx or'post-card'in tx or'm3u8'in tx))):raise ValueError
-    with C._L:C._G=host;C._B.pop(host,None);C._C[path]=(T(),tx)
-    s.host=host;return tx
-   except E:
-    with C._L:
-     C._B[host]=T()+60
-     if C._G==host:C._G=''
+  now=T();hs=hs[:1]+sorted(hs[1:],key=lambda h:1 if C._B.get(h,0)>now else 0)
+  pl=path.startswith('/player.php');dl=T()+(9 if user else 5)
+  for hi,host in enumerate(hs):
+   for att in range(2 if hi==0 else 1):
+    rem=dl-T()
+    if rem<1.2:break
+    try:
+     r=s.session.get(host+path,headers=dict(s.headers,Referer=referer or host+'/'),timeout=(min(2.5,rem),min(3.,rem)),verify=False,stream=True)
+     ch=[];sz=0
+     for c in r.iter_content(65536):
+      if c:ch.append(c);sz+=len(c)
+      if T()>dl or sz>1500000:break
+     r.close();tx=b''.join(ch).decode('utf-8','ignore');low=tx[:4000].lower()
+     if not(r.status_code==200 and len(tx)>500 and'checkpoint'not in low and'just a moment'not in low and('eval(function'in tx if pl else('/archives/'in tx or'post-card'in tx or'm3u8'in tx))):raise ValueError
+     with C._L:
+      C._G=host;C._B.pop(host,None);C._F.pop(host,None);C._C[path]=(T(),tx)
+      while len(C._C)>60:C._C.pop(next(iter(C._C)))
+     s.host=host;return tx
+    except E as e:
+     with C._L:
+      C._F[host]=C._F.get(host,0)+1
+      if C._F[host]>=2:C._B[host]=T()+45
+     if host!=C._G and type(e).__name__ in('ConnectTimeout','ConnectionError'):break
+   if T()>dl-1.2:break
   return hit[1]if hit else''
  @staticmethod
  def _clean(t):return U(re.sub(r'<[^>]+>','',t or'')).strip()
@@ -175,7 +186,7 @@ class Spider(Spider):
  def homeVideoContent(s):
   it,_=s._cat(s.CL[0][0],1);return{'list':it[:24]}
  def categoryContent(s,tid,pg=1,filter=False,extend=None):
-  pg=s._pg(pg);it,pc=s._cat(s._slug(tid),pg);type(s)._LU=T()
+  pg=s._pg(pg);it,pc=s._cat(s._slug(tid),pg)
   return{'list':it,'page':pg,'pagecount':pc,'limit':24,'total':pc*(len(it)or 20)}
  @staticmethod
  def _unpack(x):
@@ -207,13 +218,14 @@ class Spider(Spider):
   lines=[l for l in lines if l]
   if single:lines.append(single)
   return lines,ad
- def _play(s,page,vid):
+ def _play(s,page,vid,deep=1):
   cfgs=[]
   for c in F(r"(?:data-config|config)='(\{.*?\})'",page or'',re.S):
    try:cfgs.append(json.loads(U(c)))
    except E:pass
   lines,ad=s._cfg(cfgs)
   if lines:return lines
+  if not deep:return[]
   try:
    box=S(r'player-box-([0-9a-f]+)',page or'');hexes=F(r'\b[0-9a-f]{200,}\b',page or'')
    if box and hexes:
@@ -242,26 +254,35 @@ class Spider(Spider):
   return ids
  def _linked(s,page,vid):
   from concurrent.futures import ThreadPoolExecutor as TP
+  dl=T()+6.5
   def one(x):
    v,t=x
    try:
-    h=type(s)._G or s.hosts[0];r=s.session.get(h+'/archives/%s%s'%(v,s.DS),headers=dict(s.headers,Referer=h+'/'),timeout=(1,3),verify=False,stream=True);ch=[];sz=0
+    h=type(s)._G or s.hosts[0];r=s.session.get(h+'/archives/%s%s'%(v,s.DS),headers=dict(s.headers,Referer=h+'/'),timeout=(2.5,3),verify=False,stream=True);ch=[];sz=0
     for c in r.iter_content(16384):
      ch.append(c);sz+=len(c);tx=b''.join(ch);i=tx.find(b"config='")
-     if(i>=0 and sz>i+15000)or sz>320000:break
-    r.close();tx=b''.join(ch).decode('utf-8','ignore');ln=s._play(tx,v)
+     if(i>=0 and sz>i+15000)or sz>320000 or T()>dl:break
+    r.close();tx=b''.join(ch).decode('utf-8','ignore');ln=s._play(tx,v,deep=0)
     return(t or'播放',ln[0][0])if ln and ln[0]else(v,tx)
    except E:return None
+  def run(ids):
+   out=[]
+   if not ids or T()>dl-.5:return out
+   ex=TP(4);fs=[ex.submit(one,x)for x in ids]
+   for f in fs:
+    try:out.append(f.result(timeout=max(.1,dl-T())))
+    except E:break
+   ex.shutdown(wait=False)
+   return[x for x in out if x]
   eps=[];arts=[]
-  with TP(10)as ex:
-   for x in ex.map(one,s._ids(page,vid)):
-    if x:(eps if x[1].startswith('http')else arts).append(x)
-  if len(eps)<3 and arts:
+  for x in run(s._ids(page,vid)):
+   (eps if x[1].startswith('http')else arts).append(x)
+  if len(eps)<3 and arts and T()<dl-1:
    ids2=[]
    for v,tx in arts:
     for x in s._ids(tx,v):
      if x[0]!=vid and all(y[0]!=x[0]for y in ids2):ids2.append(x)
-   with TP(10)as ex:eps+=[x for x in ex.map(one,ids2[:12])if x and x[1].startswith('http')]
+   eps+=[x for x in run(ids2[:8])if x[1].startswith('http')]
   return eps[:12]
  def detailContent(s,ids):
   try:
@@ -315,14 +336,17 @@ class Spider(Spider):
      u=re.sub(r'^(https?://)[^/]+',r'\g<1>'+h,url)
      if u not in cands:cands.append(u)
    if url.startswith('https://'):cands.append('http://'+url[8:])
-   import requests;get=s.session.get if s.session else requests.get
-   for cand in cands:
-    try:
-     r=get(cand,headers={'User-Agent':s.UA,'Referer':s.RF},timeout=(2,5),verify=False);c=r.content or b''
-     if c and not s._ct(c):c=s._dec(c)or b''
-     if c and s._ct(c):return[200,s._ct(c),c]
-    except E:continue
-   return[404,'text/plain','']
+   import requests;get=(getattr(s,'isession',None)or s.session or requests).get
+   if not type(s)._IS.acquire(timeout=10):return[404,'text/plain','']
+   try:
+    for cand in cands:
+     try:
+      r=get(cand,headers={'User-Agent':s.UA,'Referer':s.RF},timeout=(2.5,4),verify=False);c=r.content or b''
+      if c and not s._ct(c):c=s._dec(c)or b''
+      if c and s._ct(c):return[200,s._ct(c),c]
+     except E:continue
+    return[404,'text/plain','']
+   finally:type(s)._IS.release()
   except E:return[404,'text/plain','']
  localProxy=proxy
  def destroy(s):pass

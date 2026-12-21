@@ -1,4 +1,4 @@
-# chiguabaoliao v11:封面加密图走proxyUrl+localProxy解密(壳Runner只分发localProxy,旧版只定义proxy致真机无图);三图床互换+http兜底。
+# chiguabaoliao v12修复:player.php单独14s时限(唯一响应域名约9.3s,旧6s总时限等不到)+结果缓存;删详情12路并发扇出(旧17-21s无播放主因);两击拉黑45s不清好域名、好域名第一重试(拉黑期内除外);connect>=2s;页面/封面分池限流;无预取线程。enc地址未实测(避确认卡),仅mock验证逻辑。
 import base64,html,json,re,sys,threading,time
 from urllib.parse import quote as Q
 sys.path.append('..')
@@ -55,7 +55,7 @@ def _aes(data,key,iv):
   cur=int.from_bytes(blk,'big');out+=(int.from_bytes(pl,'big')^prev).to_bytes(16,'big');prev=cur
  return bytes(out)
 class Spider(Spider):
- _C={};_R={};_G='';_B={};_SE=None;_L=threading.Lock();_PF=0;_LU=0.
+ _C={};_R={};_G='';_B={};_BC={};_PC={};_IC={};_SE=None;_L=threading.Lock();_LU=0.;_PS=threading.BoundedSemaphore(2);_IS=threading.BoundedSemaphore(4)
  NAME='吃瓜爆料网';CP='chiguabaoliaov8:';IK=b'f5d965df75336270';IV=b'97b60394abc2fbe1';DS='/';ROOT=0;IDX=0;RF='https://hlcgw.com/'
  HS='a1.lcqvzvee.cc barrier.gygpfoxkz.cc attempt.gygpfoxkz.cc b2.lcqvzvee.cc hlcgw.com cgbl66.com'.split()
  CL=[tuple(x.split(':'))for x in'zxcg:最新吃瓜|bkdg:吃瓜必看|meir-dasai:每日大赛|dywh:网黄专区|mxhl:明星网红|fcb:反差女神|cgsd:吃瓜速递|91sp:探花看片|cgzy:名人合集|dnydsj:AI短剧|aimg:AI魔改|tybg:优选投放区|onlyfans:猎奇重口|hlzy:寸止挑战'.split('|')]
@@ -77,34 +77,46 @@ class Spider(Spider):
     if type(s)._SE is None:type(s)._SE=requests.Session()
    s.session=type(s)._SE
   except E:s.session=None
+ def _order(s):
+  C=type(s);now=T();hs=list(s.hosts)
+  good=[C._G]if C._G in hs and C._B.get(C._G,0)<=now else[]
+  rest=[h for h in hs if h not in good and C._B.get(h,0)<=now]
+  banned=[h for h in hs if h not in good and h not in rest]
+  return good+rest+banned
+ def _fail(s,host):
+  #两击才拉黑45s;永不清好域名(_G只被成功域名替换),拉黑期满好域名恢复第一重试
+  C=type(s)
+  with C._L:
+   C._BC[host]=C._BC.get(host,0)+1
+   if C._BC[host]>=2:C._B[host]=T()+45;C._BC[host]=0
  def _fetch(s,path,user=1,referer=''):
   C=type(s)
   if user:C._LU=T()
   if s.session is None:return''
-  with C._L:hit=C._C.get(path)
+  pl=path.startswith('/player.php')
+  ck=re.sub(r'([?&])g=\d+','',path)if pl else path  #player结果按enc缓存,时间戳不进缓存键
+  with C._L:hit=C._C.get(ck)
   if hit and T()-hit[0]<1800:return hit[1]
-  hs=list(s.hosts)
-  if C._G in hs:hs.remove(C._G);hs.insert(0,C._G)
-  now=T();hs.sort(key=lambda h:1 if C._B.get(h,0)>now else 0)
-  pl=path.startswith('/player.php');dl=T()+(6 if user else 3.5);rc=2.5 if user else 1.5
-  for host in hs:
-   rem=dl-T()
-   if rem<1:break
-   try:
-    r=s.session.get(host+path,headers=dict(s.headers,Referer=referer or host+'/'),timeout=(1,max(.8,min(rc,rem-.5))),verify=False,stream=True)
-    ch=[];sz=0
-    for c in r.iter_content(65536):
-     if c:ch.append(c);sz+=len(c)
-     if user:C._LU=T()
-     if T()>dl or sz>1500000:break
-    r.close();tx=b''.join(ch).decode('utf-8','ignore');low=tx[:4000].lower()
-    if not(r.status_code==200 and len(tx)>500 and'checkpoint'not in low and'just a moment'not in low and('eval(function'in tx if pl else('/archives/'in tx or'post-card'in tx or'm3u8'in tx))):raise ValueError
-    with C._L:C._G=host;C._B.pop(host,None);C._C[path]=(T(),tx)
-    s.host=host;return tx
-   except E:
-    with C._L:
-     C._B[host]=T()+60
-     if C._G==host:C._G=''
+  #时限分配:普通页7s;player.php唯一响应域名约9.3s,单独给14s且首选好域名读上限11s,快速失败(502等)才轮下一域名用剩余时限
+  budget=14 if pl else(7 if user else 3.5);dl=T()+budget
+  if not C._PS.acquire(timeout=4):return hit[1]if hit else''
+  try:
+   for i,host in enumerate(s._order()):
+    rem=dl-T()
+    if rem<1.2:break
+    rc=(11 if i==0 else max(2.,rem-1))if pl else(3.2 if i==0 else 2.2)
+    try:
+     r=s.session.get(host+path,headers=dict(s.headers,Referer=referer or host+'/'),timeout=(2,max(.8,min(rc,rem-.5))),verify=False,stream=True)
+     ch=[];sz=0
+     for c in r.iter_content(65536):
+      if c:ch.append(c);sz+=len(c)
+      if T()>dl or sz>1500000:break
+     r.close();tx=b''.join(ch).decode('utf-8','ignore');low=tx[:4000].lower()
+     if not(r.status_code==200 and len(tx)>500 and'checkpoint'not in low and'just a moment'not in low and('eval(function'in tx if pl else('/archives/'in tx or'post-card'in tx or'm3u8'in tx))):raise ValueError
+     with C._L:C._G=host;C._B.pop(host,None);C._BC.pop(host,None);C._C[ck]=(T(),tx)
+     s.host=host;return tx
+    except E:s._fail(host)
+  finally:C._PS.release()
   return hit[1]if hit else''
  @staticmethod
  def _clean(t):return U(re.sub(r'<[^>]+>','',t or'')).strip()
@@ -203,12 +215,17 @@ class Spider(Spider):
   if single:lines.append(single)
   return lines,ad
  def _play(s,page,vid):
+  C=type(s)
+  with C._L:hit=C._PC.get(vid)
+  if hit and T()-hit[0]<1800:return hit[1]
   cfgs=[]
   for c in F(r"(?:data-config|config)='(\{.*?\})'",page or'',re.S):
    try:cfgs.append(json.loads(U(c)))
    except E:pass
   lines,ad=s._cfg(cfgs)
-  if lines:return lines
+  if lines:
+   with C._L:C._PC[vid]=(T(),lines)
+   return lines
   try:
    box=S(r'player-box-([0-9a-f]+)',page or'');hexes=F(r'\b[0-9a-f]{200,}\b',page or'')
    if box and hexes:
@@ -219,12 +236,16 @@ class Spider(Spider):
      try:cfgs.append(json.loads(base64.b64decode(tok).decode('utf-8','ignore')))
      except E:continue
     lines,ad=s._cfg(cfgs)
-    if lines:return lines
+    if lines:
+     with C._L:C._PC[vid]=(T(),lines)
+     return lines
     urls=[];seen=set()
     for u in F(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*',un.replace('\\/','/')):
      h=set(F(r'/videos5/([0-9a-f]{32})/',u))
      if u not in seen and not(h&ad):seen.add(u);urls.append(u)
-    if urls:return[urls]
+    if urls:
+     with C._L:C._PC[vid]=(T(),[urls])
+     return[urls]
   except E:pass
   return[]
 
@@ -235,29 +256,6 @@ class Spider(Spider):
    if m.group(1)!=vid and all(x[0]!=m.group(1) for x in ids) and '点击查看完整版'not in t and not s._blocked(t):ids.append((m.group(1),re.sub(r'[$#]','',t)[:30]))
    if len(ids)>=12:break
   return ids
- def _linked(s,page,vid):
-  from concurrent.futures import ThreadPoolExecutor as TP
-  def one(x):
-   v,t=x
-   try:
-    h=type(s)._G or s.hosts[0];r=s.session.get(h+'/archives/%s%s'%(v,s.DS),headers=dict(s.headers,Referer=h+'/'),timeout=(1,3),verify=False,stream=True);ch=[];sz=0
-    for c in r.iter_content(16384):
-     ch.append(c);sz+=len(c);tx=b''.join(ch);i=tx.find(b"config='")
-     if(i>=0 and sz>i+15000)or sz>320000:break
-    r.close();tx=b''.join(ch).decode('utf-8','ignore');ln=s._play(tx,v)
-    return(t or'播放',ln[0][0])if ln and ln[0]else(v,tx)
-   except E:return None
-  eps=[];arts=[]
-  with TP(10)as ex:
-   for x in ex.map(one,s._ids(page,vid)):
-    if x:(eps if x[1].startswith('http')else arts).append(x)
-  if len(eps)<3 and arts:
-   ids2=[]
-   for v,tx in arts:
-    for x in s._ids(tx,v):
-     if x[0]!=vid and all(y[0]!=x[0]for y in ids2):ids2.append(x)
-   with TP(10)as ex:eps+=[x for x in ex.map(one,ids2[:12])if x and x[1].startswith('http')]
-  return eps[:12]
  def detailContent(s,ids):
   try:
    vid=ids[0]if isinstance(ids,(list,tuple))else ids;m=S(r'(\d+)',str(vid or''));vid=m.group(1)if m else str(vid or'')
@@ -268,7 +266,7 @@ class Spider(Spider):
    if not pic:
     pm=S(r'[xz]-(?:bg|image)-loader-url="([^"]+)"',page);pic=U(pm.group(1))if pm else''
    dm=S(r'property="og:description"\s+content="([^"]*)"',page);desc=s._clean(dm.group(1))if dm else''
-   lines=s._play(page,vid);eps=[] if lines else s._linked(page,vid)
+   lines=s._play(page,vid);eps=[]  #不再扇出抓关联文章:旧版失败后12路并发x2轮是详情17-21s且抢连接级联拉黑的主因
    return{'list':[{'vod_id':vid,'vod_name':title,'vod_pic':s._pic(pic),'type_name':s.NAME,'vod_year':'','vod_remarks':'','vod_content':desc,'vod_play_from':'$$$'.join('线路%d'%(i+1)for i in range(len(lines)))or('选集'if eps else''),'vod_play_url':'$$$'.join('#'.join('%s$%s'%('播放'if j==0 else'播放%d'%(j+1),u)for j,u in enumerate(l))for l in lines)or'#'.join('%s$%s'%(t or'第%d集'%(i+1),u)for i,(t,u)in enumerate(eps))}]}
   except E:return{'list':[]}
  def searchContent(s,key,quick=False,pg=1):
@@ -310,13 +308,26 @@ class Spider(Spider):
      u=re.sub(r'^(https?://)[^/]+',r'\g<1>'+h,url)
      if u not in cands:cands.append(u)
    if url.startswith('https://'):cands.append('http://'+url[8:])
+   C=type(s)
+   with C._L:hit=C._IC.get(url)
+   if hit:return[200,hit[0],hit[1]]
    import requests;get=s.session.get if s.session else requests.get
-   for cand in cands:
-    try:
-     r=get(cand,headers={'User-Agent':s.UA,'Referer':s.RF},timeout=(2,5),verify=False);c=r.content or b''
-     if c and not s._ct(c):c=s._dec(c)or b''
-     if c and s._ct(c):return[200,s._ct(c),c]
-    except E:continue
+   if not C._IS.acquire(timeout=10):return[404,'text/plain','']
+   try:
+    dl=T()+5
+    for cand in cands:
+     rem=dl-T()
+     if rem<.8:break
+     try:
+      r=get(cand,headers={'User-Agent':s.UA,'Referer':s.RF},timeout=(2,max(.8,min(3.,rem-.3))),verify=False);c=r.content or b''
+      if c and not s._ct(c):c=s._dec(c)or b''
+      if c and s._ct(c):
+       with C._L:
+        if len(C._IC)>80:C._IC.clear()
+        C._IC[url]=(s._ct(c),c)
+       return[200,s._ct(c),c]
+     except E:continue
+   finally:C._IS.release()
    return[404,'text/plain','']
   except E:return[404,'text/plain','']
  localProxy=proxy

@@ -1,4 +1,4 @@
-# xvideos_v10 cover-direct: thumbs-gcore direct+@Referer (was direct no-header); proxy kept fallback. v9 slim+prefetch-first6
+# xvideos_v11 fix(2026-12-22):删预取后台线程;两击才拉黑45s不清好域名;好域名永远第一+原地重试一次;connect>=2s;页面/封面分Session池+封面3并发限流+缓存;封面proxyUrl({'type':'img','url':pic})优先(@Referer兜底);homeContent硬编码秒回;播放parse0无探测。
 import base64
 import html
 import json
@@ -15,9 +15,10 @@ class Spider(Spider):
  _BAD={}
  _SESSION=None
  _LOCK=threading.Lock()
- _PREFETCHED=False
- _LAST_USER=0.0
- _BUSY=0
+ _FAIL={}
+ _IMG_SESSION=None
+ _IMG_SEM=threading.BoundedSemaphore(3)
+ _IMG_CACHE={}
  HOSTS=('https://www.xvideos-india.com','https://www.xv-ru.com','https://www.xvideos-ar.com','https://www.xvideos.com')
  CLASSES=[('new','最新'),('best','最佳'),('Asian_Woman-32','亚洲'),('Amateur-65','素人'),('Milf-19','熟女'),('Big_Tits-23','巨乳'),('Lesbian-26','女同'),('Anal-12','肛交'),('Blowjob-15','口交'),('Creampie-40','中出'),('Cumshot-18','颜射'),('Latina-16','拉丁'),('Black_Woman-30','黑人'),('Indian-89','印度'),('Arab-159','阿拉伯'),('ASMR-229','ASMR'),('AI-239','AI'),('Mature-38','成熟'),('Stockings-28','丝袜'),('Lingerie-83','内衣')]
  CLASSES+=[tuple(x.split(':',1))for x in 'Solo_and_Masturbation-33:自慰|Interracial-27:跨种族|Brunette-25:褐发|Cuckold-237:出轨|Cam_Porn-58:直播|Ass-14:美臀|Gangbang-69:群交|Blonde-20:金发|Oiled-22:涂油|Squirting-56:潮吹|Femdom-235:调教|Big_Cock-34:巨屌|Big_Ass-24:巨臀|Bi_Sexual-62:双性|Redhead-31:红发|bbw-51:胖女|Gapes-167:裂开|Fisting-165:拳交'.split('|')]
@@ -49,23 +50,14 @@ class Spider(Spider):
    with type(self)._LOCK:
     if type(self)._SESSION is None:
      type(self)._SESSION=requests.Session()
+    if type(self)._IMG_SESSION is None:
+     type(self)._IMG_SESSION=requests.Session()
    self.session=type(self)._SESSION
+   self.img_session=type(self)._IMG_SESSION
   except Exception:
    self.session=None
+   self.img_session=None
  def _fetch(self,path,user=True,referer_path=None):
-  cls=type(self)
-  if user:
-   with cls._LOCK:
-    cls._BUSY+=1
-    cls._LAST_USER=time.time()
-   try:
-    return self._fetch_inner(path,user,referer_path)
-   finally:
-    with cls._LOCK:
-     cls._BUSY=max(0,cls._BUSY-1)
-     cls._LAST_USER=time.time()
-  return self._fetch_inner(path,user,referer_path)
- def _fetch_inner(self,path,user=True,referer_path=None):
   cls=type(self)
   if self.session is None:
    return ''
@@ -77,20 +69,18 @@ class Spider(Spider):
    hit=cls._CACHE.get(path)
   if hit and time.time()-hit[0]<1800:
    return hit[1]
-  hosts=list(self.hosts)
-  if cls._GOOD in hosts:
-   hosts.remove(cls._GOOD)
-   hosts.insert(0,cls._GOOD)
+  good=cls._GOOD if cls._GOOD in self.hosts else ''
   now=time.time()
-  hosts.sort(key=lambda h:1 if cls._BAD.get(h,0)>now else 0)
-  deadline=time.time()+(8 if user else 3.5)
-  read_cap=2.2 if user else 1.5
-  for host in hosts[:8]:
+  rest=[h for h in self.hosts if h!=good]
+  rest.sort(key=lambda h:1 if cls._BAD.get(h,0)>now else 0)
+  attempts=(([good,good] if good else [])+rest)[:5]
+  deadline=time.time()+10
+  for host in attempts:
    remain=deadline-time.time()
-   if remain<1.0:
+   if remain<2.5:
     break
    try:
-    r=self.session.get(host+path,headers=dict(self.headers,Referer=host+(referer_path or '/'),Origin=host),timeout=(1.0,max(0.8,min(read_cap,remain-0.5))),verify=False)
+    r=self.session.get(host+path,headers=dict(self.headers,Referer=host+(referer_path or '/'),Origin=host),timeout=(2.0,max(1.0,min(3.0,remain-2.0))),verify=False)
     r.encoding='utf-8'
     text=r.text or ''
     low=text[:4000].lower()
@@ -98,20 +88,21 @@ class Spider(Spider):
      with cls._LOCK:
       cls._GOOD=host
       cls._BAD.pop(host,None)
+      cls._FAIL.pop(host,None)
       cls._CACHE[path]=(time.time(),text)
      self.host=host
      self.REFERER=host+'/'
      return text
-    with cls._LOCK:
-     cls._BAD[host]=time.time()+60
-     if cls._GOOD==host:
-      cls._GOOD=''
+    self._note_fail(host)
    except Exception:
-    with cls._LOCK:
-     cls._BAD[host]=time.time()+60
-     if cls._GOOD==host:
-      cls._GOOD=''
+    self._note_fail(host)
   return hit[1]if hit else ''
+ def _note_fail(self,host):
+  cls=type(self)
+  with cls._LOCK:
+   cls._FAIL[host]=cls._FAIL.get(host,0)+1
+   if cls._FAIL[host]>=2:
+    cls._BAD[host]=time.time()+45
  def _blocked(self,title):
   low=(title or '').lower()
   return any(w.lower()in low for w in self.BLOCK)
@@ -126,35 +117,7 @@ class Spider(Spider):
   except Exception:
    return 1
  def homeContent(self,filter=False):
-  self._start_prefetch()
   return{'class':[{'type_id':c,'type_name':n}for c,n in self.CLASSES],'filters':{},'list':[]}
- def _start_prefetch(self):
-  cls=type(self)
-  with cls._LOCK:
-   if cls._PREFETCHED or self.session is None:
-    return
-   cls._PREFETCHED=True
-   if not cls._LAST_USER:
-    cls._LAST_USER=time.time()
-  def run():
-   fails=0;end=time.time()+25
-   for tid,_name in self.CLASSES[:6]:
-    if fails>=3 or time.time()>end:
-     break
-    path=self._cat_path(tid,1)
-    with cls._LOCK:
-     hit=cls._CACHE.get(path)
-    if hit and time.time()-hit[0]<1800:
-     continue
-    while(cls._BUSY>0 or time.time()-cls._LAST_USER<2.0)and time.time()<end:
-     time.sleep(0.2)
-    text=self._fetch(path,user=False)
-    fails=fails+1 if not text else 0
-    time.sleep(0.15)
-  try:
-   threading.Thread(target=run,daemon=True).start()
-  except Exception:
-   pass
  def categoryContent(self,tid,pg=1,filter=False,extend=None):
   pg=self._pg(pg)
   tid=str(tid or self.CLASSES[0][0])
@@ -184,23 +147,42 @@ class Spider(Spider):
    if param.get('type')!='img' or not url:
     return[404,'text/plain','',{}]
    import requests
-   getter=self.session.get if self.session else requests.get
+   cls=type(self)
+   with cls._LOCK:
+    cached=cls._IMG_CACHE.get(url)
+   if cached:
+    return[200,cached[0],cached[1],{}]
+   sess=getattr(self,'img_session',None) or self.session
+   getter=sess.get if sess else requests.get
+   if not cls._IMG_SEM.acquire(timeout=6):
+    return[404,'text/plain','',{}]
+   try:
+    return self._proxy_fetch(getter,url)
+   finally:
+    cls._IMG_SEM.release()
+  except Exception:
+   return[404,'text/plain','',{}]
+ def _img_store(self,url,ct,c):
+  cls=type(self)
+  with cls._LOCK:
+   if len(cls._IMG_CACHE)>200:
+    cls._IMG_CACHE.clear()
+   cls._IMG_CACHE[url]=(ct,c)
+ def _proxy_fetch(self,getter,url):
    for cand in self._pic_candidates(url):
     try:
      r=getter(cand,headers={'User-Agent':self.UA,'Referer':self.REFERER,'Accept':'image/*,*/*;q=0.8'},timeout=(2,5),verify=False)
      c=r.content or b''
      if c[:3]==b'\xff\xd8\xff':
-      return[200,'image/jpeg',c,{}]
+      self._img_store(url,'image/jpeg',c);return[200,'image/jpeg',c,{}]
      if c[:8]==b'\x89PNG\r\n\x1a\n':
-      return[200,'image/png',c,{}]
+      self._img_store(url,'image/png',c);return[200,'image/png',c,{}]
      if c[:4]==b'GIF8':
-      return[200,'image/gif',c,{}]
+      self._img_store(url,'image/gif',c);return[200,'image/gif',c,{}]
      if c[:4]==b'RIFF' and c[8:12]==b'WEBP':
-      return[200,'image/webp',c,{}]
+      self._img_store(url,'image/webp',c);return[200,'image/webp',c,{}]
     except Exception:
      continue
-   return[404,'text/plain','',{}]
-  except Exception:
    return[404,'text/plain','',{}]
  localProxy=proxy
  def isVideoFormat(self,url):
@@ -221,15 +203,13 @@ class Spider(Spider):
   pic=html.unescape((pic or '').strip())
   if pic.startswith('//'):
    pic='https:'+pic
-  if not pic.startswith('http')or 'do=py'in pic or '@Referer='in pic:
+  if not pic.startswith('http')or 'do=py'in pic:
    return pic
-  pic=pic.replace('thumb-cdn77.xvideos-cdn.com','thumbs-gcore.xvideos-cdn.com')
-  if '@'in pic.split('://',1)[1]:
-   try:
-    return self.proxyUrl({'type':'img','url':pic})
-   except Exception:
-    return pic
-  return pic.replace(' ','%20')+'@Referer='+self.REFERER
+  pic=pic.split('@Referer=')[0].replace('thumb-cdn77.xvideos-cdn.com','thumbs-gcore.xvideos-cdn.com').replace(' ','%20')
+  try:
+   return self.proxyUrl({'type':'img','url':pic})
+  except Exception:
+   return pic+'@Referer='+self.REFERER
  def _pic_candidates(self,url):
   cands=[url.split('@Referer=')[0].replace('thumb-cdn77.xvideos-cdn.com','thumbs-gcore.xvideos-cdn.com')]
   if 'thumbs-gcore' in cands[0]:
@@ -271,7 +251,6 @@ class Spider(Spider):
   return items
  def homeVideoContent(self):
   items=self._parse_list(self._fetch('/'))
-  self._start_prefetch()
   return{'list':items}
  def detailContent(self,ids):
   href=str(ids[0]if isinstance(ids,(list,tuple))else ids)

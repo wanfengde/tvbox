@@ -1,4 +1,4 @@
-# v5 cover-direct: pix-*.phncdn.com direct+@Referer (was proxy-only); proxy kept fallback. v4(分类补全:categories页c类补齐,逻辑同v3) v3(2026-12-21封面审计): proxy单候选超时(2,3)无兜底,改候选[https原图,
+# pornhub_v5 fix(2026-12-22):两击才拉黑45s不清好域名;好域名永远第一+原地重试一次;connect>=2s;页面/封面分Session池+封面3并发限流+缓存;封面proxyUrl({'type':'img','url':pic})优先(@Referer兜底);详情封面og:image多写法+twitter:image+poster+列表缓存兜底;homeContent硬编码秒回;播放parse0无探测。(原v5封面直连说明作废)
 # http原图(实测同哈希真图;去签名查询串470不可用,图床互换403/410不可用,
 # weserv对phncdn政策拦截400)],单候选超时(2,5)。
 # v2(2026-12-20主动排查): 类级共享Session+缓存30分钟+坏域名熔断60秒+总封顶6秒
@@ -14,6 +14,7 @@ import html
 import json
 import re
 import sys
+import threading
 import time
 from urllib.parse import quote, urlparse
 
@@ -26,7 +27,12 @@ class Spider(Spider):
     _GOOD_HOST = ''
     _BAD = {}
     _SESSION = None
-    _LOCK = __import__('threading').Lock()
+    _LOCK = threading.Lock()
+    _FAIL = {}
+    _PIC_CACHE = {}
+    _IMG_SESSION = None
+    _IMG_SEM = threading.BoundedSemaphore(3)
+    _IMG_CACHE = {}
 
     def getName(self):
         return 'Pornhub'
@@ -87,48 +93,66 @@ class Spider(Spider):
             with type(self)._LOCK:
                 if type(self)._SESSION is None:
                     type(self)._SESSION = requests.Session()
+                if type(self)._IMG_SESSION is None:
+                    type(self)._IMG_SESSION = requests.Session()
             self.session = type(self)._SESSION
-            self.session.headers.update(self.headers)
+            self.img_session = type(self)._IMG_SESSION
         except Exception:
             self.session = None
+            self.img_session = None
 
     def _fetch(self, path):
+        cls = type(self)
         if self.session is None:
             return ''
-        cached = type(self)._PAGE_CACHE.get(path)
+        with cls._LOCK:
+            cached = cls._PAGE_CACHE.get(path)
         if cached and time.time() - cached[0] < 1800:
             return cached[1]
-        hosts = list(self.hosts)
-        if self._good in hosts:
-            hosts.remove(self._good)
-            hosts.insert(0, self._good)
-        hosts = [h for h in hosts if time.time() - type(self)._BAD.get(h, 0) > 60] or hosts[:1]
-        deadline = time.time() + 6
-        for host in hosts[:3]:
+        # 好域名永远第一+原地重试一次,不因拉黑降级/清记忆;其余拉黑期内排最后。
+        # 两击(连败2次)才拉黑45s。connect>=2s防国内TCP+TLS误杀。
+        good = cls._GOOD_HOST if cls._GOOD_HOST in self.hosts else ''
+        now = time.time()
+        rest = [h for h in self.hosts if h != good]
+        rest.sort(key=lambda h: 1 if cls._BAD.get(h, 0) > now else 0)
+        attempts = (([good, good] if good else []) + rest)[:5]
+        deadline = time.time() + 10
+        for host in attempts:
             left = deadline - time.time()
-            if left < 1:
+            if left < 2.5:
                 break
             try:
                 r = self.session.get(
                     host + path,
                     headers=dict(self.headers, Referer=host + '/'),
-                    timeout=(2, max(1, min(3.5, left - 1))), verify=False)
+                    timeout=(2.0, max(1.0, min(3.0, left - 2.0))),
+                    verify=False)
                 r.encoding = 'utf-8'
-                # 内容校验: 须含视频卡/播放数据, 防验证页误判成功
                 if r.status_code == 200 and (
                         'data-video-vkey' in r.text
                         or 'mediaDefinitions' in r.text):
+                    with cls._LOCK:
+                        cls._GOOD_HOST = host
+                        cls._BAD.pop(host, None)
+                        cls._FAIL.pop(host, None)
+                        cls._PAGE_CACHE[path] = (time.time(), r.text)
                     self._good = host
-                    type(self)._GOOD_HOST = host
                     self.host = host
                     self.REFERER = host + '/'
-                    type(self)._PAGE_CACHE[path] = (time.time(), r.text)
                     return r.text
-                type(self)._BAD[host] = time.time()
+                self._note_fail(host)
             except Exception:
-                type(self)._BAD[host] = time.time()
+                self._note_fail(host)
                 continue
         return cached[1] if cached else ''
+
+    def _note_fail(self, host):
+        cls = type(self)
+        with cls._LOCK:
+            cls._FAIL[host] = cls._FAIL.get(host, 0) + 1
+            if cls._FAIL[host] >= 2:
+                cls._BAD[host] = time.time() + 45
+            # 不清 _GOOD_HOST
 
     def _blocked(self, title):
         low = (title or '').lower()
@@ -138,14 +162,13 @@ class Spider(Spider):
         pic = html.unescape((pic or '').strip())
         if pic.startswith('//'):
             pic = 'https:' + pic
-        if not pic.startswith('http') or 'do=py' in pic or '@Referer=' in pic:
+        if not pic.startswith('http') or 'do=py' in pic:
             return pic
-        if '@' in pic.split('://', 1)[1]:
-            try:
-                return self.proxyUrl({'type': 'img', 'url': pic})
-            except Exception:
-                return pic
-        return pic.replace(' ', '%20') + '@Referer=' + self.REFERER
+        pic = pic.split('@Referer=')[0].replace(' ', '%20')
+        try:
+            return self.proxyUrl({'type': 'img', 'url': pic})
+        except Exception:
+            return pic + '@Referer=' + self.REFERER
 
     def _cards(self, page):
         items, seen = [], set()
@@ -165,8 +188,13 @@ class Spider(Spider):
                 pic, title = im.group(1), html.unescape(im.group(2)).strip()
             if not title or self._blocked(title):
                 continue
+            if not pic:
+                dm = re.search(r'data-(?:src|thumb|thumb_url)="([^"]+)"', body)
+                pic = dm.group(1) if dm else ''
             dur = re.search(r'<span class="time">([^<]+)</span>', body)
             seen.add(vkey)
+            if pic:
+                type(self)._PIC_CACHE[vkey] = html.unescape(pic)
             items.append({
                 'vod_id': vkey,
                 'vod_name': title[:80],
@@ -180,7 +208,7 @@ class Spider(Spider):
     def _list(self, path, pg):
         items = self._cards(self._fetch(path))
         return {'page': pg, 'pagecount': pg + 1 if items else pg,
-                'limit': len(items), 'total': len(items), 'list': items}
+                'limit': 24, 'total': len(items), 'list': items}
 
     @staticmethod
     def _pg(pg):
@@ -218,6 +246,29 @@ class Spider(Spider):
         path = '/video/search?search=%s&page=%d' % (quote(str(key)), pg)
         return self._list(path, pg)
 
+    def _detail_pic(self, page, vkey):
+        page = page or ''
+        pats = (
+            r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\']',
+            r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']twitter:image["\']',
+            r'poster=["\']([^"\']+)["\']',
+            r'"poster"\s*:\s*"([^"]+)"',
+            r'"thumb"\s*:\s*"([^"]+)"',
+            r'<img[^>]+class="[^"]*videoThumb[^"]*"[^>]+src="([^"]+)"',
+            r'(https?://pix-[^"\'\\ ]+\.phncdn\.com/[^"\'\\ ]+?\.jpg[^"\'\\ ]*)',
+        )
+        for pat in pats:
+            m = re.search(pat, page, re.I)
+            if m:
+                url = html.unescape(m.group(1)).replace('\\/', '/')
+                if url.startswith('//'):
+                    url = 'https:' + url
+                if url.startswith('http'):
+                    return url
+        return type(self)._PIC_CACHE.get(vkey, '')
+
     def detailContent(self, ids):
         vkey = ids[0] if isinstance(ids, (list, tuple)) else ids
         vkey = str(vkey or '')
@@ -247,11 +298,11 @@ class Spider(Spider):
         title = re.sub(r'\s*[-|].*Pornhub.*$', '', title, flags=re.I).strip()
         if self._blocked(title):
             return {'list': []}
-        pm = re.search(r'og:image" content="([^"]+)"', page)
+        pic = self._detail_pic(page, vkey)
         vod = {
             'vod_id': vkey,
             'vod_name': title[:100],
-            'vod_pic': self._pic(pm.group(1) if pm else ''),
+            'vod_pic': self._pic(pic),
             'vod_play_from': '$$$'.join(l for l, _ in plays) or 'Pornhub',
             'vod_play_url': '$$$'.join('播放$' + u for _, u in plays),
         }
@@ -275,10 +326,34 @@ class Spider(Spider):
             if param.get('type') != 'img' or not url:
                 return [404, 'text/plain', '', {}]
             import requests
-            getter = self.session.get if self.session else requests.get
+            cls = type(self)
+            with cls._LOCK:
+                cached = cls._IMG_CACHE.get(url)
+            if cached:
+                return [200, cached[0], cached[1], {}]
+            sess = getattr(self, 'img_session', None) or self.session
+            getter = sess.get if sess else requests.get
             cands = [url]
             if url.startswith('https://'):
                 cands.append('http://' + url[8:])
+            if not cls._IMG_SEM.acquire(timeout=6):
+                return [404, 'text/plain', '', {}]
+            try:
+                return self._proxy_fetch(getter, cands, url)
+            finally:
+                cls._IMG_SEM.release()
+        except Exception:
+            return [404, 'text/plain', '', {}]
+
+    def _img_store(self, url, ct, c):
+        cls = type(self)
+        with cls._LOCK:
+            if len(cls._IMG_CACHE) > 200:
+                cls._IMG_CACHE.clear()
+            cls._IMG_CACHE[url] = (ct, c)
+
+    def _proxy_fetch(self, getter, cands, url):
+        try:
             for cand in cands:
                 try:
                     r = getter(cand, headers={
@@ -295,6 +370,7 @@ class Spider(Spider):
                         ct = 'image/webp'
                     else:
                         continue
+                    self._img_store(url, ct, c)
                     return [200, ct, c, {}]
                 except Exception:
                     continue

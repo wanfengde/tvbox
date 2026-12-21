@@ -1034,7 +1034,7 @@ class Spider(Spider):
             return {"list": videos}
         return {"list": [self._diag_card("首页推荐")]}
 
-    def categoryContent(self, tid, pg, filter, extend):
+    def categoryContent(self, tid, pg=1, filter=False, extend=None):
         try:
             pg = max(int(pg), 1)
         except Exception:
@@ -1052,7 +1052,7 @@ class Spider(Spider):
         return self._list_result(page, videos, pg,
                                  context="分类 %s 第%d页" % (tid, pg))
 
-    def searchContent(self, key, quick, pg="1"):
+    def searchContent(self, key, quick=False, pg='1'):
         try:
             pg = max(int(pg), 1)
         except Exception:
@@ -1211,13 +1211,13 @@ class Spider(Spider):
             "vod_play_url": play_url,
         }
 
-    def detailContent(self, ids):
+    def detailContent(self, ids=None):
         if isinstance(ids, str):
             ids = [ids]
         return {"list": [self._detail_one(str(i)) for i in (ids or [])
                          if str(i)]}
 
-    def playerContent(self, flag, id, vipFlags):
+    def playerContent(self, flag, id, vipFlags=None):
         # 不再探测 m3u8：直链已由详情的播放接口带鉴权下发，
         # 此前实拉验证 #EXTM3U（失败重试两次）纯加播放延迟
         # （本机实测 1.73s，国内更久），直接 parse:0 交播放器

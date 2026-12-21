@@ -251,7 +251,7 @@ class Spider(Spider):
         pic = html.unescape(pm.group(1)) if pm else ''
         return title, pic, url
 
-    def detailContent(self, ids):
+    def detailContent(self, ids=None):
         vid = str(ids[0] if isinstance(ids, (list, tuple)) else ids)
         title, pic, url = self._detail(vid)
         # 直链直接进播放ID，playerContent 秒出、不再回抓详情页/探测
@@ -318,5 +318,9 @@ class Spider(Spider):
     def manualVideoCheck(self):
         return False
 
+    def getDependence(self):
+        return []
+    def action(self, *args):
+        return None
     def destroy(self):
         pass

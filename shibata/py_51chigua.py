@@ -139,6 +139,10 @@ class Spider(Spider):
     def manualVideoCheck(self):
         return False
 
+    def getDependence(self):
+        return []
+    def action(self, *args):
+        return None
     def destroy(self):
         return None
 
@@ -671,7 +675,7 @@ class Spider(Spider):
             return {'list': [self._diag_item()]}
         return {'list': items[:40]}
 
-    def categoryContent(self, tid, pg, filter, extend):
+    def categoryContent(self, tid, pg=1, filter=False, extend=None):
         pg = int(pg or 1)
         page = self._fetch('/category/%s/' % tid if pg == 1
                            else '/category/%s/%s/' % (tid, pg))
@@ -723,7 +727,7 @@ class Spider(Spider):
                     add(m.group(1))
         return urls
 
-    def detailContent(self, ids):
+    def detailContent(self, ids=None):
         if isinstance(ids, (list, tuple)):
             vid = str(ids[0]) if ids else ''
         else:
@@ -772,7 +776,7 @@ class Spider(Spider):
         }
         return {'list': [vod]}
 
-    def searchContent(self, key, quick, pg='1'):
+    def searchContent(self, key, quick=False, pg='1'):
         pg = int(pg or 1)
         page = self._fetch('/search/%s/%s/' % (quote(str(key)), pg))
         items = self._parse_list(page)
@@ -789,7 +793,7 @@ class Spider(Spider):
             'total': pagecount * (len(items) or 12),
         }
 
-    def playerContent(self, flag, id, vipFlags):
+    def playerContent(self, flag, id, vipFlags=None):
         play_id = str(id)
         if self._is_media(play_id):
             return self._play_result(play_id)

@@ -538,7 +538,7 @@ class Spider(Spider):
             videos = []
         return {"list": videos[:30] or [self._diag_card("首页")]}
 
-    def categoryContent(self, tid, pg, filter, extend):
+    def categoryContent(self, tid, pg=1, filter=False, extend=None):
         args = (tid, pg, filter, extend)
         tid = args[0] if len(args) > 0 else "new"
         pg = args[1] if len(args) > 1 else 1
@@ -548,7 +548,7 @@ class Spider(Spider):
             pg = 1
         return self._list_result(self._category_url(str(tid), pg), pg)
 
-    def searchContent(self, key, quick, pg='1'):
+    def searchContent(self, key, quick=False, pg='1'):
         args = (key, quick, pg)
         # 兼容 (key, quick, pg) 与 (key, pg) 两种签名
         key = str(args[0]) if args else ""
@@ -568,7 +568,7 @@ class Spider(Spider):
         )
         return self._list_result(url, pg)
 
-    def detailContent(self, ids):
+    def detailContent(self, ids=None):
         args = (ids,)
         ids = args[0] if args else []
         if isinstance(ids, str):
@@ -654,7 +654,7 @@ class Spider(Spider):
         }
         return {"list": [vod]}
 
-    def playerContent(self, flag, id, vipFlags):
+    def playerContent(self, flag, id, vipFlags=None):
         args = (flag, id, vipFlags)
         # detail 里已经给出 setVideoHLS/UrlHigh 真直链，直接返回，
         # 不再探活（探活实测多花 0.7~2.5 秒，是点播慢的主因之一）

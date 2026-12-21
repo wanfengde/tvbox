@@ -848,7 +848,7 @@ class Spider(Spider):
         }
 
     # ---------- TVBox 接口 ----------
-    def homeContent(self, filter):
+    def homeContent(self, filter=False):
         # filter 未用：无筛选配置，秒回分类+空列表，推荐走 homeVideoContent；
         # 不预取：旧版后台预取 13 分类抢带宽并拉黑可用镜像，分类反而打不开
         return {'class': [{'type_id': t, 'type_name': n} for t, n in _CATEGORIES], 'filters': {}, 'list': []}
@@ -864,7 +864,7 @@ class Spider(Spider):
             return {"list": [self._diag_card()]}
         return {"list": videos}
 
-    def categoryContent(self, tid, pg, filter, extend):
+    def categoryContent(self, tid, pg=1, filter=False, extend=None):
         # filter/extend 未用：本站分类无筛选维度
         try:
             pg = max(int(pg), 1)
@@ -879,7 +879,7 @@ class Spider(Spider):
             return self._list_result([self._diag_card()], pg, page)
         return self._list_result(videos, pg, page)
 
-    def searchContent(self, key, quick, pg='1'):
+    def searchContent(self, key, quick=False, pg='1'):
         # quick 未用：快速搜索与普通搜索同接口
         try:
             pg = max(int(pg), 1)
@@ -969,7 +969,7 @@ class Spider(Spider):
                 return url, headers
         return "", {}
 
-    def detailContent(self, ids):
+    def detailContent(self, ids=None):
         if isinstance(ids, str):
             ids = [ids]
         return {"list": [self._detail_one(str(i)) for i in (ids or [])]}
@@ -1049,7 +1049,7 @@ class Spider(Spider):
             "vod_play_url": play_url,
         }
 
-    def playerContent(self, flag, id, vipFlags):
+    def playerContent(self, flag, id, vipFlags=None):
         play_id = str(id or "")
         if ".m3u8" in play_id or ".mp4" in play_id:
             # 去探测：直链来自播放接口，不再实拉 m3u8 验证（实测多花

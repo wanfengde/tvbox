@@ -1,4 +1,4 @@
-# xxoo_v12:封面直连原图+@Referer(实测无Referer亦真图),proxy/localProxy只兜底(壳Runner只分发localProxy)。
+# xxoo_v13 fix(2026-12-22):删预取后台线程;两击才拉黑45s不清好域名;好域名永远第一+原地重试一次;connect>=2s;页面/封面分Session池+封面3并发限流+缓存;封面proxyUrl({'type':'img','url':pic})优先(@Referer兜底);homeContent硬编码秒回;播放parse0无探测。
 import base64
 import html
 import json
@@ -17,8 +17,10 @@ class Spider(Spider):
  _BAD={}
  _SESSION=None
  _LOCK=threading.Lock()
- _PREFETCHED=False
- _LAST_USER=0.0
+ _FAIL={}
+ _IMG_SESSION=None
+ _IMG_SEM=threading.BoundedSemaphore(3)
+ _IMG_CACHE={}
  HOSTS=('https://hexi-bqal-xleq.xxxooav-108.com','https://www.xxxooav.com','https://xxxooav.com','https://www.xxxooav-108.com','http://hexi-bqal-xleq.xxxooav-108.com')
  CLASSES=[('17','国产精品'),('18','国产剧情'),('47','国产视频'),('48','国产自拍'),('38','麻豆合集'),('247','AI短剧'),('1','日本有码'),('5','日本无码'),('13','中文字幕'),('70','人妻熟女'),('74','国产OL'),('7','日本巨乳'),('36','丝袜美腿'),('16','日本素人'),]
  CLASSES+=[tuple(x.split(':',1))for x in '163:国产视频(163)|236:主播大秀|231:抖阴视频|239:鲸鱼传媒|96:相澤南|227:综合传媒|111:天美传媒|112:果冻传媒|114:精东影业|128:糖心VLOG|130:星空传媒|168:MIDE|67:空姐模特|75:国产名人|58:日本口爆|9:制服诱惑|10:人妻熟女(10)|11:日本调教|12:日本出轨|32:巨乳无码|35:制服无码|89:波多野结衣|87:三上悠亚|88:高桥圣子|90:葵司|93:桃乃木香奈|103:松本一香|205:篠田優|215:川上奈奈美|225:综合番号|142:200GANA|146:259LUXU|143:300MIUM|149:300MAAN|190:MIAA|191:SSIS|186:STARS|68:国产颜射|72:国产自慰|73:国产野合车震|2:国产传媒'.split('|')]
@@ -47,9 +49,13 @@ class Spider(Spider):
    with type(self)._LOCK:
     if type(self)._SESSION is None:
      type(self)._SESSION=requests.Session()
+    if type(self)._IMG_SESSION is None:
+     type(self)._IMG_SESSION=requests.Session()
    self.session=type(self)._SESSION
+   self.img_session=type(self)._IMG_SESSION
   except Exception:
    self.session=None
+   self.img_session=None
  def _shell_get(self,key):
   try:
    v=self.getCache(key)
@@ -65,53 +71,52 @@ class Spider(Spider):
    pass
  def _get(self,path,user=True):
   cls=type(self)
-  if user:
-   cls._LAST_USER=time.time()
   if self.session is None:
    return ''
   with cls._LOCK:
    hit=cls._CACHE.get(path)
   if hit and time.time()-hit[0]<1800:
    return hit[1]
-  hosts=list(self.hosts)
-  good=cls._GOOD
-  if good in hosts:
-   hosts.remove(good)
-   hosts.insert(0,good)
+  # 好域名永远第一(即使在拉黑期内也不降级不清记忆),失败原地重试一次再换镜像;
+  # 其余镜像拉黑期内排最后。两击(连败2次)才拉黑45s。
+  good=cls._GOOD if cls._GOOD in self.hosts else ''
   now=time.time()
-  hosts.sort(key=lambda h:1 if cls._BAD.get(h,0)>now else 0)
-  deadline=time.time()+(8 if user else 3.5)
-  read_cap=2.5 if user else 1.5
-  for host in hosts[:8]:
+  rest=[h for h in self.hosts if h!=good]
+  rest.sort(key=lambda h:1 if cls._BAD.get(h,0)>now else 0)
+  attempts=(([good,good] if good else [])+rest)[:5]
+  deadline=time.time()+10
+  for host in attempts:
    remain=deadline-time.time()
-   if remain<1.0:
+   if remain<2.5:
     break
    try:
-    r=self.session.get(host+path,headers=dict(self.headers,Referer=host+'/'),timeout=(1.0,max(0.8,min(read_cap,remain-0.5))),verify=False)
+    r=self.session.get(host+path,headers=dict(self.headers,Referer=host+'/'),timeout=(2.0,max(1.0,min(3.0,remain-2.0))),verify=False)
     text=r.text or ''
     if r.status_code==200 and len(text)>3000 and('/voddetail/' in text or 'og:image' in text or 'player_aaaa' in text):
      with cls._LOCK:
       cls._GOOD=host
       cls._BAD.pop(host,None)
+      cls._FAIL.pop(host,None)
       cls._CACHE[path]=(time.time(),text)
      self.host=host
      self.REFERER=host+'/'
-     if user and len(text)<200000:
+     if len(text)<200000:
       self._shell_set('xxoo:'+path,text)
      return text
-    with cls._LOCK:
-     cls._BAD[host]=time.time()+60
-     if cls._GOOD==host:
-      cls._GOOD=''
+    self._note_fail(host)
    except Exception:
-    with cls._LOCK:
-     cls._BAD[host]=time.time()+60
-     if cls._GOOD==host:
-      cls._GOOD=''
+    self._note_fail(host)
     continue
   if hit:
    return hit[1]
   return self._shell_get('xxoo:'+path)
+ def _note_fail(self,host):
+  cls=type(self)
+  with cls._LOCK:
+   cls._FAIL[host]=cls._FAIL.get(host,0)+1
+   if cls._FAIL[host]>=2:
+    cls._BAD[host]=time.time()+45
+   # 不清 _GOOD:好域名记忆保留,下次仍第一重试
  def _blocked(self,title):
   return any(w in(title or '')for w in BLOCK_WORDS)
  @staticmethod
@@ -151,11 +156,13 @@ class Spider(Spider):
   pic=html.unescape((pic or '').strip())
   if pic.startswith('//'):
    pic='https:'+pic
-  if not pic.startswith('http'):
+  if not pic.startswith('http') or 'do=py' in pic:
    return pic
-  if '@Referer=' in pic:
-   return pic
-  return pic+'@Referer='+(getattr(self,'REFERER','') or self.HOSTS[0]+'/')
+  pic=pic.split('@Referer=')[0].replace(' ','%20')
+  try:
+   return self.proxyUrl({'type':'img','url':pic})
+  except Exception:
+   return pic+'@Referer='+(getattr(self,'REFERER','') or self.HOSTS[0]+'/')
  def _parse_list(self,page_html):
   items=[]
   seen=set()
@@ -186,37 +193,10 @@ class Spider(Spider):
   except Exception:
    return 1
  def homeContent(self,filter=False):
-  self._start_prefetch()
   return{'class':[{'type_id':c,'type_name':n}for c,n in self.CLASSES],'filters':{},'list':[]}
  def homeVideoContent(self):
   items=self._parse_list(self._get('/t/17/'))
-  self._start_prefetch()
   return{'list':items}
- def _start_prefetch(self):
-  cls=type(self)
-  with cls._LOCK:
-   if cls._PREFETCHED or self.session is None:
-    return
-   cls._PREFETCHED=True
-  def run():
-   fails=0;end=time.time()+25
-   for tid,_name in self.CLASSES[:6]:
-    if fails>=3 or time.time()>end:
-     break
-    path='/t/%s/'%tid
-    with cls._LOCK:
-     hit=cls._CACHE.get(path)
-    if hit and time.time()-hit[0]<1800:
-     continue
-    while time.time()-cls._LAST_USER<2.0 and time.time()<end:
-     time.sleep(0.2)
-    text=self._get(path,user=False)
-    fails=fails+1 if not text else 0
-    time.sleep(0.15)
-  try:
-   threading.Thread(target=run,daemon=True).start()
-  except Exception:
-   pass
  def categoryContent(self,tid,pg=1,filter=False,extend=None):
   pg=self._pg(pg)
   tid=str(tid or '')
@@ -257,10 +237,12 @@ class Spider(Spider):
     seen.add(line)
     lines.append(line)
   play_urls=[]
-  for idx,line in enumerate(lines[:4],1):
+  for idx,line in enumerate(lines[:3],1):
    url=self._extract_play_url(self._get(line))
    if url.startswith('http'):
     play_urls.append('线路%d$%s'%(idx,url))
+    if len(play_urls)>=2:
+     break
   if not play_urls:
    return{'list':[]}
   return{'list':[{'vod_id':vid,'vod_name':title[:100],'vod_pic':self._pic_url(pic),'vod_play_from':'XXOO','vod_play_url':'#'.join(play_urls)}]}
@@ -296,23 +278,41 @@ class Spider(Spider):
    if url.startswith('https://'):
     cands.append('http://'+url[8:])
    import requests
-   getter=self.session.get if self.session else requests.get
+   cls=type(self)
+   with cls._LOCK:
+    cached=cls._IMG_CACHE.get(url)
+   if cached:
+    return[200,cached[0],cached[1]]
+   getter=(getattr(self,'img_session',None) or self.session).get if (getattr(self,'img_session',None) or self.session) else requests.get
+   if not cls._IMG_SEM.acquire(timeout=6):
+    return[404,'text/plain','']
+   try:
+    return self._proxy_fetch(getter,cands,url)
+   finally:
+    cls._IMG_SEM.release()
+  except Exception:
+   return[404,'text/plain','']
+ def _img_store(self,url,ct,c):
+  cls=type(self)
+  with cls._LOCK:
+   if len(cls._IMG_CACHE)>200:
+    cls._IMG_CACHE.clear()
+   cls._IMG_CACHE[url]=(ct,c)
+ def _proxy_fetch(self,getter,cands,url):
    for cand in cands:
     try:
      r=getter(cand,headers={'User-Agent':self.UA,'Referer':self.REFERER},timeout=(2,5),verify=False)
      c=r.content or b''
      if c[:3]==b'\xff\xd8\xff':
-      return[200,'image/jpeg',c]
+      self._img_store(url,'image/jpeg',c);return[200,'image/jpeg',c]
      if c[:8]==b'\x89PNG\r\n\x1a\n':
-      return[200,'image/png',c]
+      self._img_store(url,'image/png',c);return[200,'image/png',c]
      if c[:4]==b'GIF8':
-      return[200,'image/gif',c]
+      self._img_store(url,'image/gif',c);return[200,'image/gif',c]
      if c[:4]==b'RIFF' and c[8:12]==b'WEBP':
-      return[200,'image/webp',c]
+      self._img_store(url,'image/webp',c);return[200,'image/webp',c]
     except Exception:
      continue
-   return[404,'text/plain','']
-  except Exception:
    return[404,'text/plain','']
  localProxy=proxy
  def isVideoFormat(self,url):

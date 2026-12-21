@@ -196,6 +196,10 @@ class Spider(Spider):
     def manualVideoCheck(self):
         return False
 
+    def getDependence(self):
+        return []
+    def action(self, *args):
+        return None
     def destroy(self):
         pass
 
@@ -844,7 +848,7 @@ class Spider(Spider):
             })
         return items
 
-    def homeContent(self, filter):
+    def homeContent(self, filter=False):
         # filter 参数本源不使用（无筛选配置）；秒回分类不抓网络，
         # 防壳子首页超时报无数据，推荐列表走 homeVideoContent。
         return {'class': [{'type_id': tid, 'type_name': name}
@@ -860,7 +864,7 @@ class Spider(Spider):
         # 免得壳连下 150 张封面拖慢切分类
         return {'list': items[:50]}
 
-    def categoryContent(self, tid, pg, filter, extend):
+    def categoryContent(self, tid, pg=1, filter=False, extend=None):
         # filter/extend 本源不使用（分类无筛选维度，排序走站点默认）
         try:
             pg = max(1, int(pg))
@@ -953,14 +957,14 @@ class Spider(Spider):
             'vod_play_url': '播放$' + vid,
         }
 
-    def detailContent(self, ids):
+    def detailContent(self, ids=None):
         if isinstance(ids, (list, tuple)):
             id_list = [str(i) for i in ids if str(i).strip()]
         else:
             id_list = [str(ids)] if str(ids).strip() else []
         return {'list': [self._detail_one(vid) for vid in id_list]}
 
-    def searchContent(self, key, quick, pg=1):
+    def searchContent(self, key, quick=False, pg='1'):
         # quick 参数本源不使用（站点搜索无快速/完整之分）
         try:
             pg = max(1, int(pg))
@@ -992,7 +996,7 @@ class Spider(Spider):
         return p.scheme in ('http', 'https') and bool(
             re.search(r'\.(?:m3u8|mp4)(?:$|[?#])', p.path, re.I))
 
-    def playerContent(self, flag, id, vipFlags):
+    def playerContent(self, flag, id, vipFlags=None):
         self._ensure_init()
         # flag/vipFlags 本源不使用（单线路 XXOO，无 VIP 线路之分）。
         # 播放直链秒出：只解析播放页拿明文 m3u8 就 parse:0 交
