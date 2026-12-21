@@ -30,7 +30,7 @@ except Exception:
 class Spider(_BaseSpider):
     name = "51吃瓜"
     host = ""
-    hosts = ["https://51cgf39.com", "https://51cg1.com", "https://chigua.com", "https://cgicg25.com"]
+    hosts = ["https://51cg1.com", "https://51cgf39.com", "https://chigua.com", "https://cgicg25.com"]
     host = hosts[0]
     header = {
         "User-Agent": (
@@ -54,12 +54,7 @@ class Spider(_BaseSpider):
     _cache_ttl = 300
     _api = None  # 探测到的 MacCMS 接口路径
 
-    keyword_categories = [
-        "今日吃瓜", "吃瓜中心", "网红黑料", "吃瓜爆料", "明星黑料",
-        "网红", "主播", "学生", "老师", "人妻", "出轨", "偷拍",
-        "探花", "传媒", "国产", "自拍", "剧情", "短视频", "直播",
-        "福利姬", "OnlyFans", "推特", "电报", "校园", "职场",
-    ]
+    keyword_categories = ['今日吃瓜', '热门大瓜', '必看大瓜', '网红黑料', '明星爆料', '海外吃瓜', '人人吃瓜', '吃瓜新闻', '成人视频', '探花精选', '网黄合集', 'AI成人短剧', '51原创短剧', '精品动漫', '原创博主', '吃瓜榜单', '瓜友点播', '每日大赛', '伦理道德', '骚男骚女', '领导干部', '软萌甜妹', '竞技吃瓜', '吃瓜看戏', '擦边撩骚', '性爱技巧', '往期活动']
 
     def getName(self):
         return self.name
@@ -106,6 +101,7 @@ class Spider(_BaseSpider):
             return raw.decode(charset, "ignore")
 
     # ---------- 自动发现新域名 ----------
+    slug_categories = [('wpcz', '今日吃瓜'), ('rdsj', '热门大瓜'), ('bkdg', '必看大瓜'), ('whhl', '网红黑料'), ('whmx', '明星爆料'), ('hwcg', '海外吃瓜'), ('rrcg', '人人吃瓜'), ('cgxw', '吃瓜新闻'), ('ysyl', '成人视频'), ('thjx', '探花精选'), ('whhj', '网黄合集'), ('cbdj', 'AI成人短剧'), ('51djc', '51原创短剧'), ('jpdm', '精品动漫'), ('yczq', '原创博主'), ('mrdg', '吃瓜榜单'), ('qghj', '瓜友点播'), ('mrds', '每日大赛'), ('lldd', '伦理道德'), ('snsn', '骚男骚女'), ('ldcg', '领导干部'), ('jpll', '软萌甜妹'), ('sjb', '竞技吃瓜'), ('qubk', '吃瓜看戏'), ('dcbq', '擦边撩骚'), ('zzs', '性爱技巧'), ('51hd', '往期活动')]
     _discover_urls = ['https://chigua.com/', 'https://cgicg25.com/', 'https://51cg1.com/', 'https://html.duckduckgo.com/html/?q=51%E5%90%83%E7%93%9C+%E6%9C%80%E6%96%B0%E5%9C%B0%E5%9D%80']
     _discover_pattern = '(?:51cg[a-z0-9]*|cgicg\\d+|chigua)\\.com'
     _discover_keywords = ['51吃瓜', '吃瓜']
@@ -248,6 +244,21 @@ class Spider(_BaseSpider):
     def _videos_from_html(self, page_html):
         videos, seen = [], set()
         for m in re.finditer(
+                r'href="/archives/(\d+)/"\s*>\s*<div class="post-card" id="post-card-\1"[\s\S]*?[xz]-bg-loader-url="([^"]+)"'
+                r'[\s\S]*?post-card-title"[^>]*>([^<]+)<', page_html or ""):
+            vid, pic, title = m.group(1), html.unescape(m.group(2)), html.unescape(m.group(3)).strip()
+            if vid in seen or not title:
+                continue
+            seen.add(vid)
+            videos.append({"vod_id": "/archives/%s/" % vid, "vod_name": title,
+                           "vod_pic": self._abs(pic), "vod_remarks": ""})
+        if videos:
+            return videos
+        return self._videos_from_html_generic(page_html)
+
+    def _videos_from_html_generic(self, page_html):
+        videos, seen = [], set()
+        for m in re.finditer(
                 r'href="([^"]*(?:archives|detail|video|play|vod)/[^"]*)"', page_html or ""):
             href = html.unescape(m.group(1))
             if href in seen or href.startswith(("javascript:", "#")):
@@ -299,64 +310,45 @@ class Spider(_BaseSpider):
 
     # ---------- TVBox 接口 ----------
     def homeContent(self, *args):
-        classes = []
-        data = self._api_get({"ac": "list"})
-        for c in (data or {}).get("class") or []:
-            if isinstance(c, dict) and c.get("type_name"):
-                classes.append({"type_name": str(c["type_name"]),
-                                "type_id": "t:" + str(c.get("type_id", ""))})
-        if not classes:
-            classes = [{"type_name": k, "type_id": "k:" + k}
-                       for k in self.keyword_categories]
-        videos = self._videos_from_json(
-            self._api_get({"ac": "videolist", "pg": 1}))
-        if not videos:
-            try:
-                videos = self._videos_from_html(self._fetch("/"))
-            except Exception:
-                videos = []
-        return {"class": classes, "filters": {}, "list": videos}
+        return {"class": [{"type_name": n, "type_id": t}
+                          for t, n in self.slug_categories],
+                "filters": {}, "list": []}
 
     def homeVideoContent(self, *args):
-        return {"list": self.homeContent().get("list", [])}
+        try:
+            return {"list": self._videos_from_html(
+                self._fetch("/category/wpcz/"))}
+        except Exception:
+            return {"list": []}
 
     def categoryContent(self, *args):
-        tid = str(args[0]) if args else "k:最新"
+        tid = str(args[0]) if args else "wpcz"
         try:
             pg = max(int(args[1]), 1) if len(args) > 1 else 1
         except Exception:
             pg = 1
-        if tid.startswith("t:"):
-            videos = self._videos_from_json(self._api_get(
-                {"ac": "videolist", "t": tid[2:], "pg": pg}))
-            return self._list_result(videos, pg)
-        key = tid[2:] if tid.startswith("k:") else tid
-        if key in ("最新", "今日吃瓜", "吃瓜中心"):
-            try:
-                videos = self._videos_from_html(
-                    self._fetch("/page/%d/" % pg if pg > 1 else "/"))
-            except Exception:
-                videos = []
-            if videos:
-                return self._list_result(videos, pg)
-            videos = self._videos_from_json(
-                self._api_get({"ac": "videolist", "pg": pg}))
-            if videos:
-                return self._list_result(videos, pg)
-        return self._list_result(self._search_videos(key, pg), pg)
+        path = "/category/%s/" % tid if pg == 1 else "/category/%s/%d/" % (tid, pg)
+        try:
+            videos = self._videos_from_html(self._fetch(path))
+        except Exception:
+            videos = []
+        return self._list_result(videos, pg)
 
     def searchContent(self, *args):
         key = str(args[0]) if args else ""
         pg = 1
         if len(args) >= 3:
             pg = args[2]
-        elif len(args) == 2 and str(args[1]).isdigit():
-            pg = args[1]
         try:
             pg = max(int(pg), 1)
         except Exception:
             pg = 1
-        return self._list_result(self._search_videos(key, pg), pg)
+        try:
+            videos = self._videos_from_html(self._fetch(
+                "/search/%s/%d/" % (urllib.parse.quote(key), pg)))
+        except Exception:
+            videos = []
+        return self._list_result(videos, pg)
 
     def detailContent(self, *args):
         ids = args[0] if args else []
