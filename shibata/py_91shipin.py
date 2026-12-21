@@ -258,16 +258,7 @@ class Spider(_BaseSpider):
 
     # ---------- TVBox 接口 ----------
     def homeContent(self, filter=False):
-        result = {"class": [{"type_id": t, "type_name": n}
-                            for t, n in _CATEGORIES],
-                  "filters": {}, "list": []}
-        try:
-            result["list"] = self._parse_cards(
-                self._fetch("/comic/index/video?category=play&page=1"))
-        except Exception:
-            pass
-        return result
-
+        return {'class': [{'type_id': t, 'type_name': n} for t, n in _CATEGORIES], 'filters': {}, 'list': []}
     def homeVideoContent(self):
         try:
             return {"list": self._parse_cards(

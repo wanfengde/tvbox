@@ -246,12 +246,8 @@ class Spider(Spider):
             })
         return items
 
-    def homeContent(self, filter):
-        return {
-            'class': [{'type_id': t, 'type_name': n} for t, n in self.classes],
-            'filters': {},
-        }
-
+    def homeContent(self, filter=False):
+        return {'class': [{'type_id': t, 'type_name': n} for t, n in self.classes], 'filters': {}, 'list': []}
     def homeVideoContent(self):
         items = self._parse_list(self._fetch('/category/wpcz/1/'))
         return {'list': items[:40]}

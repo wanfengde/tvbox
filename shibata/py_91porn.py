@@ -293,17 +293,7 @@ class Spider(_BaseSpider):
 
     # ---------- TVBox 接口 ----------
     def homeContent(self, filter=False):
-        result = {
-            "class": [{"type_name": n, "type_id": t}
-                      for n, t in self.categories],
-            "filters": {},
-        }
-        try:
-            result["list"] = self.homeVideoContent().get("list", [])
-        except Exception:
-            result["list"] = []
-        return result
-
+        return {'class': [{'type_name': n, 'type_id': t} for n, t in self.categories], 'filters': {}, 'list': []}
     def homeVideoContent(self):
         try:
             return {"list": self._parse_list(self._fetch("/index.php"))}
