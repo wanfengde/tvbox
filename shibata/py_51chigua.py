@@ -18,12 +18,17 @@ _AD_RE = re.compile(r'(广告|推广|棋牌|博彩|赌场|彩票|开户|注册�
 
 
 class Spider(Spider):
+    _good_host = None
+    _dead_hosts = set()
+    _shared_cache = {}
     def getName(self):
         return '51吃瓜'
 
     def init(self, extend=''):
         self.hosts = ['https://51cgf39.com', 'https://cgicg25.com', 'https://chigua.com', 'https://51cg1.com']
-        self._page_cache = {}
+        self._page_cache = Spider._shared_cache
+        if Spider._good_host:
+            self.host = Spider._good_host
         self.host = self.hosts[0]
         try:
             ext = (extend or '').strip()
@@ -143,10 +148,11 @@ class Spider(Spider):
         session = self._get_session()
         if session is None:
             return ''
-        for host in [self.host] + [h for h in self.hosts if h != self.host]:
+        _order = ([Spider._good_host] if Spider._good_host else []) + [self.host] + [h for h in self.hosts if h != self.host]
+        for host in [h for h in dict.fromkeys(_order) if h and h not in Spider._dead_hosts]:
             try:
                 rsp = session.get(host + path, headers=dict(self.headers, Referer=host + '/'),
-                                  timeout=(3, 6), verify=False,
+                                  timeout=(2, 5), verify=False,
                                   proxies=session.proxies or None)
                 rsp.encoding = 'utf-8'
                 text = rsp.text or ''
@@ -158,18 +164,18 @@ class Spider(Spider):
                         from urllib.parse import urlparse as _up2
                         real = _up2(target).scheme + '://' + _up2(target).netloc
                         rsp = session.get(target, headers=dict(self.headers, Referer=real + '/'),
-                                          timeout=(3, 6), verify=False,
+                                          timeout=(2, 5), verify=False,
                                           proxies=session.proxies or None)
                         rsp.encoding = 'utf-8'; text = rsp.text or ''
                         if len(text) > 5000 and ('post-card' in text or 'archives/' in text):
-                            self.host = real
+                            self.host = real; Spider._good_host = real
                             if real not in self.hosts: self.hosts.insert(0, real)
                             self._page_cache[path] = (__import__('time').time(), text)
                             return text
-                        continue
+                        Spider._dead_hosts.add(host); continue
                 if len(text) > 5000:
                     if host != self.host:
-                        self.host = host; self.headers['Referer'] = host + '/'
+                        self.host = host; Spider._good_host = host; self.headers['Referer'] = host + '/'
                     self._page_cache[path] = (__import__('time').time(), text)
                     return text
             except Exception:
