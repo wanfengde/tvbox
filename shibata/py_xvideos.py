@@ -354,7 +354,7 @@ class Spider(_BaseSpider):
         return "%s/%s/%d" % (self.host, tid, idx)
 
     # ---------- TVBox 接口 ----------
-    def _homeContent_impl(self, filter=False):
+    def homeContent(self, filter=False):
         result = {
             "class": [
                 {"type_name": name, "type_id": tid}
@@ -362,16 +362,19 @@ class Spider(_BaseSpider):
             ],
             "filters": {},
         }
-        result["list"] = []
+        try:
+            result["list"] = self.homeVideoContent().get("list", [])
+        except Exception:
+            result["list"] = []
         return result
 
-    def _homeVideoContent_impl(self):
+    def homeVideoContent(self):
         try:
             return {"list": self._parse_list(self._fetch(self.host + "/"))}
         except Exception:
             return {"list": []}
 
-    def _categoryContent_impl(self, tid, pg, filter, extend):
+    def categoryContent(self, tid, pg, filter, extend):
         args = (tid, pg, filter, extend)
         tid = args[0] if len(args) > 0 else "new"
         pg = args[1] if len(args) > 1 else 1
@@ -381,7 +384,7 @@ class Spider(_BaseSpider):
             pg = 1
         return self._list_result(self._category_url(str(tid), pg), pg)
 
-    def _searchContent_impl(self, key, quick, pg='1'):
+    def searchContent(self, key, quick, pg='1'):
         args = (key, quick, pg)
         # 兼容 (key, quick, pg) 与 (key, pg) 两种签名
         key = str(args[0]) if args else ""
@@ -401,7 +404,7 @@ class Spider(_BaseSpider):
         )
         return self._list_result(url, pg)
 
-    def _detailContent_impl(self, ids):
+    def detailContent(self, ids):
         args = (ids,)
         ids = args[0] if args else []
         if isinstance(ids, str):
@@ -465,7 +468,7 @@ class Spider(_BaseSpider):
         }
         return {"list": [vod]}
 
-    def _playerContent_impl(self, flag, id, vipFlags):
+    def playerContent(self, flag, id, vipFlags):
         args = (flag, id, vipFlags)
         # detail 里已经给出直链，这里原样返回并带上 Referer/UA
         play_id = str(args[1]) if len(args) > 1 else ""
@@ -481,23 +484,11 @@ class Spider(_BaseSpider):
         return ""
 
 
-    def homeContent(self, filter):
-        return json.dumps(self._homeContent_impl(filter), ensure_ascii=False)
 
-    def homeVideoContent(self):
-        return json.dumps(self._homeVideoContent_impl(), ensure_ascii=False)
 
-    def categoryContent(self, tid, pg, filter, extend):
-        return json.dumps(self._categoryContent_impl(tid, pg, filter, extend), ensure_ascii=False)
 
-    def detailContent(self, ids):
-        return json.dumps(self._detailContent_impl(ids), ensure_ascii=False)
 
-    def searchContent(self, key, quick, pg='1'):
-        return json.dumps(self._searchContent_impl(key, quick, pg), ensure_ascii=False)
 
-    def playerContent(self, flag, id, vipFlags):
-        return json.dumps(self._playerContent_impl(flag, id, vipFlags), ensure_ascii=False)
 
     def localProxy(self, param):
         return [404, "text/plain", "", {}]

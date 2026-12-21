@@ -240,17 +240,17 @@ class Spider(Spider):
             })
         return items
 
-    def _homeContent_impl(self, filter):
+    def homeContent(self, filter):
         return {
             'class': [{'type_id': t, 'type_name': n} for t, n in self.classes],
             'filters': {},
         }
 
-    def _homeVideoContent_impl(self):
+    def homeVideoContent(self):
         items = self._parse_list(self._fetch('/category/wpcz/1/'))
         return {'list': items[:40]}
 
-    def _categoryContent_impl(self, tid, pg, filter, extend):
+    def categoryContent(self, tid, pg, filter, extend):
         pg = int(pg or 1)
         page = self._fetch('/category/%s/%s/' % (tid, pg))
         items = self._parse_list(page)
@@ -279,7 +279,7 @@ class Spider(Spider):
                     urls.append(u)
         return urls
 
-    def _detailContent_impl(self, ids):
+    def detailContent(self, ids):
         if isinstance(ids, (list, tuple)):
             vid = str(ids[0]) if ids else ''
         else:
@@ -330,7 +330,7 @@ class Spider(Spider):
         }
         return {'list': [vod]}
 
-    def _searchContent_impl(self, key, quick, pg='1'):
+    def searchContent(self, key, quick, pg='1'):
         pg = int(pg or 1)
         items = self._parse_list(self._fetch('/search/%s/%s/' % (quote(key), pg)))
         return {
@@ -341,7 +341,7 @@ class Spider(Spider):
             'total': len(items),
         }
 
-    def _playerContent_impl(self, flag, id, vipFlags):
+    def playerContent(self, flag, id, vipFlags):
         play_id = str(id)
         if self._is_media(play_id):
             return self._play_result(play_id)
@@ -349,23 +349,11 @@ class Spider(Spider):
                 'header': json.dumps(self.headers)}
 
 
-    def homeContent(self, filter):
-        return json.dumps(self._homeContent_impl(filter), ensure_ascii=False)
 
-    def homeVideoContent(self):
-        return json.dumps(self._homeVideoContent_impl(), ensure_ascii=False)
 
-    def categoryContent(self, tid, pg, filter, extend):
-        return json.dumps(self._categoryContent_impl(tid, pg, filter, extend), ensure_ascii=False)
 
-    def detailContent(self, ids):
-        return json.dumps(self._detailContent_impl(ids), ensure_ascii=False)
 
-    def searchContent(self, key, quick, pg='1'):
-        return json.dumps(self._searchContent_impl(key, quick, pg), ensure_ascii=False)
 
-    def playerContent(self, flag, id, vipFlags):
-        return json.dumps(self._playerContent_impl(flag, id, vipFlags), ensure_ascii=False)
 
     def localProxy(self, param):
         try:

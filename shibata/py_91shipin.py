@@ -319,12 +319,12 @@ class Spider(_BaseSpider):
         return []
 
     # ---------- TVBox 接口 ----------
-    def _homeContent_impl(self, filter=False):
+    def homeContent(self, filter=False):
         return {"class": [{"type_name": k, "type_id": "k:" + k}
                           for k in self.keyword_categories],
                 "filters": {}, "list": []}
 
-    def _homeVideoContent_impl(self):
+    def homeVideoContent(self):
         try:
             videos = self._videos_from_json(
                 self._api_get({"ac": "videolist", "pg": 1}))
@@ -334,7 +334,7 @@ class Spider(_BaseSpider):
         except Exception:
             return {"list": []}
 
-    def _categoryContent_impl(self, tid, pg, filter, extend):
+    def categoryContent(self, tid, pg, filter, extend):
         args = (tid, pg, filter, extend)
         tid = str(args[0]) if args else "k:最新"
         try:
@@ -353,7 +353,7 @@ class Spider(_BaseSpider):
                 return self._list_result(videos, pg)
         return self._list_result(self._search_videos(key, pg), pg)
 
-    def _searchContent_impl(self, key, quick, pg='1'):
+    def searchContent(self, key, quick, pg='1'):
         args = (key, quick, pg)
         key = str(args[0]) if args else ""
         pg = 1
@@ -367,7 +367,7 @@ class Spider(_BaseSpider):
             pg = 1
         return self._list_result(self._search_videos(key, pg), pg)
 
-    def _detailContent_impl(self, ids):
+    def detailContent(self, ids):
         args = (ids,)
         ids = args[0] if args else []
         if isinstance(ids, str):
@@ -436,7 +436,7 @@ class Spider(_BaseSpider):
             "vod_play_url": episodes,
         }]}
 
-    def _playerContent_impl(self, flag, id, vipFlags):
+    def playerContent(self, flag, id, vipFlags):
         args = (flag, id, vipFlags)
         play_id = str(args[1]) if len(args) > 1 else ""
         return {"parse": 0, "jx": 0, "url": play_id,
@@ -446,23 +446,11 @@ class Spider(_BaseSpider):
         return ""
 
 
-    def homeContent(self, filter):
-        return json.dumps(self._homeContent_impl(filter), ensure_ascii=False)
 
-    def homeVideoContent(self):
-        return json.dumps(self._homeVideoContent_impl(), ensure_ascii=False)
 
-    def categoryContent(self, tid, pg, filter, extend):
-        return json.dumps(self._categoryContent_impl(tid, pg, filter, extend), ensure_ascii=False)
 
-    def detailContent(self, ids):
-        return json.dumps(self._detailContent_impl(ids), ensure_ascii=False)
 
-    def searchContent(self, key, quick, pg='1'):
-        return json.dumps(self._searchContent_impl(key, quick, pg), ensure_ascii=False)
 
-    def playerContent(self, flag, id, vipFlags):
-        return json.dumps(self._playerContent_impl(flag, id, vipFlags), ensure_ascii=False)
 
     def localProxy(self, param):
         return [404, "text/plain", "", {}]
