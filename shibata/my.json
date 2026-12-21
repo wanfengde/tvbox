@@ -106,6 +106,24 @@
       "header": {
         "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
       }
+    },
+    {
+      "key": "meiridasai",
+      "name": "🏆每日大赛┃爆料🏆",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/wanfengde/tvbox/main/shibata/py_meiridasai.py",
+      "searchable": 1,
+      "quickSearch": 0,
+      "filterable": 0,
+      "changeable": 1,
+      "style": {
+        "type": "rect",
+        "ratio": 1.78
+      },
+      "ext": "https://mrdsa5.com",
+      "header": {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+      }
     }
   ]
 }
