@@ -7,12 +7,14 @@
   + img.eracdn.com 封面图，顺序对应
 - 详情：/cn/video/{id}，页内明文 m3u8 直链
 - 搜索：/?q=关键词（表单 action 为根路径，参数 q）
-- 多域名自动切换记住可用域名，坏域名拉黑；全挂时从搜索结果
-  自动发现 xxooNNN.com 新域名（验证含 /cn/video/ 才采用，每小时一次）
-- 真浏览器请求头 + 验证页换域名 + 5 分钟缓存 + 短超时 + 广告过滤
+- 请求层照 chigua51_v12 的 _fetch 模式：总时限 6 秒、单请求
+  timeout(1, 2.5)、stream 读取、30 分钟缓存、坏域名 60 秒
+  拉黑（类级，降序后试）、类级记住可用域名优先
+- 真浏览器请求头 + 验证页换域名 + 广告过滤
 - homeContent 秒回 class+空 list，不抓网络（防壳子超时报无数据）
 
-ext 示例：{"hosts": ["https://镜像1"], "cookie": ""}
+ext 示例："https://xxoo360.com"（纯字符串域名，排第一），或
+{"host": "https://镜像1"} / {"hosts": ["https://镜像1"], "cookie": ""}
 成人站点，仅供成年用户在当地法律允许的范围内使用。
 """
 
@@ -20,6 +22,7 @@ import html
 import json
 import re
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -57,11 +60,12 @@ class Spider(_BaseSpider):
     name = "XXOO"
     hosts = ["https://xxoo360.com"]
     host = hosts[0]
-    _good_host = None
-    _dead_hosts = set()
-    _cache = {}
-    _cache_ttl = 300
-    _last_discover = 0
+    _good_host = ""
+    _bad_hosts = {}          # host -> 拉黑到期时间戳（类级，60 秒）
+    _cache = {}              # path -> (时间戳, 文本)，30 分钟
+    _cache_ttl = 1800
+    _shared_session = None
+    _lock = threading.Lock()
     header = {
         "User-Agent": ("Mozilla/5.0 (Linux; Android 13; Pixel 7) "
                        "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -80,100 +84,136 @@ class Spider(_BaseSpider):
     def getName(self):
         return self.name
 
+    @staticmethod
+    def _norm_host(value):
+        host = str(value or "").strip().rstrip("/")
+        if not host or " " in host:
+            return ""
+        if not host.startswith(("http://", "https://")):
+            if "." not in host.split("/")[0]:
+                return ""
+            host = "https://" + host
+        return host
+
     def init(self, extend=""):
         try:
             super().init(extend)
         except Exception:
             pass
-        if extend:
-            try:
-                cfg = json.loads(extend) if isinstance(extend, str) else extend
-                if isinstance(cfg, dict):
-                    hosts = cfg.get("hosts") or (
-                        [cfg["host"]] if cfg.get("host") else None)
-                    if hosts:
-                        self.hosts = [str(h).rstrip("/") for h in hosts
-                                      if str(h).strip()]
-                        self.host = self.hosts[0]
-                    if cfg.get("cookie"):
-                        self.header["Cookie"] = str(cfg["cookie"])
-            except Exception:
-                pass
-        if Spider._good_host:
-            self.host = Spider._good_host
+        self.hosts = list(Spider.hosts)
+        self.header = dict(Spider.header)
+        ext_hosts, cookie = [], ""
+        try:
+            cfg = None
+            if isinstance(extend, dict):
+                cfg = extend
+            elif isinstance(extend, (list, tuple)):
+                ext_hosts = list(extend)
+            elif isinstance(extend, str):
+                text = extend.strip()
+                if text.startswith("{"):
+                    cfg = json.loads(text)
+                elif text.startswith("["):
+                    ext_hosts = json.loads(text)
+                elif text:
+                    ext_hosts = [text]
+            if isinstance(cfg, dict):
+                hosts = cfg.get("hosts") or cfg.get("host") or ""
+                if isinstance(hosts, str):
+                    hosts = hosts.strip()
+                    if hosts.startswith("["):
+                        hosts = json.loads(hosts)
+                    elif hosts:
+                        hosts = [h for h in re.split(r"[\s,;]+", hosts) if h]
+                    else:
+                        hosts = []
+                ext_hosts = list(hosts or [])
+                cookie = str(cfg.get("cookie") or "")
+        except Exception:
+            ext_hosts, cookie = [], ""
+        # ext 域名排第一，默认域名在后兜底（去重保序）
+        ordered = []
+        for value in ext_hosts + self.hosts:
+            host = self._norm_host(value)
+            if host and host not in ordered:
+                ordered.append(host)
+        if ordered:
+            self.hosts = ordered
+        self.host = self.hosts[0]
+        self.header["Referer"] = self.host + "/"
+        if cookie:
+            self.header["Cookie"] = cookie
 
     def _session(self):
-        sess = getattr(self, "_sess", None)
-        if sess is None:
-            import requests
-            sess = requests.Session()
-            self._sess = sess
-        return sess
+        with Spider._lock:
+            if Spider._shared_session is None:
+                try:
+                    import requests
+                    Spider._shared_session = requests.Session()
+                except Exception:
+                    return None
+            return Spider._shared_session
 
-    def _fetch_once(self, url):
-        rsp = self._session().get(url, headers=self.header,
-                                  timeout=(3, 8), verify=False)
-        rsp.encoding = "utf-8"
-        return rsp.text or ""
-
-    def _discover_hosts(self):
+    def _fetch(self, path):
+        # 照 chigua51_v12._fetch：总时限 6 秒、timeout(1, 2.5)、
+        # stream 读取、30 分钟缓存、坏域名 60 秒拉黑（降序）、
+        # 类级记住可用域名排第一。
+        with Spider._lock:
+            hit = Spider._cache.get(path)
+        if hit and time.time() - hit[0] < self._cache_ttl:
+            return hit[1]
+        session = self._session()
+        if session is None:
+            return hit[1] if hit else ""
+        hosts = list(self.hosts)
+        if Spider._good_host in hosts:
+            hosts.remove(Spider._good_host)
+            hosts.insert(0, Spider._good_host)
         now = time.time()
-        if now - Spider._last_discover < 3600:
-            return []
-        Spider._last_discover = now
-        try:
-            page = self._fetch_once(
-                "https://html.duckduckgo.com/html/?q=xxoo%E8%A7%86%E9%A2%91")
-        except Exception:
-            return []
-        found = []
-        for m in re.finditer(r'(xxoo\d+\.com)', page or ""):
-            cand = "https://" + m.group(1)
-            if cand not in found and cand not in self.hosts:
-                found.append(cand)
-        for cand in found[:4]:
+        hosts.sort(key=lambda h: 1 if Spider._bad_hosts.get(h, 0) > now
+                   else 0)
+        deadline = time.time() + 6
+        for host in hosts:
+            rem = deadline - time.time()
+            if rem < 1:
+                break
             try:
-                page = self._fetch_once(cand + "/cn/guochan")
-            except Exception:
-                continue
-            if page and "/cn/video/" in page and len(page) > 5000:
-                self.hosts = [cand] + self.hosts
-                self.host = Spider._good_host = cand
-                Spider._dead_hosts.discard(cand)
-                return [cand]
-        return []
-
-    def _fetch(self, path, _retry=True):
-        cached = Spider._cache.get(path)
-        if cached and time.time() - cached[0] < self._cache_ttl:
-            return cached[1]
-        order = ([Spider._good_host] if Spider._good_host else []) \
-            + [self.host] + list(self.hosts)
-        for host in [h for h in dict.fromkeys(order)
-                     if h and h not in Spider._dead_hosts]:
-            try:
-                text = self._fetch_once(host + path)
-            except Exception:
-                Spider._dead_hosts.add(host)
-                continue
-            low = text.lower()
-            if any(k in low for k in ("just a moment", "cf-challenge",
-                                      "attention required")):
-                Spider._dead_hosts.add(host)
-                continue
-            if text and len(text) > 5000 and (
-                    "/cn/video/" in text or "xxoo" in low):
-                self.host = Spider._good_host = host
-                self.header["Referer"] = host + "/"
-                Spider._cache[path] = (time.time(), text)
+                rsp = session.get(
+                    host + path,
+                    headers=dict(self.header, Referer=host + "/"),
+                    timeout=(1, max(0.8, min(2.5, rem - 0.5))),
+                    verify=False, stream=True)
+                chunks, size = [], 0
+                try:
+                    for chunk in rsp.iter_content(65536):
+                        if chunk:
+                            chunks.append(chunk)
+                            size += len(chunk)
+                        if time.time() > deadline or size > 1500000:
+                            break
+                finally:
+                    rsp.close()
+                text = b"".join(chunks).decode("utf-8", "ignore")
+                low = text[:4000].lower()
+                if not (rsp.status_code == 200 and len(text) > 500
+                        and "just a moment" not in low
+                        and "cf-challenge" not in low
+                        and "attention required" not in low
+                        and ("/cn/video/" in text or "m3u8" in text
+                             or "xxoo" in low)):
+                    raise ValueError("bad page")
+                with Spider._lock:
+                    Spider._good_host = host
+                    Spider._bad_hosts.pop(host, None)
+                    Spider._cache[path] = (time.time(), text)
+                self.host = host
                 return text
-            Spider._dead_hosts.add(host)
-        if _retry:
-            if self._discover_hosts():
-                return self._fetch(path, _retry=False)
-            Spider._dead_hosts.clear()  # 唯一域名不永久拉黑，下次重试
-            return self._fetch(path, _retry=False)
-        return ""
+            except Exception:
+                with Spider._lock:
+                    Spider._bad_hosts[host] = time.time() + 60
+                    if Spider._good_host == host:
+                        Spider._good_host = ""
+        return hit[1] if hit else ""
 
     def _parse_list(self, page):
         items, seen = [], set()

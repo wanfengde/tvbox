@@ -10,9 +10,12 @@
 - 详情：/comic/index/detail?video_key=数字、/comic/index/avdetail?video_key=字母
 - 播放：POST /api/videos/{videoId}/playback -> data.streams.main（m3u8，
   auth_key 已带在 URL 里）+ data.cdn 鉴权头（x-cdn-auth / x-cdn-app）
-- 真浏览器请求头 + 验证页换域名 + 5 分钟缓存 + 短超时 + 广告标题过滤
+- 真浏览器请求头 + 验证页换域名 + 30 分钟缓存（类级）+ 广告标题过滤
+- 请求层照 51吃瓜 _fetch 模式：总时限 6 秒、单请求 timeout(1, 2.5)、
+  stream 读取、坏域名类级拉黑 60 秒、类级记住可用域名优先
 
-ext 示例：{"hosts": ["https://镜像1", "https://镜像2"], "cookie": ""}
+ext 示例：字符串域名 "https://core.zfkdappyks.cc"（排第一），或
+{"host": "https://镜像"} / {"hosts": ["https://镜像1"], "cookie": ""}
 成人站点，仅供成年用户在当地法律允许的范围内使用。
 """
 
@@ -20,6 +23,7 @@ import html
 import json
 import re
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -73,7 +77,8 @@ _CATEGORIES = [
 class Spider(_BaseSpider):
     name = "91视频"
     # 国内镜像排第一（实测播放接口 0.8 秒，主域 9.5 秒）
-    hosts = ["https://core.zfkdappyks.cc", "https://91porna.com"]
+    _default_hosts = ["https://core.zfkdappyks.cc", "https://91porna.com"]
+    hosts = list(_default_hosts)
     host = hosts[0]
     header = {
         "User-Agent": (
@@ -94,117 +99,233 @@ class Spider(_BaseSpider):
         "sec-ch-ua-platform": '"Android"',
         "Referer": hosts[0] + "/",
     }
-    _cache = {}
-    _cache_ttl = 300
+    # 类级状态：壳重建实例也不丢（照 51吃瓜 _C/_B/_G/_SE/_L）
+    _cache = {}            # path -> (时间戳, 页面文本)，30 分钟
+    _cache_ttl = 1800
+    _bad_hosts = {}        # 域名 -> 拉黑到期时间戳（60 秒）
+    _good_host = ""        # 最近验证可用的域名，优先试
     _last_discover = 0
+    _session_obj = None
+    _lock = threading.Lock()
     _play_headers = {}
 
     def getName(self):
         return self.name
+
+    @staticmethod
+    def _norm_host(h):
+        h = str(h or "").strip().rstrip("/")
+        if h and not h.startswith(("http://", "https://")):
+            if re.match(r'^[A-Za-z0-9.-]+(?::\d+)?(?:/.*)?$', h):
+                h = "https://" + h
+            else:
+                return ""
+        return h
 
     def init(self, extend=""):
         try:
             super().init(extend)
         except Exception:
             pass
-        if extend:
-            try:
-                cfg = json.loads(extend) if isinstance(extend, str) else extend
-                if isinstance(cfg, dict):
-                    hosts = cfg.get("hosts") or (
-                        [cfg["host"]] if cfg.get("host") else None)
-                    if hosts:
-                        self.hosts = [str(h).rstrip("/") for h in hosts
-                                      if str(h).strip()]
-                        self.host = self.hosts[0]
-                        self.header["Referer"] = self.host + "/"
-                    if cfg.get("cookie"):
-                        self.header["Cookie"] = str(cfg["cookie"])
-            except Exception:
-                pass
-
-    # ---------- 请求 ----------
-    def _session(self):
-        sess = getattr(self, "_sess", None)
-        if sess is None:
-            import requests
-            sess = requests.Session()
-            self._sess = sess
-        return sess
-
-    def _fetch_once(self, url):
-        # requests 会话带超时，不用壳 fetch（无超时会转圈挂起）
-        rsp = self._session().get(url, headers=self.header,
-                                  timeout=(3, 8), verify=False)
-        rsp.encoding = "utf-8"
-        return rsp.text or ""
-
-    def _discover_hosts(self):
-        """现有域名全挂时，从永久入口 91pornd.com 抓最新国内镜像。
-        每小时最多自动找一次。"""
-        now = time.time()
-        if now - self._last_discover < 3600:
-            return []
-        self._last_discover = now
-        found = []
+        # 实例副本，避免改类级默认 hosts/header 串到其他实例
+        self.hosts = list(type(self)._default_hosts)
+        self.host = self.hosts[0]
+        self.header = dict(type(self).header)
+        ext_hosts, cookie = [], ""
         try:
-            page = self._fetch_once("https://91pornd.com/")
+            cfg = extend
+            if isinstance(cfg, str):
+                cfg = cfg.strip()
+                if cfg.startswith(("{", "[")):
+                    try:
+                        cfg = json.loads(cfg)
+                    except Exception:
+                        pass
+            if isinstance(cfg, dict):
+                raw = (cfg.get("hosts") or cfg.get("host")
+                       or cfg.get("ext") or cfg.get("url") or "")
+                cookie = str(cfg.get("cookie") or "")
+            elif isinstance(cfg, (list, tuple)):
+                raw = list(cfg)
+            else:
+                raw = cfg  # 字符串域名，如 https://core.zfkdappyks.cc
+            if isinstance(raw, str):
+                raw = re.split(r'[\s,;]+', raw.strip()) if raw.strip() else []
+            for h in raw or []:
+                h = self._norm_host(h)
+                if h and h not in ext_hosts:
+                    ext_hosts.append(h)
+        except Exception:
+            ext_hosts, cookie = [], ""
+        if ext_hosts:
+            # ext 域名排第一，其后跟默认域名（去重）
+            self.hosts = ext_hosts + [h for h in self.hosts
+                                      if h not in ext_hosts]
+            self.host = self.hosts[0]
+            # ext 未被拉黑时记为类级可用域名，确保 _fetch 也先试它；
+            # 若它刚失败被拉黑 60 秒，则保留上次可用域名优先，不硬撞
+            with type(self)._lock:
+                if type(self)._bad_hosts.get(ext_hosts[0], 0) <= time.time():
+                    type(self)._good_host = ext_hosts[0]
+        self.header["Referer"] = self.host + "/"
+        if cookie:
+            self.header["Cookie"] = cookie
+
+    # ---------- 请求（照 51吃瓜 _fetch 模式） ----------
+    def _session(self):
+        cls = type(self)
+        if cls._session_obj is None:
+            import requests
+            with cls._lock:
+                if cls._session_obj is None:
+                    cls._session_obj = requests.Session()
+        return cls._session_obj
+
+    def _ordered_hosts(self):
+        """ext/默认顺序为底，类级可用域名排第一，拉黑中的域名排最后。"""
+        cls = type(self)
+        hs = []
+        for h in list(getattr(self, "hosts", None) or cls._default_hosts):
+            if h and h not in hs:
+                hs.append(h)
+        good = cls._good_host
+        if good:
+            if good in hs:
+                hs.remove(good)
+            hs.insert(0, good)
+        now = time.time()
+        hs.sort(key=lambda h: 1 if cls._bad_hosts.get(h, 0) > now else 0)
+        return hs
+
+    def _mark_good(self, host):
+        cls = type(self)
+        with cls._lock:
+            cls._good_host = host
+            cls._bad_hosts.pop(host, None)
+        self.host = host
+        self.header["Referer"] = host + "/"
+
+    def _mark_bad(self, host):
+        cls = type(self)
+        with cls._lock:
+            cls._bad_hosts[host] = time.time() + 60
+            if cls._good_host == host:
+                cls._good_host = ""
+
+    def _fetch_once(self, url, deadline, referer=""):
+        """单请求 timeout(1, 2.5)（临近总时限时收紧读超时），stream 读取。
+        返回 (状态码, 文本)。不用壳 fetch（无超时会转圈挂起）。"""
+        rem = deadline - time.time()
+        read = max(0.8, min(2.5, rem - 0.5))
+        headers = dict(self.header)
+        if referer:
+            headers["Referer"] = referer
+        rsp = self._session().get(url, headers=headers,
+                                  timeout=(1, read), verify=False,
+                                  stream=True)
+        try:
+            chunks, size = [], 0
+            for chunk in rsp.iter_content(65536):
+                if chunk:
+                    chunks.append(chunk)
+                    size += len(chunk)
+                if size > 1500000 or time.time() > deadline:
+                    break
+            return rsp.status_code, b"".join(chunks).decode("utf-8", "ignore")
+        finally:
+            rsp.close()
+
+    @staticmethod
+    def _valid_page(status, text):
+        if status != 200 or not text or len(text) <= 5000:
+            return False
+        low = text.lower()
+        if any(k in low for k in ("just a moment", "cf-challenge",
+                                  "attention required",
+                                  "verify you are human")):
+            return False
+        return "video_key=" in text or "91porn" in low
+
+    def _discover_hosts(self, deadline):
+        """现有域名全挂时，从永久入口 91pornd.com 抓最新国内镜像。
+        每小时最多自动找一次，且必须在本次总时限内完成。"""
+        cls = type(self)
+        now = time.time()
+        if now - cls._last_discover < 3600 or deadline - now < 1.5:
+            return []
+        cls._last_discover = now
+        try:
+            _, page = self._fetch_once("https://91pornd.com/", deadline)
         except Exception:
             return []
+        found = []
         for m in re.finditer(
                 r'https://([a-z0-9.-]+\.cc)(?:/comic/index/(?:av|video))',
                 page or ""):
             cand = "https://" + m.group(1)
             if cand not in found and cand not in self.hosts:
                 found.append(cand)
-        adopted = []
         for cand in found[:4]:
-            try:
-                page = self._fetch_once(cand + "/comic/index/video?category=play")
-            except Exception:
-                continue
-            if page and "video_key=" in page and len(page) > 5000:
-                adopted.append(cand)
+            if deadline - time.time() < 1:
                 break
-        if adopted:
-            self.hosts = adopted + self.hosts
-            self.host = adopted[0]
-            self.header["Referer"] = self.host + "/"
-            self._cache.clear()
-        return adopted
-
-    def _fetch(self, path, _retry=True):
-        cached = self._cache.get(path)
-        if cached and time.time() - cached[0] < self._cache_ttl:
-            return cached[1]
-        candidates = []
-        for h in [self.host] + list(self.hosts):
-            if h and h not in candidates:
-                candidates.append(h)
-        last_err = None
-        for host in candidates:
             try:
-                text = self._fetch_once(host + path)
-            except Exception as e:
-                last_err = e
+                status, page = self._fetch_once(
+                    cand + "/comic/index/video?category=play",
+                    deadline, referer=cand + "/")
+            except Exception:
+                self._mark_bad(cand)
                 continue
-            low = text.lower()
-            if any(k in low for k in ("just a moment", "cf-challenge",
-                                      "attention required",
-                                      "verify you are human")):
-                last_err = IOError("browser verification page from " + host)
-                continue
-            if text and len(text) > 5000 and (
-                    "video_key=" in text or "91porn" in low):
-                if host != self.host:
-                    self.host = host
-                    self.header["Referer"] = host + "/"
-                self._cache[path] = (time.time(), text)
-                return text
-            last_err = IOError("unexpected page from " + host)
-        if _retry and self._discover_hosts():
-            return self._fetch(path, _retry=False)
-        raise last_err or IOError("no host configured")
+            if self._valid_page(status, page) and "video_key=" in page:
+                self.hosts = [cand] + [h for h in self.hosts if h != cand]
+                self._mark_good(cand)
+                return [cand]
+            self._mark_bad(cand)
+        return []
+
+    def _fetch(self, path):
+        """总时限 6 秒：缓存(30分钟) -> 可用域名优先 -> 逐域名试，
+        坏域名拉黑 60 秒排最后；全挂且时限内有余量才发现新镜像。
+        全失败时返回过期缓存（有的话），否则空串，不抛错挂起。"""
+        cls = type(self)
+        with cls._lock:
+            hit = cls._cache.get(path)
+        if hit and time.time() - hit[0] < cls._cache_ttl:
+            return hit[1]
+        deadline = time.time() + 6
+
+        def attempt(hosts):
+            for host in hosts:
+                if deadline - time.time() < 1:
+                    break
+                try:
+                    status, text = self._fetch_once(
+                        host + path, deadline, referer=host + "/")
+                except Exception:
+                    self._mark_bad(host)
+                    continue
+                if self._valid_page(status, text):
+                    self._mark_good(host)
+                    with cls._lock:
+                        cls._cache[path] = (time.time(), text)
+                    return text
+                self._mark_bad(host)
+            return None
+
+        hosts = self._ordered_hosts()
+        # 域名全在拉黑中：先给发现新镜像一个机会，别把时限耗在重试坏域名上
+        if hosts and all(cls._bad_hosts.get(h, 0) > time.time()
+                         for h in hosts):
+            adopted = self._discover_hosts(deadline)
+            if adopted:
+                hosts = self._ordered_hosts()
+        text = attempt(hosts)
+        if text is None and deadline - time.time() >= 1.5:
+            adopted = self._discover_hosts(deadline)
+            if adopted:
+                text = attempt(adopted)
+        if text is not None:
+            return text
+        return hit[1] if hit else ""
 
     # ---------- 列表解析 ----------
     def _parse_cards(self, page):
@@ -292,18 +413,21 @@ class Spider(_BaseSpider):
         return self._list_result(videos, pg)
 
     def _playback(self, video_id, referer_path):
-        """POST /api/videos/{id}/playback 取 m3u8 直链 + CDN 鉴权头。"""
-        candidates = []
-        for h in [self.host] + list(self.hosts):
-            if h and h not in candidates:
-                candidates.append(h)
-        for host in candidates:
+        """POST /api/videos/{id}/playback 取 m3u8 直链 + CDN 鉴权头。
+        同 _fetch：总时限 6 秒、单请求 timeout(1, 2.5)、可用域名优先。
+        播放接口失败不拉黑域名（页面可能仍可用）。"""
+        deadline = time.time() + 6
+        for host in self._ordered_hosts():
+            rem = deadline - time.time()
+            if rem < 1:
+                break
             try:
                 rsp = self._session().post(
                     host + "/api/videos/%s/playback" % video_id,
                     json={},
                     headers=dict(self.header, Referer=host + referer_path),
-                    timeout=(3, 8), verify=False)
+                    timeout=(1, max(0.8, min(2.5, rem - 0.5))),
+                    verify=False)
                 data = (rsp.json() or {}).get("data") or {}
             except Exception:
                 continue
@@ -318,9 +442,7 @@ class Spider(_BaseSpider):
                     if cdn.get("app"):
                         headers["x-cdn-app"] = cdn["app"]
                 self._play_headers = headers
-                if host != self.host:
-                    self.host = host
-                    self.header["Referer"] = host + "/"
+                self._mark_good(host)
                 return url, headers
         return "", {}
 

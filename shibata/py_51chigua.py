@@ -8,6 +8,8 @@ import html
 import json
 import re
 import sys
+import threading
+import time
 from urllib.parse import quote, urljoin, urlparse
 
 sys.path.append('..')
@@ -18,26 +20,70 @@ _AD_RE = re.compile(r'(广告|推广|棋牌|博彩|赌场|彩票|开户|注册�
 
 
 class Spider(Spider):
-    _good_host = None
-    _dead_hosts = set()
-    _shared_cache = {}
+    # 类级状态（壳子每次新建实例也保留）：可用域名 / 坏域名拉黑到期 / 页面缓存 / 会话
+    _good_host = ''
+    _bad_hosts = {}          # host -> 拉黑到期时间戳（60 秒）
+    _shared_cache = {}       # path -> (时间戳, html)，30 分钟
+    _redirect_hosts = {}     # 跳转域名 -> 已验证的真实域名
+    _shared_session = None
+    _lock = threading.Lock()
+    # 默认域名照仓库 adult 源顺序（直连域名在前）；末尾两个为跳转域名，
+    # 直连全挂时靠它们发现新域名。ext 里填了域名则 ext 排第一。
+    _default_hosts = [
+        'https://c9kjq.lbppurfvw.cc', 'https://o0bf9.adsvdxesk.cc',
+        'https://gffyscvv.adsvdxesk.cc', 'https://awzqmld.lbppurfvw.cc',
+        'https://51cg1.com', 'https://chigua.com',
+        'https://51cgf39.com', 'https://cgicg25.com',
+    ]
+
     def getName(self):
         return '51吃瓜'
 
-    def init(self, extend=''):
-        self.hosts = ['https://51cgf39.com', 'https://cgicg25.com', 'https://chigua.com', 'https://51cg1.com']
-        self._page_cache = Spider._shared_cache
-        if Spider._good_host:
-            self.host = Spider._good_host
-        self.host = self.hosts[0]
+    @staticmethod
+    def _parse_ext_host(extend):
+        """extend 三种形态都认：字符串 URL/域名、dict、json 字符串。返回规范化 host 或 ''。"""
         try:
-            ext = (extend or '').strip()
+            ext = extend
+            if isinstance(ext, dict):
+                ext = ext.get('host') or ext.get('url') or ext.get('ext') or ''
+            ext = str(ext or '').strip()
             if ext.startswith('{'):
-                ext = json.loads(ext).get('host', '')
-            if ext.startswith('http'):
-                self.host = ext.rstrip('/')
+                data = json.loads(ext)
+                if isinstance(data, dict):
+                    ext = str(data.get('host') or data.get('url') or data.get('ext') or '').strip()
+                else:
+                    ext = str(data or '').strip()
+            if not ext:
+                return ''
+            if not ext.startswith('http'):
+                # 裸域名如 51cg1.com / www.xxx.cc/path 也认
+                if not re.match(r'^[\w-]+(\.[\w-]+)+(:\d+)?(/.*)?$', ext):
+                    return ''
+                ext = 'https://' + ext
+            p = urlparse(ext)
+            if p.scheme not in ('http', 'https') or '.' not in p.netloc:
+                return ''
+            return p.scheme + '://' + p.netloc
         except Exception:
-            pass
+            return ''
+
+    def init(self, extend=''):
+        self._ext_host = self._parse_ext_host(extend)
+        with Spider._lock:
+            good = Spider._good_host
+            # ext 是跳转域名且已发现真实域名时，直接用真实域名排第一，免每次多跳一程
+            effective_ext = Spider._redirect_hosts.get(self._ext_host, self._ext_host)
+        if effective_ext:
+            self.hosts = [effective_ext] + [h for h in self._default_hosts if h != effective_ext]
+            self.host = effective_ext
+        else:
+            self.hosts = list(self._default_hosts)
+            if good:
+                if good in self.hosts:
+                    self.hosts.remove(good)
+                self.hosts.insert(0, good)
+            self.host = self.hosts[0]
+        self._page_cache = Spider._shared_cache
         self.headers = {
             'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 '
                           '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
@@ -52,10 +98,13 @@ class Spider(Spider):
             'Sec-Fetch-Site': 'same-origin',
             'Upgrade-Insecure-Requests': '1',
         }
+        # 类级共享会话：新实例复用连接，省 TLS 握手；请求头逐请求传，不写进会话
         try:
             import requests
-            self.session = requests.Session()
-            self.session.headers.update(self.headers)
+            with Spider._lock:
+                if Spider._shared_session is None:
+                    Spider._shared_session = requests.Session()
+            self.session = Spider._shared_session
         except Exception:
             self.session = None
         # 不收录涉及未成年暗示 / 偷拍 / 换脸 / 去衣 / 泄露类标题
@@ -89,8 +138,10 @@ class Spider(Spider):
         if session is None:
             try:
                 import requests
-                session = requests.Session()
-                session.headers.update(self.headers)
+                with Spider._lock:
+                    if Spider._shared_session is None:
+                        Spider._shared_session = requests.Session()
+                session = Spider._shared_session
             except Exception:
                 session = None
             self.session = session
@@ -137,50 +188,100 @@ class Spider(Spider):
                 'header': json.dumps(self.headers)}
 
     def _fetch(self, url):
-        path = url if url.startswith('http') else url
+        # 照仓库 adult 源 _fetch 模式：总时限 6 秒、单请求 timeout(1, 2.5)、
+        # stream 读取限 1.5MB、30 分钟缓存、坏域名类级拉黑 60 秒、
+        # 类级记住可用域名下次排第一（ext 域名在 init 已排第一，此处不覆盖）。
+        path = str(url or '')
         if path.startswith('http'):
-            from urllib.parse import urlparse as _up
-            _p = _up(path); path = _p.path + (('?' + _p.query) if _p.query else '')
-        import time as _t
-        _hit = self._page_cache.get(path)
-        if _hit and _t.time() - _hit[0] < 300:
-            return _hit[1]
+            p = urlparse(path)
+            path = p.path + (('?' + p.query) if p.query else '')
+        if not path.startswith('/'):
+            path = '/' + path
         session = self._get_session()
         if session is None:
             return ''
-        _order = ([Spider._good_host] if Spider._good_host else []) + [self.host] + [h for h in self.hosts if h != self.host]
-        for host in [h for h in dict.fromkeys(_order) if h and h not in Spider._dead_hosts]:
+        with Spider._lock:
+            hit = Spider._shared_cache.get(path)
+        if hit and time.time() - hit[0] < 1800:
+            return hit[1]
+        hosts = list(self.hosts)
+        with Spider._lock:
+            good = Spider._good_host
+            bad = dict(Spider._bad_hosts)
+            redirect = dict(Spider._redirect_hosts)
+        if not self._ext_host and good:
+            # 无 ext 时可用域名排第一（ext 时 init 已把 ext/其真实域名排第一）
+            if good in hosts:
+                hosts.remove(good)
+            hosts.insert(0, good)
+        # 跳转域名换成已发现的真实域名
+        hosts = [redirect.get(h, h) for h in hosts]
+        hosts = list(dict.fromkeys(hosts))
+        now = time.time()
+        # 拉黑中的排后面（全拉黑时仍按原序试，不直接放弃）
+        hosts.sort(key=lambda h: 1 if bad.get(h, 0) > now else 0)
+        deadline = time.time() + 6
+        tried = set()
+        queue = list(hosts)
+        pending_redirect = {}  # 真实域名 -> 跳转域名，验证成功后才记映射
+        while queue:
+            host = queue.pop(0)
+            if host in tried:
+                continue
+            tried.add(host)
+            rem = deadline - time.time()
+            if rem < 1:
+                break
             try:
-                rsp = session.get(host + path, headers=dict(self.headers, Referer=host + '/'),
-                                  timeout=(2, 5), verify=False,
-                                  proxies=session.proxies or None)
-                rsp.encoding = 'utf-8'
-                text = rsp.text or ''
-                # 国内域名 JS 跳转页：跟随到真实域名
-                if len(text) < 2000 and '加载' in text:
+                rsp = session.get(
+                    host + path,
+                    headers=dict(self.headers, Referer=host + '/'),
+                    timeout=(1, max(0.8, min(2.5, rem - 0.5))),
+                    verify=False, stream=True,
+                    proxies=session.proxies or None)
+                chunks, size = [], 0
+                for chunk in rsp.iter_content(65536):
+                    if chunk:
+                        chunks.append(chunk)
+                        size += len(chunk)
+                    if time.time() > deadline or size > 1500000:
+                        break
+                status = rsp.status_code
+                rsp.close()
+                text = b''.join(chunks).decode('utf-8', 'ignore')
+                low = text[:4000].lower()
+                if (status == 200 and len(text) > 500
+                        and 'checkpoint' not in low and 'just a moment' not in low
+                        and ('/archives/' in text or 'post-card' in text or 'm3u8' in text)):
+                    with Spider._lock:
+                        Spider._good_host = host
+                        Spider._bad_hosts.pop(host, None)
+                        Spider._shared_cache[path] = (time.time(), text)
+                        if host in pending_redirect:
+                            Spider._redirect_hosts[pending_redirect[host]] = host
+                    self.host = host
+                    self.headers['Referer'] = host + '/'
+                    return text
+                # 跳转域名的小页面：提取真实域名插到队首继续试，不拉黑跳转域名；
+                # 真实域名验证成功后才记映射，下次 init/_fetch 直接用它
+                if len(text) < 2000:
                     m = re.search(r'href="(https?://[^"]+)"', text)
                     if m:
-                        target = html.unescape(m.group(1))
-                        from urllib.parse import urlparse as _up2
-                        real = _up2(target).scheme + '://' + _up2(target).netloc
-                        rsp = session.get(target, headers=dict(self.headers, Referer=real + '/'),
-                                          timeout=(2, 5), verify=False,
-                                          proxies=session.proxies or None)
-                        rsp.encoding = 'utf-8'; text = rsp.text or ''
-                        if len(text) > 5000 and ('post-card' in text or 'archives/' in text):
-                            self.host = real; Spider._good_host = real
-                            if real not in self.hosts: self.hosts.insert(0, real)
-                            self._page_cache[path] = (__import__('time').time(), text)
-                            return text
-                        Spider._dead_hosts.add(host); continue
-                if len(text) > 5000:
-                    if host != self.host:
-                        self.host = host; Spider._good_host = host; self.headers['Referer'] = host + '/'
-                    self._page_cache[path] = (__import__('time').time(), text)
-                    return text
+                        tp = urlparse(html.unescape(m.group(1)))
+                        real = tp.scheme + '://' + tp.netloc
+                        if real and real != host and '.' in tp.netloc:
+                            pending_redirect[real] = host
+                            if real not in tried:
+                                queue.insert(0, real)
+                            continue
+                raise ValueError('invalid page from %s' % host)
             except Exception:
-                continue
-        return ''
+                with Spider._lock:
+                    Spider._bad_hosts[host] = time.time() + 60
+                    if Spider._good_host == host:
+                        Spider._good_host = ''
+        # 全失败：有过期缓存也先顶上，没有才返回空
+        return hit[1] if hit else ''
 
     @staticmethod
     def _clean(text):
@@ -249,12 +350,14 @@ class Spider(Spider):
     def homeContent(self, filter=False):
         return {'class': [{'type_id': t, 'type_name': n} for t, n in self.classes], 'filters': {}, 'list': []}
     def homeVideoContent(self):
-        items = self._parse_list(self._fetch('/category/wpcz/1/'))
+        items = self._parse_list(self._fetch('/category/wpcz/'))
         return {'list': items[:40]}
 
     def categoryContent(self, tid, pg, filter, extend):
         pg = int(pg or 1)
-        page = self._fetch('/category/%s/%s/' % (tid, pg))
+        # 第 1 页用 /category/{slug}/，/1/ 会 301 多跳一程（仓库源同此格式）
+        page = self._fetch('/category/%s/' % tid if pg == 1
+                           else '/category/%s/%s/' % (tid, pg))
         items = self._parse_list(page)
         pages = [int(x) for x in re.findall(r'/category/%s/(\d+)/' % re.escape(str(tid)), page)]
         pagecount = max(pages) if pages else pg

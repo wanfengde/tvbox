@@ -6,7 +6,8 @@ init / homeContent / homeVideoContent / categoryContent /
 detailContent / searchContent / playerContent。
 
 站点为成人站点，仅供成年用户在当地法律允许的范围内使用。
-ext 可传 JSON 字符串覆盖配置，例如：
+ext 可直接传域名字符串（排第一优先尝试）："https://www.xvideos.com"
+也可传 JSON 字符串 / dict 覆盖配置，例如：
 {"host": "https://www.xvideos.com"}
 或多域名自动切换（第一个能打开的会被记住）：
 {"hosts": ["https://镜像域名1", "https://镜像域名2", "https://www.xvideos.com"]}
@@ -17,8 +18,8 @@ import time
 import html
 import json
 import re
+import threading
 import urllib.parse
-import urllib.request
 
 import sys
 sys.path.append('..')
@@ -62,8 +63,12 @@ class Spider(_BaseSpider):
         "sec-ch-ua-mobile": "?1",
         "sec-ch-ua-platform": '"Android"',
     }
-    _cache = {}
-    _cache_ttl = 300
+    _DEFAULT_HOSTS = tuple(hosts)
+    _C = {}          # 类级页面缓存 path -> (ts, text)，30 分钟
+    _G = ''          # 类级记住的可用域名
+    _B = {}          # 类级坏域名拉黑 host -> 解封时间戳（60 秒）
+    _SE = None       # 类级共享 requests Session
+    _L = threading.Lock()
 
     # tid 直接编码列表路径，分页时在末尾追加页码（站点页码从 0 开始）
     categories = [
@@ -125,151 +130,129 @@ class Spider(_BaseSpider):
             super().init(extend)
         except Exception:
             pass
-        if extend:
-            try:
-                cfg = json.loads(extend) if isinstance(extend, str) else extend
-                if isinstance(cfg, dict):
-                    hosts = cfg.get("hosts") or (
-                        [cfg["host"]] if cfg.get("host") else None
-                    )
-                    if hosts:
-                        self.hosts = [
-                            str(h).rstrip("/") for h in hosts if str(h).strip()
-                        ]
-                        self.host = self.hosts[0]
-                        self.header["Referer"] = self.host + "/"
-                    if cfg.get("cookie"):
-                        self.header["Cookie"] = str(cfg["cookie"])
-            except Exception:
-                pass
-
-    # ---------- 基础请求 ----------
-    def _fetch_once(self, url, _depth=0):
-        # 用 requests 会话（带超时），不用壳 fetch（无超时会转圈挂起）
-        text = None
+        self.hosts = list(self._DEFAULT_HOSTS)
+        self.host = self.hosts[0]
+        self.header = dict(type(self).header)
+        # ext 解析：域名字符串 / dict / JSON 字符串，ext 域名排第一
+        try:
+            cfg = extend
+            if isinstance(cfg, str):
+                cfg = cfg.strip()
+                if cfg.startswith("{"):
+                    cfg = json.loads(cfg)
+            ext_hosts = []
+            cookie = ""
+            if isinstance(cfg, dict):
+                raw = (cfg.get("hosts") or cfg.get("host")
+                       or cfg.get("ext") or cfg.get("url") or "")
+                if isinstance(raw, str) and raw.strip().startswith("{"):
+                    raw = json.loads(raw)
+                    if isinstance(raw, dict):
+                        raw = raw.get("hosts") or raw.get("host") or ""
+                ext_hosts = raw if isinstance(raw, (list, tuple)) else [raw]
+                cookie = cfg.get("cookie") or ""
+            elif isinstance(cfg, str) and cfg:
+                ext_hosts = [cfg]
+            norm = []
+            for h in ext_hosts:
+                h = str(h or "").strip().rstrip("/")
+                if not h:
+                    continue
+                if not h.startswith(("http://", "https://")):
+                    h = "https://" + h
+                if h not in norm:
+                    norm.append(h)
+            if norm:
+                self.hosts = norm + [h for h in self.hosts if h not in norm]
+                self.host = self.hosts[0]
+            if cookie:
+                self.header["Cookie"] = str(cookie)
+        except Exception:
+            pass
+        self.header["Referer"] = self.host + "/"
         try:
             import requests
-            sess = getattr(self, "_sess", None)
-            if sess is None:
-                sess = requests.Session()
-                self._sess = sess
-            rsp = sess.get(url, headers=self.header, timeout=(3, 6),
-                           verify=False)
-            rsp.encoding = rsp.apparent_encoding or "utf-8"
-            text = rsp.text
+            with type(self)._L:
+                if type(self)._SE is None:
+                    type(self)._SE = requests.Session()
+            self.session = type(self)._SE
         except Exception:
-            req = urllib.request.Request(url, headers=self.header)
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                charset = resp.headers.get_content_charset() or "utf-8"
-                raw = resp.read()
-                if resp.headers.get("Content-Encoding", "").lower() == "gzip":
-                    import gzip as _gzip
-                    raw = _gzip.decompress(raw)
-                text = raw.decode(charset, "ignore")
-        # 国内域名常是 JS 跳转页（加载中...），跟随跳转到真实域名
-        if text and _depth < 3 and len(text) < 2000:
-            m = re.search(r'href="(https?://[^"]+)"', text)
-            if m and ("加载" in text or "location" in text.lower()):
-                target = html.unescape(m.group(1))
-                parsed = urllib.parse.urlparse(target)
-                self.host = parsed.scheme + "://" + parsed.netloc
-                if self.host not in self.hosts:
-                    self.hosts.insert(0, self.host)
-                self.header["Referer"] = self.host + "/"
-                return self._fetch_once(target, _depth + 1)
-        return text
+            self.session = None
 
-    # ---------- 自动发现新域名 ----------
-    _discover_urls = ['https://www.xvideos.com/', 'https://html.duckduckgo.com/html/?q=xvideos+official+mirror+domain']
-    _discover_pattern = '(?:www\\.)?xvideos\\d*\\.(?:com|es|net|org)'
-    _discover_keywords = ['xvideos']
-    _last_discover = 0
-
-    def _discover_hosts(self):
-        """现有域名全挂时自动找新域名：抓永久域名/公告页/搜索结果，
-        提取候选域名，逐个打开首页验证像本站才采用，并记住。
-        每小时最多自动找一次，避免反复重试拖慢加载。"""
-        now = time.time()
-        if now - getattr(self, "_last_discover", 0) < 3600:
-            return []
-        self._last_discover = now
-        known = set()
-        for h in list(self.hosts) + [self.host]:
-            if h:
-                known.add(urllib.parse.urlparse(h).netloc.lower())
-        found = []
-        for url in self._discover_urls:
+    # ---------- 基础请求（照 chigua51_v12 _fetch 模式） ----------
+    # 总时限 6 秒；单请求 timeout(1, 2.5) 且不超过剩余时限；
+    # stream 分块读取；30 分钟类级缓存；坏域名类级拉黑 60 秒（排最后）；
+    # 类级记住可用域名，后续请求排第一。
+    def _fetch(self, url):
+        C = type(self)
+        if getattr(self, "session", None) is None:
             try:
-                page = self._fetch_once(url)
+                import requests
+                with C._L:
+                    if C._SE is None:
+                        C._SE = requests.Session()
+                self.session = C._SE
             except Exception:
-                continue
-            for domain in re.findall(self._discover_pattern, page or "", re.I):
-                domain = domain.lower().strip(".")
-                if domain in known or domain in found:
-                    continue
-                found.append(domain)
-            if found:
-                break
-        adopted = []
-        for domain in found[:8]:
-            for scheme in ("https://", "http://"):
-                candidate = scheme + domain
-                try:
-                    page = self._fetch_once(candidate + "/")
-                except Exception:
-                    continue
-                low = (page or "").lower()
-                if page and len(page) > 500 and any(
-                        k.lower() in low for k in self._discover_keywords):
-                    adopted.append(candidate)
-                    break
-            if len(adopted) >= 3:
-                break
-        if adopted:
-            self.hosts = adopted + [h for h in self.hosts
-                                    if h not in adopted]
-            self.host = adopted[0]
-            self.header["Referer"] = self.host + "/"
-            self._cache.clear()
-        return adopted
-
-    def _fetch(self, url, _retry=True):
-        # 多域名自动切换：把 URL 的域名依次换成 hosts 里的每个，
-        # 第一个成功且像本站页面的域名会被记住，后续请求直接用它。
-        parsed = urllib.parse.urlparse(url)
+                return ""
+        parsed = urllib.parse.urlparse(str(url or ""))
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query
-        cached = self._cache.get(path)
-        if cached and time.time() - cached[0] < self._cache_ttl:
-            return cached[1]
-        candidates = []
-        for h in [self.host] + list(self.hosts):
-            if h not in candidates:
-                candidates.append(h)
-        last_err = None
-        for host in candidates:
+        with C._L:
+            hit = C._C.get(path)
+        if hit and time.time() - hit[0] < 1800:
+            return hit[1]
+        hs = list(getattr(self, "hosts", None) or self._DEFAULT_HOSTS)
+        if C._G in hs:
+            hs.remove(C._G)
+            hs.insert(0, C._G)
+        now = time.time()
+        hs.sort(key=lambda h: 1 if C._B.get(h, 0) > now else 0)
+        dl = time.time() + 6
+        for host in hs:
+            rem = dl - time.time()
+            if rem < 1:
+                break
             try:
-                text = self._fetch_once(host + path)
-            except Exception as e:
-                last_err = e
-                continue
-            low = text.lower() if text else ""
-            if any(k in low for k in ("just a moment", "cf-challenge",
-                                      "attention required", "verify you are human")):
-                last_err = IOError("browser verification page from " + host)
-                continue
-            if text and ("thumb-block" in text or "setVideo" in text
-                         or "xvideos" in low):
-                if host != self.host:
-                    self.host = host
-                    self.header["Referer"] = host + "/"
-                self._cache[path] = (time.time(), text)
-                return text
-            last_err = IOError("unexpected page from " + host)
-        if _retry and self._discover_hosts():
-            return self._fetch(url, _retry=False)
-        raise last_err or IOError("all hosts failed")
+                r = self.session.get(
+                    host + path,
+                    headers=dict(self.header, Referer=host + "/"),
+                    timeout=(min(1, max(0.2, rem - 0.5)),
+                             max(0.5, min(2.5, rem - 0.5))),
+                    verify=False, stream=True)
+                ch = []
+                sz = 0
+                for c in r.iter_content(65536):
+                    if c:
+                        ch.append(c)
+                        sz += len(c)
+                    if time.time() > dl or sz > 2500000:
+                        break
+                status = r.status_code
+                r.close()
+                tx = b"".join(ch).decode("utf-8", "ignore")
+                low = tx[:4000].lower()
+                if not (status == 200 and len(tx) > 500
+                        and "just a moment" not in low
+                        and "cf-challenge" not in low
+                        and "attention required" not in low
+                        and "verify you are human" not in low
+                        and ("thumb-block" in tx or "setVideo" in tx
+                             or "xvideos" in tx.lower())):
+                    raise ValueError("unexpected page from " + host)
+                with C._L:
+                    C._G = host
+                    C._B.pop(host, None)
+                    C._C[path] = (time.time(), tx)
+                self.host = host
+                self.header["Referer"] = host + "/"
+                return tx
+            except Exception:
+                with C._L:
+                    C._B[host] = time.time() + 60
+                    if C._G == host:
+                        C._G = ""
+        return hit[1] if hit else ""
 
     def _abs(self, url):
         if not url:
