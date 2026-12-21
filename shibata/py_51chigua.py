@@ -19,7 +19,8 @@ class Spider(Spider):
         return '51吃瓜'
 
     def init(self, extend=''):
-        self.hosts = ['https://51cgf39.com', 'https://51cg1.com', 'https://chigua.com', 'https://cgicg25.com']
+        self.hosts = ['https://chigua.com', 'https://51cg1.com', 'https://51cgf39.com', 'https://cgicg25.com']
+        self._page_cache = {}
         self.host = self.hosts[0]
         try:
             ext = (extend or '').strip()
@@ -123,13 +124,17 @@ class Spider(Spider):
         if path.startswith('http'):
             from urllib.parse import urlparse as _up
             _p = _up(path); path = _p.path + (('?' + _p.query) if _p.query else '')
+        import time as _t
+        _hit = self._page_cache.get(path)
+        if _hit and _t.time() - _hit[0] < 300:
+            return _hit[1]
         session = self._get_session()
         if session is None:
             return ''
         for host in [self.host] + [h for h in self.hosts if h != self.host]:
             try:
                 rsp = session.get(host + path, headers=dict(self.headers, Referer=host + '/'),
-                                  timeout=(4, 8), verify=False,
+                                  timeout=(3, 6), verify=False,
                                   proxies=session.proxies or None)
                 rsp.encoding = 'utf-8'
                 text = rsp.text or ''
@@ -141,17 +146,19 @@ class Spider(Spider):
                         from urllib.parse import urlparse as _up2
                         real = _up2(target).scheme + '://' + _up2(target).netloc
                         rsp = session.get(target, headers=dict(self.headers, Referer=real + '/'),
-                                          timeout=(4, 8), verify=False,
+                                          timeout=(3, 6), verify=False,
                                           proxies=session.proxies or None)
                         rsp.encoding = 'utf-8'; text = rsp.text or ''
                         if len(text) > 5000 and ('post-card' in text or 'archives/' in text):
                             self.host = real
                             if real not in self.hosts: self.hosts.insert(0, real)
+                            self._page_cache[path] = (__import__('time').time(), text)
                             return text
                         continue
                 if len(text) > 5000:
                     if host != self.host:
                         self.host = host; self.headers['Referer'] = host + '/'
+                    self._page_cache[path] = (__import__('time').time(), text)
                     return text
             except Exception:
                 continue

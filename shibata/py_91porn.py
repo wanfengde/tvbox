@@ -111,7 +111,7 @@ class Spider(_BaseSpider):
             if sess is None:
                 sess = requests.Session()
                 self._sess = sess
-            rsp = sess.get(url, headers=self.header, timeout=(4, 8),
+            rsp = sess.get(url, headers=self.header, timeout=(3, 6),
                            verify=False)
             rsp.encoding = rsp.apparent_encoding or "utf-8"
             text = rsp.text
