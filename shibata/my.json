@@ -124,6 +124,42 @@
       "header": {
         "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
       }
+    },
+    {
+      "key": "haijiao",
+      "name": "🌊海角社区┃爆料🌊",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/wanfengde/tvbox/main/shibata/py_haijiao.py",
+      "searchable": 1,
+      "quickSearch": 0,
+      "filterable": 0,
+      "changeable": 1,
+      "style": {
+        "type": "rect",
+        "ratio": 1.78
+      },
+      "ext": "https://haijiaohd.wiki",
+      "header": {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+      }
+    },
+    {
+      "key": "haosemiao",
+      "name": "🐱好色猫┃秒播🐱",
+      "type": 3,
+      "api": "https://gh-proxy.com/https://raw.githubusercontent.com/wanfengde/tvbox/main/shibata/py_haosemiao.py",
+      "searchable": 1,
+      "quickSearch": 0,
+      "filterable": 0,
+      "changeable": 1,
+      "style": {
+        "type": "rect",
+        "ratio": 1.78
+      },
+      "ext": "https://haosemao.sbs",
+      "header": {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+      }
     }
   ]
 }
