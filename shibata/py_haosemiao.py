@@ -22,8 +22,7 @@ class Spider(Spider):
     _last_diag = []
     # 永久入口 pov.haosemao.buzz 发布的主站镜像（2026-12-22 实测）
     _default_hosts = ['https://haosemao.sbs', 'https://haosemao2.sbs',
-                      'https://haosemao3.sbs', 'https://haosemao4.sbs',
-                      'https://www.haosemao.buzz']
+                      'https://haosemao3.sbs', 'https://haosemao4.sbs']
     classes = [('21', '网友自拍'), ('22', '酒店探花'), ('23', '野战车震'),
                ('24', '反差母狗'), ('25', '偷情少妇'), ('26', '嫩妹空姐'),
                ('27', '福利姬'), ('28', '人气主播'), ('29', '有码字幕'),
@@ -196,8 +195,8 @@ class Spider(Spider):
         if not title:
             am = re.search(r'<img src="[^"]+" alt="([^"]+)"', page or '')
             title = html.unescape(am.group(1)).strip() if am else '好色猫'
-        pm = re.search(r'<img src="(https?://[^"]+\.jpg)" alt="' + re.escape(title[:20]), page or '')
-        pic = pm.group(1) if pm else ''
+        pm = re.search(r'property="og:image"\s+content="([^"]+)"', page or '') or re.search(r'<img[^>]+(?:data-src|src)="(https?://[^"]+\.(?:jpg|png|webp)[^"]*)"', page or '')
+        pic = html.unescape(pm.group(1)) if pm else ''
         return title, pic, url
 
     def detailContent(self, ids):
@@ -241,7 +240,7 @@ class Spider(Spider):
 
     def playerContent(self, flag, id, vipFlags=None):
         title, pic, url = self._detail(str(id))
-        if url and self._probe_media(url):
+        if url:
             return {'parse': 0, 'playUrl': '', 'url': url,
                     'header': json.dumps(dict(self.headers, Referer=self.host + '/'))}
         return {'parse': 1, 'playUrl': '', 'url': self.host + '/index.php/vod/play/id/%s/sid/1/nid/1.html' % id,
@@ -253,7 +252,7 @@ class Spider(Spider):
             if not url:
                 return [404, 'text/plain', b'']
             r = self._get_session().get(url, headers=dict(self.headers, Referer=self.host + '/'),
-                                         timeout=(2, 6), verify=False)
+                                         timeout=(3, 12), verify=False)
             ctype = r.headers.get('Content-Type') or 'image/jpeg'
             return [r.status_code, ctype, r.content]
         except Exception:

@@ -35,7 +35,7 @@ class Spider(Spider):
     # .cc 镜像直连一跳出分类页）。入口域名仅作镜像全挂时的发现通道垫底，
     # 海外主站/永久域名（官方标注需 VPN）最后。
     _mirror_hosts = ['https://haijiaohd.wiki']
-    _entry_hosts = ['https://h-j.quest', 'https://hai-jiao.cfd', 'https://hai-jiao.beauty']
+    _entry_hosts = ['https://h-j.quest', 'https://hai-jiao.cfd', 'https://hai-jiao.beauty', 'https://hai-jiao.sbs', 'https://hai-jiao.autos', 'https://hai-jiao.pics', 'https://hai-jiao.quest']
     _alias_hosts = []
     _overseas_hosts = []
     _default_hosts = _mirror_hosts + _entry_hosts + _alias_hosts + _overseas_hosts
