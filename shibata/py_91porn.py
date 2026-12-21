@@ -33,7 +33,7 @@ _AD_RE = re.compile(r'(广告|推广|棋牌|博彩|赌场|彩票|开户|注册�
 class Spider(_BaseSpider):
     name = "91porn"
     host = "https://91porn.com"
-    hosts = ["https://91porn.com", "https://www.91porn.com"]
+    hosts = ["https://91porna.com", "https://91pornd.com", "https://91porn.com", "https://www.91porn.com"]
     header = {
         "User-Agent": (
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) "
