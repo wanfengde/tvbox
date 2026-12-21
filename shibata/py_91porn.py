@@ -27,6 +27,9 @@ except Exception:
             pass
 
 
+_AD_RE = re.compile(r'(广告|推广|棋牌|博彩|赌场|彩票|开户|注册送|下载APP|下载app|官方网址|最新地址|防走失|点击进入|福利群|加微信|加QQ|telegram|电报群)', re.I)
+
+
 class Spider(_BaseSpider):
     name = "91porn"
     host = "https://91porn.com"
@@ -266,7 +269,7 @@ class Spider(_BaseSpider):
                 "vod_pic": pic,
                 "vod_remarks": remarks,
             })
-        return videos
+        return [v for v in videos if not _AD_RE.search(v.get('vod_name',''))]
 
     def _list_result(self, path, pg):
         try:
