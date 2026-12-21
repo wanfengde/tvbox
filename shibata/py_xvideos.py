@@ -47,7 +47,7 @@ class Spider(_BaseSpider):
         "Referer": "https://www.xvideos.com/",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        "Accept-Encoding": "gzip, deflate",
+        "Accept-Encoding": "identity",
         "Upgrade-Insecure-Requests": "1",
         "Sec-Fetch-Dest": "document",
         "Sec-Fetch-Mode": "navigate",
@@ -153,7 +153,11 @@ class Spider(_BaseSpider):
         req = urllib.request.Request(url, headers=self.header)
         with urllib.request.urlopen(req, timeout=8) as resp:
             charset = resp.headers.get_content_charset() or "utf-8"
-            return resp.read().decode(charset, "ignore")
+            raw = resp.read()
+            if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                import gzip as _gzip
+                raw = _gzip.decompress(raw)
+            return raw.decode(charset, "ignore")
 
     # ---------- 自动发现新域名 ----------
     _discover_urls = ['https://www.xvideos.com/', 'https://html.duckduckgo.com/html/?q=xvideos+official+mirror+domain']
