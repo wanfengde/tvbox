@@ -85,24 +85,40 @@ class Spider(_BaseSpider):
                 pass
 
     # ---------- 请求 ----------
-    def _fetch_once(self, url):
-        fetch = getattr(super(), "fetch", None)
-        if callable(fetch):
-            rsp = fetch(url, headers=self.header)
-            text = getattr(rsp, "text", None)
-            if text:
-                return text
-            if isinstance(rsp, str) and rsp:
-                return rsp
-            raise IOError("empty response")
-        req = urllib.request.Request(url, headers=self.header)
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            charset = resp.headers.get_content_charset() or "utf-8"
-            raw = resp.read()
-            if resp.headers.get("Content-Encoding", "").lower() == "gzip":
-                import gzip as _gzip
-                raw = _gzip.decompress(raw)
-            return raw.decode(charset, "ignore")
+    def _fetch_once(self, url, _depth=0):
+        # 用 requests 会话（带超时），不用壳 fetch（无超时会转圈挂起）
+        text = None
+        try:
+            import requests
+            sess = getattr(self, "_sess", None)
+            if sess is None:
+                sess = requests.Session()
+                self._sess = sess
+            rsp = sess.get(url, headers=self.header, timeout=(4, 8),
+                           verify=False)
+            rsp.encoding = rsp.apparent_encoding or "utf-8"
+            text = rsp.text
+        except Exception:
+            req = urllib.request.Request(url, headers=self.header)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                charset = resp.headers.get_content_charset() or "utf-8"
+                raw = resp.read()
+                if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                    import gzip as _gzip
+                    raw = _gzip.decompress(raw)
+                text = raw.decode(charset, "ignore")
+        # 国内域名常是 JS 跳转页（加载中...），跟随跳转到真实域名
+        if text and _depth < 3 and len(text) < 2000:
+            m = re.search(r'href="(https?://[^"]+)"', text)
+            if m and ("加载" in text or "location" in text.lower()):
+                target = html.unescape(m.group(1))
+                parsed = urllib.parse.urlparse(target)
+                self.host = parsed.scheme + "://" + parsed.netloc
+                if self.host not in self.hosts:
+                    self.hosts.insert(0, self.host)
+                self.header["Referer"] = self.host + "/"
+                return self._fetch_once(target, _depth + 1)
+        return text
 
     # ---------- 自动发现新域名 ----------
     _discover_urls = ['https://html.duckduckgo.com/html/?q=91%E8%A7%86%E9%A2%91+91%E5%88%B6%E7%89%87%E5%8E%82+%E6%9C%80%E6%96%B0%E5%9C%B0%E5%9D%80', 'https://html.duckduckgo.com/html/?q=91%E7%9F%AD%E8%A7%86%E9%A2%91+%E5%AE%98%E7%BD%91']
@@ -299,26 +315,19 @@ class Spider(_BaseSpider):
 
     # ---------- TVBox 接口 ----------
     def homeContent(self, *args):
-        classes = []
-        data = self._api_get({"ac": "list"})
-        for c in (data or {}).get("class") or []:
-            if isinstance(c, dict) and c.get("type_name"):
-                classes.append({"type_name": str(c["type_name"]),
-                                "type_id": "t:" + str(c.get("type_id", ""))})
-        if not classes:
-            classes = [{"type_name": k, "type_id": "k:" + k}
-                       for k in self.keyword_categories]
-        videos = self._videos_from_json(
-            self._api_get({"ac": "videolist", "pg": 1}))
-        if not videos:
-            try:
-                videos = self._videos_from_html(self._fetch("/"))
-            except Exception:
-                videos = []
-        return {"class": classes, "filters": {}, "list": videos}
+        return {"class": [{"type_name": k, "type_id": "k:" + k}
+                          for k in self.keyword_categories],
+                "filters": {}, "list": []}
 
     def homeVideoContent(self, *args):
-        return {"list": self.homeContent().get("list", [])}
+        try:
+            videos = self._videos_from_json(
+                self._api_get({"ac": "videolist", "pg": 1}))
+            if not videos:
+                videos = self._videos_from_html(self._fetch("/"))
+            return {"list": videos}
+        except Exception:
+            return {"list": []}
 
     def categoryContent(self, *args):
         tid = str(args[0]) if args else "k:最新"

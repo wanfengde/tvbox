@@ -100,24 +100,40 @@ class Spider(_BaseSpider):
                 pass
 
     # ---------- 请求：多域名切换 + 缓存 + 验证页识别 ----------
-    def _fetch_once(self, url):
-        fetch = getattr(super(), "fetch", None)
-        if callable(fetch):
-            rsp = fetch(url, headers=self.header)
-            text = getattr(rsp, "text", None)
-            if text:
-                return text
-            if isinstance(rsp, str) and rsp:
-                return rsp
-            raise IOError("empty response")
-        req = urllib.request.Request(url, headers=self.header)
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            charset = resp.headers.get_content_charset() or "utf-8"
-            raw = resp.read()
-            if resp.headers.get("Content-Encoding", "").lower() == "gzip":
-                import gzip as _gzip
-                raw = _gzip.decompress(raw)
-            return raw.decode(charset, "ignore")
+    def _fetch_once(self, url, _depth=0):
+        # 用 requests 会话（带超时），不用壳 fetch（无超时会转圈挂起）
+        text = None
+        try:
+            import requests
+            sess = getattr(self, "_sess", None)
+            if sess is None:
+                sess = requests.Session()
+                self._sess = sess
+            rsp = sess.get(url, headers=self.header, timeout=(4, 8),
+                           verify=False)
+            rsp.encoding = rsp.apparent_encoding or "utf-8"
+            text = rsp.text
+        except Exception:
+            req = urllib.request.Request(url, headers=self.header)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                charset = resp.headers.get_content_charset() or "utf-8"
+                raw = resp.read()
+                if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                    import gzip as _gzip
+                    raw = _gzip.decompress(raw)
+                text = raw.decode(charset, "ignore")
+        # 国内域名常是 JS 跳转页（加载中...），跟随跳转到真实域名
+        if text and _depth < 3 and len(text) < 2000:
+            m = re.search(r'href="(https?://[^"]+)"', text)
+            if m and ("加载" in text or "location" in text.lower()):
+                target = html.unescape(m.group(1))
+                parsed = urllib.parse.urlparse(target)
+                self.host = parsed.scheme + "://" + parsed.netloc
+                if self.host not in self.hosts:
+                    self.hosts.insert(0, self.host)
+                self.header["Referer"] = self.host + "/"
+                return self._fetch_once(target, _depth + 1)
+        return text
 
     # ---------- 自动发现新域名 ----------
     _discover_urls = ['https://91porn.com/', 'https://html.duckduckgo.com/html/?q=91porn+%E6%9C%80%E6%96%B0%E5%9C%B0%E5%9D%80']
@@ -277,10 +293,7 @@ class Spider(_BaseSpider):
                       for n, t in self.categories],
             "filters": {},
         }
-        try:
-            result["list"] = self._parse_list(self._fetch("/index.php"))
-        except Exception:
-            result["list"] = []
+        result["list"] = []
         return result
 
     def homeVideoContent(self, *args):

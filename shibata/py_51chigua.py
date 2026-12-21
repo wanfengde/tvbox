@@ -30,7 +30,7 @@ except Exception:
 class Spider(_BaseSpider):
     name = "51吃瓜"
     host = ""
-    hosts = ["https://51cg1.com", "https://51cgf39.com", "https://chigua.com", "https://cgicg25.com"]
+    hosts = ["https://51cgf39.com", "https://51cg1.com", "https://chigua.com", "https://cgicg25.com"]
     host = hosts[0]
     header = {
         "User-Agent": (
@@ -81,24 +81,40 @@ class Spider(_BaseSpider):
                 pass
 
     # ---------- 请求 ----------
-    def _fetch_once(self, url):
-        fetch = getattr(super(), "fetch", None)
-        if callable(fetch):
-            rsp = fetch(url, headers=self.header)
-            text = getattr(rsp, "text", None)
-            if text:
-                return text
-            if isinstance(rsp, str) and rsp:
-                return rsp
-            raise IOError("empty response")
-        req = urllib.request.Request(url, headers=self.header)
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            charset = resp.headers.get_content_charset() or "utf-8"
-            raw = resp.read()
-            if resp.headers.get("Content-Encoding", "").lower() == "gzip":
-                import gzip as _gzip
-                raw = _gzip.decompress(raw)
-            return raw.decode(charset, "ignore")
+    def _fetch_once(self, url, _depth=0):
+        # 用 requests 会话（带超时），不用壳 fetch（无超时会转圈挂起）
+        text = None
+        try:
+            import requests
+            sess = getattr(self, "_sess", None)
+            if sess is None:
+                sess = requests.Session()
+                self._sess = sess
+            rsp = sess.get(url, headers=self.header, timeout=(4, 8),
+                           verify=False)
+            rsp.encoding = rsp.apparent_encoding or "utf-8"
+            text = rsp.text
+        except Exception:
+            req = urllib.request.Request(url, headers=self.header)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                charset = resp.headers.get_content_charset() or "utf-8"
+                raw = resp.read()
+                if resp.headers.get("Content-Encoding", "").lower() == "gzip":
+                    import gzip as _gzip
+                    raw = _gzip.decompress(raw)
+                text = raw.decode(charset, "ignore")
+        # 国内域名常是 JS 跳转页（加载中...），跟随跳转到真实域名
+        if text and _depth < 3 and len(text) < 2000:
+            m = re.search(r'href="(https?://[^"]+)"', text)
+            if m and ("加载" in text or "location" in text.lower()):
+                target = html.unescape(m.group(1))
+                parsed = urllib.parse.urlparse(target)
+                self.host = parsed.scheme + "://" + parsed.netloc
+                if self.host not in self.hosts:
+                    self.hosts.insert(0, self.host)
+                self.header["Referer"] = self.host + "/"
+                return self._fetch_once(target, _depth + 1)
+        return text
 
     # ---------- 自动发现新域名 ----------
     slug_categories = [('wpcz', '今日吃瓜'), ('rdsj', '热门大瓜'), ('bkdg', '必看大瓜'), ('whhl', '网红黑料'), ('whmx', '明星爆料'), ('hwcg', '海外吃瓜'), ('rrcg', '人人吃瓜'), ('cgxw', '吃瓜新闻'), ('ysyl', '成人视频'), ('thjx', '探花精选'), ('whhj', '网黄合集'), ('cbdj', 'AI成人短剧'), ('51djc', '51原创短剧'), ('jpdm', '精品动漫'), ('yczq', '原创博主'), ('mrdg', '吃瓜榜单'), ('qghj', '瓜友点播'), ('mrds', '每日大赛'), ('lldd', '伦理道德'), ('snsn', '骚男骚女'), ('ldcg', '领导干部'), ('jpll', '软萌甜妹'), ('sjb', '竞技吃瓜'), ('qubk', '吃瓜看戏'), ('dcbq', '擦边撩骚'), ('zzs', '性爱技巧'), ('51hd', '往期活动')]
