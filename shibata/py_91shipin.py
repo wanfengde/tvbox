@@ -1,18 +1,29 @@
 # -*- coding: utf-8 -*-
 """91视频（91porna 系）TVBox / 影视仓 Python 源。
 
-按 91porna 真实结构解析（2026-12-21 真站实测）：
-- 国内镜像优先：core.zfkdappyks.cc（大陆随机 .cc 镜像，实测最快），
-  其次 91porna.com 主域；镜像挂了自动从 91pornd.com 入口页发现新镜像
-- 列表：/comic/index/video?category=play|new_update|original|now_month_hot
-        /comic/index/av、/comic/av/relvideo?model=&type=theme|tag
-        搜索 /comic/index/search?keyword=&page=
-- 详情：/comic/index/detail?video_key=数字、/comic/index/avdetail?video_key=字母
-- 播放：POST /api/videos/{videoId}/playback -> data.streams.main（m3u8，
-  auth_key 已带在 URL 里）+ data.cdn 鉴权头（x-cdn-auth / x-cdn-app）
-- 真浏览器请求头 + 验证页换域名 + 30 分钟缓存（类级）+ 广告标题过滤
-- 请求层照 51吃瓜 _fetch 模式：总时限 6 秒、单请求 timeout(1, 2.5)、
-  stream 读取、坏域名类级拉黑 60 秒、类级记住可用域名优先
+2026-12-21 真站实测结构：
+- 国内镜像 core.zfkdappyks.cc 每请求 301 到随机子域 *.acdkrxsaba.cc；
+  必须记住跳转后的真实域名直连复用，否则每个分类都重新 DNS+TLS，
+  connect 超时 1 秒在国内极易失败（表现为只有首分类/推荐能加载，
+  因为它与 homeVideoContent 同路径命中缓存）。其次 91porna.com 主域；
+  全挂时从永久发布页 dizhi8.pages.dev 的 publish.js 解析当期 .cc
+  后缀+子域表拼候选，验证含 video_key= 才采用（旧入口 91pornd.com
+  已停放为 GoDaddy lander，不再使用）；发布页不可达再看主域页脚
+  「最新地址」。
+- 列表 /comic/index/video?category=play|new_update|original|now_month_hot
+  /comic/index/av、/comic/av/relvideo?model=&type=theme|tag
+  搜索 /comic/index/search?keyword=&page=
+- 详情 /comic/index/detail?video_key=数字、/comic/index/avdetail?video_key=字母
+- 播放 POST /api/videos/{videoId}/playback -> data.streams.main（m3u8，
+  auth_key 在 URL 里）+ data.cdn 鉴权头；playerContent 实拉验证
+  #EXTM3U 后才 parse:0，验证不过回退 parse:1 嗅探。
+- 封面为 AES-128-CBC 加密二进制（binary/octet-stream、无图片魔数），
+  前端 lazyload.js 解密：key/iv 为 16 字节 ASCII；优先取
+  new2.hfdqcn.cn 同路径 .webp 版（更小）解密，失败回退原图解密，
+  经 localProxy 返回真实 JPEG/WebP。
+- 请求层：总时限 6 秒、单请求 timeout(1, 2.5)、stream 读取、
+  30 分钟类级缓存、坏域名拉黑 60 秒、类级记住可用/跳转真实域名、
+  ext 域名排第一、真浏览器请求头、广告标题过滤、真实分页解析。
 
 ext 示例：字符串域名 "https://core.zfkdappyks.cc"（排第一），或
 {"host": "https://镜像"} / {"hosts": ["https://镜像1"], "cookie": ""}
@@ -28,13 +39,13 @@ import time
 import urllib.parse
 
 sys.path.append('..')
-try:
-    from base.spider import Spider as _BaseSpider
-except Exception:
-    class _BaseSpider(object):
-        def init(self, extend=""):
-            pass
+from base.spider import Spider
 
+try:
+    import urllib3
+    urllib3.disable_warnings()
+except Exception:
+    pass
 
 _AD_RE = re.compile(
     r'(广告|推广|棋牌|博彩|赌场|彩票|开户|注册送|下载APP|下载app|官方网址'
@@ -74,13 +85,12 @@ _CATEGORIES = [
 ]
 
 
-class Spider(_BaseSpider):
-    name = "91视频"
-    # 国内镜像排第一（实测播放接口 0.8 秒，主域 9.5 秒）
+class Spider(Spider):
+    # 国内镜像排第一；它会 301 到随机子域，真实域名记住后直连
     _default_hosts = ["https://core.zfkdappyks.cc", "https://91porna.com"]
     hosts = list(_default_hosts)
     host = hosts[0]
-    header = {
+    headers = {
         "User-Agent": (
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -97,20 +107,27 @@ class Spider(_BaseSpider):
         "sec-ch-ua": '"Chromium";v="120", "Google Chrome";v="120", "Android WebView";v="120"',
         "sec-ch-ua-mobile": "?1",
         "sec-ch-ua-platform": '"Android"',
-        "Referer": hosts[0] + "/",
+        "Referer": "https://core.zfkdappyks.cc/",
     }
-    # 类级状态：壳重建实例也不丢（照 51吃瓜 _C/_B/_G/_SE/_L）
+    header = headers
+    # 封面 AES-128-CBC（前端 lazyload.js CRYPTO_CONFIG，ASCII 16 字节）
+    IMG_KEY = b"f5d965df75336270"
+    IMG_IV = b"97b60394abc2fbe1"
+    _WEBP_BASE = "https://new2.hfdqcn.cn"
+    _WEBP_HOSTS = ("pic.hfdqcn.cn", "new.hfdqcn.cn", "image.hfdqcn.cn")
+    # 类级状态：壳重建实例也不丢
     _cache = {}            # path -> (时间戳, 页面文本)，30 分钟
     _cache_ttl = 1800
     _bad_hosts = {}        # 域名 -> 拉黑到期时间戳（60 秒）
-    _good_host = ""        # 最近验证可用的域名，优先试
+    _good_host = ""        # 最近验证可用的真实域名，优先直连
+    _redirect_hosts = {}   # 跳转域名 -> 已验证的真实域名
     _last_discover = 0
     _session_obj = None
     _lock = threading.Lock()
     _play_headers = {}
 
     def getName(self):
-        return self.name
+        return "91视频"
 
     @staticmethod
     def _norm_host(h):
@@ -127,10 +144,10 @@ class Spider(_BaseSpider):
             super().init(extend)
         except Exception:
             pass
-        # 实例副本，避免改类级默认 hosts/header 串到其他实例
         self.hosts = list(type(self)._default_hosts)
         self.host = self.hosts[0]
-        self.header = dict(type(self).header)
+        self.headers = dict(type(self).headers)
+        self.header = self.headers
         ext_hosts, cookie = [], ""
         try:
             cfg = extend
@@ -148,7 +165,7 @@ class Spider(_BaseSpider):
             elif isinstance(cfg, (list, tuple)):
                 raw = list(cfg)
             else:
-                raw = cfg  # 字符串域名，如 https://core.zfkdappyks.cc
+                raw = cfg
             if isinstance(raw, str):
                 raw = re.split(r'[\s,;]+', raw.strip()) if raw.strip() else []
             for h in raw or []:
@@ -158,20 +175,22 @@ class Spider(_BaseSpider):
         except Exception:
             ext_hosts, cookie = [], ""
         if ext_hosts:
-            # ext 域名排第一，其后跟默认域名（去重）
             self.hosts = ext_hosts + [h for h in self.hosts
                                       if h not in ext_hosts]
             self.host = self.hosts[0]
-            # ext 未被拉黑时记为类级可用域名，确保 _fetch 也先试它；
-            # 若它刚失败被拉黑 60 秒，则保留上次可用域名优先，不硬撞
-            with type(self)._lock:
-                if type(self)._bad_hosts.get(ext_hosts[0], 0) <= time.time():
-                    type(self)._good_host = ext_hosts[0]
-        self.header["Referer"] = self.host + "/"
+            # ext 排第一；若它已知跳转到真实域名，直接用真实域名优先，
+            # 避免每请求再走 301+新 DNS/TLS。ext 刚被拉黑时保留旧可用域名。
+            cls = type(self)
+            with cls._lock:
+                effective = cls._redirect_hosts.get(ext_hosts[0],
+                                                    ext_hosts[0])
+                if cls._bad_hosts.get(effective, 0) <= time.time():
+                    cls._good_host = effective
+        self.headers["Referer"] = self.host + "/"
         if cookie:
-            self.header["Cookie"] = cookie
+            self.headers["Cookie"] = cookie
 
-    # ---------- 请求（照 51吃瓜 _fetch 模式） ----------
+    # ---------- 请求 ----------
     def _session(self):
         cls = type(self)
         if cls._session_obj is None:
@@ -182,28 +201,36 @@ class Spider(_BaseSpider):
         return cls._session_obj
 
     def _ordered_hosts(self):
-        """ext/默认顺序为底，类级可用域名排第一，拉黑中的域名排最后。"""
+        """可用真实域名第一，ext/默认顺序为底，跳转域名换成真实域名，
+        拉黑中的域名排最后。"""
         cls = type(self)
+        with cls._lock:
+            good = cls._good_host
+            redirect = dict(cls._redirect_hosts)
+            bad = dict(cls._bad_hosts)
         hs = []
         for h in list(getattr(self, "hosts", None) or cls._default_hosts):
+            h = redirect.get(h, h)
             if h and h not in hs:
                 hs.append(h)
-        good = cls._good_host
         if good:
             if good in hs:
                 hs.remove(good)
             hs.insert(0, good)
         now = time.time()
-        hs.sort(key=lambda h: 1 if cls._bad_hosts.get(h, 0) > now else 0)
+        hs.sort(key=lambda h: 1 if bad.get(h, 0) > now else 0)
         return hs
 
-    def _mark_good(self, host):
+    def _mark_good(self, host, origin=""):
         cls = type(self)
         with cls._lock:
             cls._good_host = host
             cls._bad_hosts.pop(host, None)
+            if origin and origin != host:
+                cls._redirect_hosts[origin] = host
+                cls._bad_hosts.pop(origin, None)
         self.host = host
-        self.header["Referer"] = host + "/"
+        self.headers["Referer"] = host + "/"
 
     def _mark_bad(self, host):
         cls = type(self)
@@ -212,17 +239,23 @@ class Spider(_BaseSpider):
             if cls._good_host == host:
                 cls._good_host = ""
 
+    @staticmethod
+    def _host_of(url):
+        p = urllib.parse.urlparse(str(url or ""))
+        return p.scheme + "://" + p.netloc if p.netloc else ""
+
     def _fetch_once(self, url, deadline, referer=""):
-        """单请求 timeout(1, 2.5)（临近总时限时收紧读超时），stream 读取。
-        返回 (状态码, 文本)。不用壳 fetch（无超时会转圈挂起）。"""
+        """单请求 timeout(1, 2.5)，stream 读取。
+        返回 (状态码, 文本, 跳转后真实域名)。"""
         rem = deadline - time.time()
         read = max(0.8, min(2.5, rem - 0.5))
-        headers = dict(self.header)
+        headers = dict(self.headers)
         if referer:
             headers["Referer"] = referer
-        rsp = self._session().get(url, headers=headers,
-                                  timeout=(1, read), verify=False,
-                                  stream=True)
+        sess = self._session()
+        rsp = sess.get(url, headers=headers, timeout=(1, read),
+                       verify=False, stream=True,
+                       proxies=sess.proxies or None)
         try:
             chunks, size = [], 0
             for chunk in rsp.iter_content(65536):
@@ -231,7 +264,9 @@ class Spider(_BaseSpider):
                     size += len(chunk)
                 if size > 1500000 or time.time() > deadline:
                     break
-            return rsp.status_code, b"".join(chunks).decode("utf-8", "ignore")
+            return (rsp.status_code,
+                    b"".join(chunks).decode("utf-8", "ignore"),
+                    self._host_of(rsp.url))
         finally:
             rsp.close()
 
@@ -244,48 +279,90 @@ class Spider(_BaseSpider):
                                   "attention required",
                                   "verify you are human")):
             return False
-        return "video_key=" in text or "91porn" in low
+        return ("video_key=" in text or "videoid" in low
+                or "91porn" in low)
+
+    @staticmethod
+    def _adoptable(host):
+        """跳转后域名只收镜像系（随机 .cc / 91porna 主域），防劫持跳转。"""
+        return bool(re.match(r"https://[a-z0-9.-]+\.cc$", host or "")
+                    or re.match(r"https://(www\.)?91porna\.(com|io|tv)$",
+                                host or ""))
 
     def _discover_hosts(self, deadline):
-        """现有域名全挂时，从永久入口 91pornd.com 抓最新国内镜像。
+        """现有域名全挂时发现新国内镜像：永久发布页 dizhi8.pages.dev 的
+        publish.js 给出当期 .cc 后缀与子域表，拼候选逐个验证含
+        video_key= 才采用；发布页不可达再看 91porna.com 页脚「最新地址」。
         每小时最多自动找一次，且必须在本次总时限内完成。"""
         cls = type(self)
         now = time.time()
         if now - cls._last_discover < 3600 or deadline - now < 1.5:
             return []
         cls._last_discover = now
+        candidates = []
         try:
-            _, page = self._fetch_once("https://91pornd.com/", deadline)
+            _, js, _ = self._fetch_once(
+                "https://dizhi8.pages.dev/publish.js", deadline)
         except Exception:
-            return []
-        found = []
-        for m in re.finditer(
-                r'https://([a-z0-9.-]+\.cc)(?:/comic/index/(?:av|video))',
-                page or ""):
-            cand = "https://" + m.group(1)
-            if cand not in found and cand not in self.hosts:
-                found.append(cand)
-        for cand in found[:4]:
+            js = ""
+        if js:
+            suffixes = []
+            m = re.search(r"var urls=\[(.*?)\]", js, re.S)
+            if m:
+                suffixes = re.findall(r"'([a-z0-9.-]+\.cc)'", m.group(1))
+            subs = []
+            m = re.search(r"var subdomains = \[(.*?)\]", js, re.S)
+            if m:
+                subs = re.findall(r"'([a-z]+)'", m.group(1))
+            for sub in (subs[:3] or ["thu", "pku", "fdu"]):
+                for suf in suffixes:
+                    cand = "https://%s.%s" % (sub, suf)
+                    if cand not in candidates and cand not in self.hosts:
+                        candidates.append(cand)
+            for cand in re.findall(
+                    r"'(https://91porna\.(?:io|tv))'", js):
+                if cand not in candidates and cand not in self.hosts:
+                    candidates.append(cand)
+        if not candidates and deadline - time.time() >= 2:
+            try:
+                _, page, _ = self._fetch_once(
+                    "https://91porna.com/", deadline)
+            except Exception:
+                page = ""
+            for m in re.finditer(
+                    r"91porn最新地址.{0,200}?https://([a-z0-9.-]+\.cc)",
+                    page or "", re.S):
+                cand = "https://" + m.group(1)
+                if cand not in candidates and cand not in self.hosts:
+                    candidates.append(cand)
+        for cand in candidates[:4]:
             if deadline - time.time() < 1:
                 break
             try:
-                status, page = self._fetch_once(
+                status, page, final = self._fetch_once(
                     cand + "/comic/index/video?category=play",
                     deadline, referer=cand + "/")
             except Exception:
                 self._mark_bad(cand)
                 continue
             if self._valid_page(status, page) and "video_key=" in page:
-                self.hosts = [cand] + [h for h in self.hosts if h != cand]
-                self._mark_good(cand)
-                return [cand]
+                good = final if self._adoptable(final) else cand
+                self.hosts = [good] + [h for h in self.hosts
+                                       if h != good]
+                self._mark_good(good, origin=cand)
+                with cls._lock:
+                    cls._cache["/comic/index/video?category=play"] = (
+                        time.time(), page)
+                    cls._cache["/comic/index/video?category=play&page=1"] = (
+                        time.time(), page)
+                return [good]
             self._mark_bad(cand)
         return []
 
     def _fetch(self, path):
-        """总时限 6 秒：缓存(30分钟) -> 可用域名优先 -> 逐域名试，
-        坏域名拉黑 60 秒排最后；全挂且时限内有余量才发现新镜像。
-        全失败时返回过期缓存（有的话），否则空串，不抛错挂起。"""
+        """总时限 6 秒：缓存(30分钟) -> 真实可用域名直连 -> 逐域名试，
+        坏域名拉黑 60 秒排最后；全挂且有时限余量才发现新镜像。
+        全失败返回过期缓存（有的话），否则空串，不抛错挂起。"""
         cls = type(self)
         with cls._lock:
             hit = cls._cache.get(path)
@@ -298,13 +375,15 @@ class Spider(_BaseSpider):
                 if deadline - time.time() < 1:
                     break
                 try:
-                    status, text = self._fetch_once(
+                    status, text, real = self._fetch_once(
                         host + path, deadline, referer=host + "/")
                 except Exception:
                     self._mark_bad(host)
                     continue
                 if self._valid_page(status, text):
-                    self._mark_good(host)
+                    good = real if (real and real != host
+                                    and self._adoptable(real)) else host
+                    self._mark_good(good, origin=host)
                     with cls._lock:
                         cls._cache[path] = (time.time(), text)
                     return text
@@ -312,7 +391,6 @@ class Spider(_BaseSpider):
             return None
 
         hosts = self._ordered_hosts()
-        # 域名全在拉黑中：先给发现新镜像一个机会，别把时限耗在重试坏域名上
         if hosts and all(cls._bad_hosts.get(h, 0) > time.time()
                          for h in hosts):
             adopted = self._discover_hosts(deadline)
@@ -327,40 +405,181 @@ class Spider(_BaseSpider):
             return text
         return hit[1] if hit else ""
 
+    # ---------- 封面 ----------
+    def _fix_url(self, url):
+        url = html.unescape(str(url or "")).strip()
+        if url.startswith("//"):
+            return "https:" + url
+        if url.startswith("/"):
+            return self.host + url
+        return url
+
+    def _proxy_pic(self, pic):
+        pic = self._fix_url(pic)
+        if not pic.startswith("http"):
+            return pic
+        try:
+            proxy = self.getProxyUrl()
+        except Exception:
+            proxy = ""
+        if proxy:
+            return proxy + "&type=img&url=" + urllib.parse.quote(pic,
+                                                                 safe="")
+        return pic
+
+    def _decrypt_img(self, data):
+        try:
+            try:
+                from Crypto.Cipher import AES
+                dec = AES.new(self.IMG_KEY, AES.MODE_CBC,
+                              self.IMG_IV).decrypt(data)
+            except ImportError:
+                from cryptography.hazmat.primitives.ciphers import (
+                    Cipher, algorithms, modes)
+                d = Cipher(algorithms.AES(self.IMG_KEY),
+                           modes.CBC(self.IMG_IV)).decryptor()
+                dec = d.update(data) + d.finalize()
+        except Exception:
+            return None
+        if dec[:3] == b"\xff\xd8\xff":
+            end = dec.rfind(b"\xff\xd9")
+            return dec[:end + 2] if end != -1 else dec
+        if (dec[:8] == b"\x89PNG\r\n\x1a\n" or dec[:4] == b"GIF8"
+                or (dec[:4] == b"RIFF" and dec[8:12] == b"WEBP")):
+            pad = dec[-1]
+            return dec[:-pad] if 0 < pad <= 16 else dec
+        return None
+
+    @staticmethod
+    def _img_type(content):
+        if content[:3] == b"\xff\xd8\xff":
+            return "image/jpeg"
+        if content[:8] == b"\x89PNG\r\n\x1a\n":
+            return "image/png"
+        if content[:4] == b"GIF8":
+            return "image/gif"
+        if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+            return "image/webp"
+        return ""
+
+    def _fetch_img(self, url):
+        sess = self._session()
+        rsp = sess.get(url, headers=self.headers, timeout=(2, 5),
+                       verify=False, stream=True,
+                       proxies=sess.proxies or None)
+        try:
+            if rsp.status_code != 200:
+                return b""
+            chunks, size = [], 0
+            for chunk in rsp.iter_content(65536):
+                if chunk:
+                    chunks.append(chunk)
+                    size += len(chunk)
+                if size > 5000000:
+                    break
+            return b"".join(chunks)
+        finally:
+            rsp.close()
+
+    def localProxy(self, param):
+        try:
+            if isinstance(param, str):
+                param = dict(urllib.parse.parse_qsl(param))
+            param = param or {}
+            if param.get("type") != "img":
+                return [404, "text/plain", "", {}]
+            url = urllib.parse.unquote(str(param.get("url") or ""))
+            if not url.startswith("http"):
+                return [404, "text/plain", "", {}]
+            # 优先 webp 版（同路径 .webp、无签名、体积约 1/3），
+            # 解密/魔数不过再回退原图；明文图直接返回。
+            candidates = []
+            p = urllib.parse.urlparse(url)
+            if (p.netloc in self._WEBP_HOSTS
+                    and re.search(r"\.(?:jpe?g|png|bmp)$", p.path, re.I)):
+                candidates.append(self._WEBP_BASE + p.path + ".webp")
+            candidates.append(url)
+            for cand in candidates:
+                try:
+                    content = self._fetch_img(cand)
+                except Exception:
+                    continue
+                if not content:
+                    continue
+                if not self._img_type(content):
+                    content = self._decrypt_img(content) or b""
+                ctype = self._img_type(content)
+                if content and ctype:
+                    return [200, ctype, content, {}]
+            return [404, "text/plain", "", {}]
+        except Exception:
+            return [404, "text/plain", "", {}]
+
     # ---------- 列表解析 ----------
     def _parse_cards(self, page):
-        """卡片结构：<a href="/comic/index/detail?video_key=ID">
-        <img data-src="封面" alt="标题"> 时长 </a> <h3>标题</h3>"""
+        """三级兜底：data-src+alt -> src+alt/title -> href+h3 文本。
+        卡片：<a href="/comic/index/detail?video_key=ID"><img data-src
+        alt="标题"> 时长 </a> <h3>标题</h3>"""
         videos, seen = [], set()
-        pattern = re.compile(
-            r'href="/comic/index/(detail|avdetail)\?video_key=([A-Za-z0-9]+)"'
-            r'[^>]*>\s*(?:<[^>]+>\s*)*?'
-            r'<img[^>]+data-src="([^"]+)"[^>]*alt="([^"]*)"',
-            re.S)
-        for m in pattern.finditer(page or ""):
-            kind, key, pic, title = m.groups()
-            vod_id = key if kind == "detail" else "av:" + key
-            title = html.unescape(title).strip()
-            if vod_id in seen or not title or _AD_RE.search(title):
-                continue
-            seen.add(vod_id)
-            block = page[m.end():m.end() + 600]
-            dm = re.search(r'(\d{1,2}:\d{2}(?::\d{2})?)', block)
-            videos.append({
-                "vod_id": vod_id,
-                "vod_name": title,
-                "vod_pic": html.unescape(pic),
-                "vod_remarks": dm.group(1) if dm else "",
-            })
+        levels = [
+            re.compile(
+                r'href="/comic/index/(detail|avdetail)\?video_key=([A-Za-z0-9]+)"'
+                r'[^>]*>\s*(?:<[^>]+>\s*)*?'
+                r'<img[^>]+data-src="([^"]+)"[^>]*alt="([^"]*)"', re.S),
+            re.compile(
+                r'href="/comic/index/(detail|avdetail)\?video_key=([A-Za-z0-9]+)"'
+                r'[^>]*>\s*(?:<[^>]+>\s*)*?'
+                r'<img[^>]+src="(https?://[^"]+)"[^>]*alt="([^"]*)"', re.S),
+        ]
+        for pattern in levels:
+            for m in pattern.finditer(page or ""):
+                try:
+                    kind, key, pic, title = m.groups()
+                    vod_id = key if kind == "detail" else "av:" + key
+                    title = html.unescape(title).strip()
+                    if vod_id in seen or not title or _AD_RE.search(title):
+                        continue
+                    seen.add(vod_id)
+                    block = page[m.end():m.end() + 600]
+                    dm = re.search(r'(\d{1,2}:\d{2}(?::\d{2})?)', block)
+                    videos.append({
+                        "vod_id": vod_id,
+                        "vod_name": title,
+                        "vod_pic": self._proxy_pic(pic),
+                        "vod_remarks": dm.group(1) if dm else "",
+                    })
+                except Exception:
+                    continue
+            if len(videos) >= 5:
+                return videos
+        if not videos:
+            for m in re.finditer(
+                    r'href="/comic/index/(detail|avdetail)\?video_key='
+                    r'([A-Za-z0-9]+)"[^>]*>.*?<h3[^>]*>([^<]+)</h3>',
+                    page or "", re.S):
+                kind, key, title = m.groups()
+                vod_id = key if kind == "detail" else "av:" + key
+                title = html.unescape(title).strip()
+                if vod_id in seen or not title or _AD_RE.search(title):
+                    continue
+                seen.add(vod_id)
+                videos.append({"vod_id": vod_id, "vod_name": title,
+                               "vod_pic": "", "vod_remarks": ""})
         return videos
 
-    def _list_result(self, videos, pg):
+    def _list_result(self, page, videos, pg):
+        pages = [int(x) for x in re.findall(
+            r'href="[^"]*(?:[?&]|&amp;)page=(\d+)', page or "")]
+        pagecount = max(pages) if pages else pg
+        if pagecount < pg:
+            pagecount = pg
+        limit = len(videos) or 24
         return {
             "list": videos,
             "page": pg,
-            "pagecount": 9999 if videos else pg,
-            "limit": len(videos) or 30,
-            "total": 999999 if videos else 0,
+            "pagecount": pagecount,
+            "limit": limit,
+            "total": pagecount * limit if videos else 0,
         }
 
     def _category_path(self, tid, pg):
@@ -379,7 +598,19 @@ class Spider(_BaseSpider):
 
     # ---------- TVBox 接口 ----------
     def homeContent(self, filter=False):
-        return {'class': [{'type_id': t, 'type_name': n} for t, n in _CATEGORIES], 'filters': {}, 'list': []}
+        # list 与 homeVideoContent 同路径，顺带预热真实域名+缓存
+        try:
+            videos = self._parse_cards(
+                self._fetch("/comic/index/video?category=play&page=1"))
+        except Exception:
+            videos = []
+        return {
+            "class": [{"type_id": t, "type_name": n}
+                      for t, n in _CATEGORIES],
+            "filters": {},
+            "list": videos,
+        }
+
     def homeVideoContent(self):
         try:
             return {"list": self._parse_cards(
@@ -392,14 +623,19 @@ class Spider(_BaseSpider):
             pg = max(int(pg), 1)
         except Exception:
             pg = 1
+        if str(tid) == "av" and pg > 1:
+            # /comic/index/av 为聚合页，实测 page 参数被站点忽略、
+            # 无分页链接，只有 1 页；翻页走各 AV 主题分类
+            return {"list": [], "page": pg, "pagecount": pg - 1,
+                    "limit": 24, "total": 24}
         try:
-            videos = self._parse_cards(
-                self._fetch(self._category_path(str(tid), pg)))
+            page = self._fetch(self._category_path(str(tid), pg))
+            videos = self._parse_cards(page)
         except Exception:
-            videos = []
-        return self._list_result(videos, pg)
+            page, videos = "", []
+        return self._list_result(page, videos, pg)
 
-    def searchContent(self, key, quick, pg='1'):
+    def searchContent(self, key, quick, pg="1"):
         try:
             pg = max(int(pg), 1)
         except Exception:
@@ -407,54 +643,56 @@ class Spider(_BaseSpider):
         path = ("/comic/index/search?keyword=%s&page=%d"
                 % (urllib.parse.quote(str(key)), pg))
         try:
-            videos = self._parse_cards(self._fetch(path))
+            page = self._fetch(path)
+            videos = self._parse_cards(page)
         except Exception:
-            videos = []
-        return self._list_result(videos, pg)
+            page, videos = "", []
+        return self._list_result(page, videos, pg)
 
     def _playback(self, video_id, referer_path):
-        """POST /api/videos/{id}/playback 取 m3u8 直链 + CDN 鉴权头。
-        同 _fetch：总时限 6 秒、单请求 timeout(1, 2.5)、可用域名优先。
+        """POST /api/videos/{id}/playback 取 m3u8 + CDN 鉴权头。
+        总时限 6 秒、timeout(1, 2.5)、真实域名优先；
         播放接口失败不拉黑域名（页面可能仍可用）。"""
         deadline = time.time() + 6
+        sess = self._session()
         for host in self._ordered_hosts():
             rem = deadline - time.time()
             if rem < 1:
                 break
             try:
-                rsp = self._session().post(
+                rsp = sess.post(
                     host + "/api/videos/%s/playback" % video_id,
                     json={},
-                    headers=dict(self.header, Referer=host + referer_path),
+                    headers=dict(self.headers, Referer=host + referer_path),
                     timeout=(1, max(0.8, min(2.5, rem - 0.5))),
-                    verify=False)
+                    verify=False, proxies=sess.proxies or None)
                 data = (rsp.json() or {}).get("data") or {}
+                real = self._host_of(rsp.url) or host
             except Exception:
                 continue
             streams = data.get("streams") or {}
             url = streams.get("main") or streams.get("hevc") or ""
-            if url:
-                headers = {"User-Agent": self.header["User-Agent"],
-                           "Referer": host + "/"}
+            if url and url.startswith("http"):
+                headers = {"User-Agent": self.headers["User-Agent"],
+                           "Referer": real + "/"}
                 cdn = data.get("cdn") or {}
                 if cdn.get("authKey") and cdn.get("authValue"):
                     headers[cdn["authKey"]] = cdn["authValue"]
                     if cdn.get("app"):
                         headers["x-cdn-app"] = cdn["app"]
-                self._play_headers = headers
-                self._mark_good(host)
+                type(self)._play_headers = headers
+                good = real if self._adoptable(real) else host
+                self._mark_good(good, origin=host)
                 return url, headers
         return "", {}
 
-    def detailContent(self, ids):
-        if isinstance(ids, str):
-            ids = [ids]
-        vod_id = str(ids[0]) if ids else ""
+    def _detail_one(self, vod_id):
         if vod_id.startswith("av:"):
             path = "/comic/index/avdetail?video_key=" + vod_id[3:]
         else:
             path = "/comic/index/detail?video_key=" + vod_id
-        title, pic, video_id = vod_id, "", vod_id if vod_id.isdigit() else ""
+        title, pic = vod_id, ""
+        video_id = vod_id if vod_id.isdigit() else ""
         try:
             page = self._fetch(path)
         except Exception:
@@ -472,12 +710,14 @@ class Spider(_BaseSpider):
                 pass
         if title == vod_id:
             m = re.search(
-                r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"', page)
+                r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"',
+                page)
             if m:
                 title = html.unescape(m.group(1)).strip()
         if not pic:
             m = re.search(
-                r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"', page)
+                r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"',
+                page)
             if m:
                 pic = html.unescape(m.group(1))
         play_url = ""
@@ -487,32 +727,62 @@ class Spider(_BaseSpider):
                 play_url = "HLS$" + url
         if not play_url:
             play_url = "播放$" + (self.host + path)
-        return {"list": [{
+        return {
             "vod_id": vod_id,
             "vod_name": title,
-            "vod_pic": pic,
+            "vod_pic": self._proxy_pic(pic) if pic else "",
             "vod_remarks": "",
             "vod_content": title,
             "vod_play_from": "91视频",
             "vod_play_url": play_url,
-        }]}
+        }
+
+    def detailContent(self, ids):
+        if isinstance(ids, str):
+            ids = [ids]
+        return {"list": [self._detail_one(str(i)) for i in (ids or [])
+                         if str(i)]}
+
+    def _probe_media(self, url, headers):
+        """真直链门禁：m3u8 必须实拉到 #EXTM3U，mp4 必须像媒体响应。"""
+        sess = self._session()
+        for _ in range(2):
+            try:
+                rsp = sess.get(url, headers=headers, timeout=(2, 3),
+                               verify=False, stream=True,
+                               proxies=sess.proxies or None)
+                try:
+                    data = next(rsp.iter_content(4096), b"")
+                    ctype = rsp.headers.get("Content-Type", "").lower()
+                    ok = rsp.status_code == 200
+                finally:
+                    rsp.close()
+                if not ok:
+                    return False
+                if ".m3u8" in url:
+                    return b"#EXTM3U" in data[:1024]
+                return "video/" in ctype or b"ftyp" in data[4:12]
+            except Exception:
+                continue
+        return False
 
     def playerContent(self, flag, id, vipFlags):
         play_id = str(id or "")
         if ".m3u8" in play_id or ".mp4" in play_id:
-            headers = self._play_headers or {
-                "User-Agent": self.header["User-Agent"],
+            headers = type(self)._play_headers or {
+                "User-Agent": self.headers["User-Agent"],
                 "Referer": self.host + "/"}
-            return {"parse": 0, "jx": 0, "url": play_id,
+            if self._probe_media(play_id, headers):
+                return {"parse": 0, "jx": 0, "playUrl": "",
+                        "url": play_id,
+                        "header": json.dumps(headers)}
+            return {"parse": 1, "jx": 0, "playUrl": "", "url": play_id,
                     "header": json.dumps(headers)}
-        return {"parse": 1, "jx": 0, "url": play_id,
-                "header": json.dumps(self.header)}
+        return {"parse": 1, "jx": 0, "playUrl": "", "url": play_id,
+                "header": json.dumps(self.headers)}
 
     def getDependence(self):
         return ""
-
-    def localProxy(self, param):
-        return [404, "text/plain", "", {}]
 
     def isVideoFormat(self, url):
         return bool(re.search(r"\.(m3u8|mp4)(\?|$)", str(url), re.I))

@@ -6,13 +6,15 @@ init / homeContent / homeVideoContent / categoryContent /
 detailContent / searchContent / playerContent。
 
 站点为成人站点，仅供成年用户在当地法律允许的范围内使用。
-ext 可直接传域名字符串（排第一优先尝试）："https://www.xvideos.com"
-也可传 JSON 字符串 / dict 覆盖配置，例如：
-{"host": "https://www.xvideos.com"}
+国内镜像优先：www.xvideos3.top（XVIDEOS中文镜像，结构与原站一致）排第一，
+www.xvideos.surf 为同一镜像的编码代理通道（POST 取 base64 HTML）排第二，
+其后才是官方域名。ext 域名仍排第一优先尝试："https://www.xvideos3.top"
+也可传 JSON 字符串 / dict 覆盖配置，例如 {"host": "https://www.xvideos3.top"}
 或多域名自动切换（第一个能打开的会被记住）：
 {"hosts": ["https://镜像域名1", "https://镜像域名2", "https://www.xvideos.com"]}
 """
 
+import base64
 import datetime
 import time
 import html
@@ -23,34 +25,32 @@ import urllib.parse
 
 import sys
 sys.path.append('..')
-try:
-    from base.spider import Spider as _BaseSpider
-except Exception:  # 本地调试时没有 TVBox 的 base 包
-    class _BaseSpider(object):
-        def init(self, extend=""):
-            pass
+from base.spider import Spider
 
 
 _AD_RE = re.compile(r'(广告|推广|棋牌|博彩|赌场|彩票|开户|注册送|下载APP|下载app|官方网址|最新地址|防走失|点击进入|福利群|加微信|加QQ|telegram|电报群)', re.I)
 
 
-class Spider(_BaseSpider):
+class Spider(Spider):
     name = "XVideos"
-    host = "https://www.xvideos.com"
-    # 官方同站域名，自动逐个尝试；也可在 ext 里用 hosts 覆盖成自己的镜像列表
+    host = "https://www.xvideos3.top"
+    # 国内镜像优先，官方域名兜底；ext 域名排在最前。
+    # xvideos2/3/4.com 实测 302 跳回 xvideos.com，国内无独立价值，不再列入。
     hosts = [
+        "https://www.xvideos3.top",
+        "https://www.xvideos.surf",
         "https://www.xvideos.com",
-        "https://www.xvideos2.com",
-        "https://www.xvideos3.com",
         "https://www.xvideos.es",
+        "https://www.xv-ru.com",
+        "https://www.xvideos-india.com",
     ]
-    header = {
+    headers = {
         "User-Agent": (
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/120.0.0.0 Mobile Safari/537.36"
         ),
-        "Referer": "https://www.xvideos.com/",
+        "Referer": "https://www.xvideos3.top/",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "Accept-Encoding": "identity",
@@ -122,8 +122,14 @@ class Spider(_BaseSpider):
         ('Public', 'tags/public'),
     ]
 
+    def __init__(self):
+        try:
+            super().__init__()
+        except Exception:
+            pass
+
     def getName(self):
-        return self.name
+        return "XVideos"
 
     def init(self, extend=""):
         try:
@@ -132,7 +138,8 @@ class Spider(_BaseSpider):
             pass
         self.hosts = list(self._DEFAULT_HOSTS)
         self.host = self.hosts[0]
-        self.header = dict(type(self).header)
+        self.headers = dict(type(self).headers)
+        self.header = self.headers
         # ext 解析：域名字符串 / dict / JSON 字符串，ext 域名排第一
         try:
             cfg = extend
@@ -166,10 +173,10 @@ class Spider(_BaseSpider):
                 self.hosts = norm + [h for h in self.hosts if h not in norm]
                 self.host = self.hosts[0]
             if cookie:
-                self.header["Cookie"] = str(cookie)
+                self.headers["Cookie"] = str(cookie)
         except Exception:
             pass
-        self.header["Referer"] = self.host + "/"
+        self.headers["Referer"] = self.host + "/"
         try:
             import requests
             with type(self)._L:
@@ -209,49 +216,61 @@ class Spider(_BaseSpider):
         now = time.time()
         hs.sort(key=lambda h: 1 if C._B.get(h, 0) > now else 0)
         dl = time.time() + 6
-        for host in hs:
-            rem = dl - time.time()
-            if rem < 1:
-                break
-            try:
-                r = self.session.get(
-                    host + path,
-                    headers=dict(self.header, Referer=host + "/"),
-                    timeout=(min(1, max(0.2, rem - 0.5)),
-                             max(0.5, min(2.5, rem - 0.5))),
-                    verify=False, stream=True)
-                ch = []
-                sz = 0
-                for c in r.iter_content(65536):
-                    if c:
-                        ch.append(c)
-                        sz += len(c)
-                    if time.time() > dl or sz > 2500000:
-                        break
-                status = r.status_code
-                r.close()
-                tx = b"".join(ch).decode("utf-8", "ignore")
-                low = tx[:4000].lower()
-                if not (status == 200 and len(tx) > 500
-                        and "just a moment" not in low
-                        and "cf-challenge" not in low
-                        and "attention required" not in low
-                        and "verify you are human" not in low
-                        and ("thumb-block" in tx or "setVideo" in tx
-                             or "xvideos" in tx.lower())):
-                    raise ValueError("unexpected page from " + host)
-                with C._L:
-                    C._G = host
-                    C._B.pop(host, None)
-                    C._C[path] = (time.time(), tx)
-                self.host = host
-                self.header["Referer"] = host + "/"
-                return tx
-            except Exception:
-                with C._L:
-                    C._B[host] = time.time() + 60
-                    if C._G == host:
-                        C._G = ""
+        # 两轮尝试：镜像偶发抖动时同域名重试，仍受 6 秒总时限约束
+        for _pass in range(2):
+            for host in hs:
+                rem = dl - time.time()
+                if rem < 1:
+                    return hit[1] if hit else ""
+                try:
+                    _to = (min(1, max(0.2, rem - 0.5)),
+                           max(0.5, min(2.5, rem - 0.5)))
+                    if host.endswith("xvideos.surf"):
+                        # 编码代理通道：POST 同路径取 base64 HTML，绕关键词过滤
+                        r = self.session.post(
+                            host + path, json={"action": "fetch_html"},
+                            headers=dict(self.headers, Referer=host + "/"),
+                            timeout=_to, verify=False, stream=True)
+                    else:
+                        r = self.session.get(
+                            host + path,
+                            headers=dict(self.headers, Referer=host + "/"),
+                            timeout=_to, verify=False, stream=True)
+                    ch = []
+                    sz = 0
+                    for c in r.iter_content(65536):
+                        if c:
+                            ch.append(c)
+                            sz += len(c)
+                        if time.time() > dl or sz > 2500000:
+                            break
+                    status = r.status_code
+                    r.close()
+                    tx = b"".join(ch).decode("utf-8", "ignore")
+                    if host.endswith("xvideos.surf"):
+                        tx = base64.b64decode(
+                            json.loads(tx).get("encodedHtml", "")
+                        ).decode("utf-8", "ignore")
+                    low = tx[:4000].lower()
+                    if not (status == 200 and len(tx) > 500
+                            and "just a moment" not in low
+                            and "cf-challenge" not in low
+                            and "attention required" not in low
+                            and "verify you are human" not in low
+                            and ("thumb-block" in tx or "setVideo" in tx)):
+                        raise ValueError("unexpected page from " + host)
+                    with C._L:
+                        C._G = host
+                        C._B.pop(host, None)
+                        C._C[path] = (time.time(), tx)
+                    self.host = host
+                    self.headers["Referer"] = host + "/"
+                    return tx
+                except Exception:
+                    with C._L:
+                        C._B[host] = time.time() + 60
+                        if C._G == host:
+                            C._G = ""
         return hit[1] if hit else ""
 
     def _abs(self, url):
@@ -288,9 +307,10 @@ class Spider(_BaseSpider):
                 slug = vod_id.split("/", 1)[-1] if "/" in vod_id else vod_id
                 title = slug.replace("_", " ").replace("-", " ").strip() or vod_id
             pic = ""
-            pm = re.search(
-                r'<img[^>]+(?:data-src|data-pvv|src)="([^"]+)"', block
-            )
+            # data-src 是 jpg 封面；data-pvv 是 preview.mp4，不能当封面
+            pm = re.search(r'data-src="([^"]+\.(?:jpg|png|webp)[^"]*)"', block) \
+                or re.search(r'data-sfwthumb="([^"]+)"', block) \
+                or re.search(r'<img[^>]+src="(https?://[^"]+\.(?:jpg|png|webp)[^"]*)"', block)
             if pm:
                 pic = self._abs(pm.group(1))
             remarks = ""
@@ -313,12 +333,14 @@ class Spider(_BaseSpider):
             videos = self._parse_list(self._fetch(url))
         except Exception:
             videos = []
+        # 站点不给总页数：满页视为还有下一页，不伪造 99/999/9999
+        pagecount = pg + 1 if len(videos) >= 20 else pg
         return {
             "list": videos,
             "page": pg,
-            "pagecount": 9999 if videos else pg,
+            "pagecount": pagecount,
             "limit": len(videos) or 30,
-            "total": 999999 if videos else 0,
+            "total": pagecount * len(videos),
         }
 
     def _category_url(self, tid, pg):
@@ -381,6 +403,9 @@ class Spider(_BaseSpider):
         if isinstance(ids, str):
             ids = [ids]
         vod_id = str(ids[0]).lstrip("/") if ids else ""
+        # 镜像站详情长路径 /video.<id>/<数字>/<数字>/<slug> 返回 404，
+        # 规范化为 /video.<id>/<slug>（原站同样可达）
+        vod_id = re.sub(r"^(video\.[^/]+)/\d+/\d+/", r"\1/", vod_id)
         url = vod_id if vod_id.startswith("http") else "%s/%s" % (self.host, vod_id)
         try:
             page = self._fetch(url)
@@ -424,8 +449,7 @@ class Spider(_BaseSpider):
             mp4.append("流畅$" + self._abs(low))
         if mp4:
             sources.append(("MP4", mp4))
-        if not sources:
-            sources.append(("XVideos", ["播放$" + url]))
+        # 无真直链时不拿详情页冒充播放地址，线路留空
 
         vod = {
             "vod_id": vod_id,
@@ -439,15 +463,39 @@ class Spider(_BaseSpider):
         }
         return {"list": [vod]}
 
+    def _probe_media(self, url):
+        # 真直链门禁：m3u8 必须返回 #EXTM3U，mp4 必须像视频响应
+        if not re.search(r"\.(m3u8|mp4)(\?|$)", str(url), re.I):
+            return ""
+        try:
+            if getattr(self, "session", None) is None:
+                self.init("")
+            r = self.session.get(
+                url, headers=dict(self.headers, Range="bytes=0-4095"),
+                timeout=(1, 1.5), verify=False, stream=True)
+            data = next(r.iter_content(4096), b"")
+            ctype = r.headers.get("Content-Type", "").lower()
+            final = r.url
+            r.close()
+            if r.status_code >= 400:
+                return ""
+            if ".m3u8" in final.lower():
+                return final if b"#EXTM3U" in data else ""
+            return final if ("video/" in ctype or b"ftyp" in data[4:12]) else ""
+        except Exception:
+            return ""
+
     def playerContent(self, flag, id, vipFlags):
         args = (flag, id, vipFlags)
-        # detail 里已经给出直链，这里原样返回并带上 Referer/UA
+        # detail 里已经给出 setVideoHLS/UrlHigh 真直链；先探活确认，
+        # 探活失败（CDN 区域差异等）仍返回该直链，不退回播放页
         play_id = str(args[1]) if len(args) > 1 else ""
+        probed = self._probe_media(play_id)
         return {
             "parse": 0,
             "jx": 0,
-            "url": play_id,
-            "header": json.dumps(self.header),
+            "url": probed or play_id,
+            "header": json.dumps(self.headers),
         }
 
     # ---------- 其余标准接口（占位，保证壳子调用不报错） ----------
