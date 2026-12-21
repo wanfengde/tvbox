@@ -1,458 +1,358 @@
 # -*- coding: utf-8 -*-
-"""51吃瓜TVBox / 影视仓 Python 源。
-
-该品牌没有长期稳定的公开域名，域名经常更换，所以本源做成自适应：
-- ext 里填 hosts（当前能打开的域名，可填多个），自动逐个试并记住能用的
-- 自动探测 MacCMS 接口（api.php/provide/vod）与普通 HTML 列表两种结构
-- 分类齐全：能读到站点分类就用站点分类，读不到用内置关键词分类兜底
-- 真浏览器请求头 + 验证页识别换域名 + 5 分钟缓存 + 8 秒短超时
-
-ext 示例：
-{"hosts": ["https://当前域名1", "https://当前域名2"], "cookie": ""}
-成人站点，仅供成年用户在当地法律允许的范围内使用。
-"""
-
+# 51吃瓜 - OK影视/TVBox Python 爬虫源
+# 站点为 Typecho 结构，走 HTML 解析：
+#   分类 /category/{slug}/{pg}/  搜索 /search/{wd}/{pg}/
+#   详情 /archives/{id}/（DPlayer data-config 里取 m3u8）
+# 换域名时不用改代码：在配置的 ext 里填新域名即可，如 "ext": "https://新域名"
 import html
 import json
 import re
-import time
-import urllib.parse
-import urllib.request
+import sys
+from urllib.parse import quote, urljoin, urlparse
 
-try:
-    from base.spider import Spider as _BaseSpider
-except Exception:
-    class _BaseSpider(object):
-        def init(self, extend=""):
-            pass
+sys.path.append('..')
+from base.spider import Spider
 
 
-class Spider(_BaseSpider):
-    name = "51吃瓜"
-    host = ""
-    hosts = ["https://51cgf39.com", "https://51cg1.com", "https://chigua.com", "https://cgicg25.com"]
-    host = hosts[0]
-    header = {
-        "User-Agent": (
-            "Mozilla/5.0 (Linux; Android 13; Pixel 7) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Mobile Safari/537.36"
-        ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        "Accept-Encoding": "identity",
-        "Upgrade-Insecure-Requests": "1",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "same-origin",
-        "Sec-Fetch-User": "?1",
-        "sec-ch-ua": '"Chromium";v="120", "Google Chrome";v="120", "Android WebView";v="120"',
-        "sec-ch-ua-mobile": "?1",
-        "sec-ch-ua-platform": '"Android"',
-    }
-    _cache = {}
-    _cache_ttl = 300
-    _api = None  # 探测到的 MacCMS 接口路径
-
-    keyword_categories = ['今日吃瓜', '热门大瓜', '必看大瓜', '网红黑料', '明星爆料', '海外吃瓜', '人人吃瓜', '吃瓜新闻', '成人视频', '探花精选', '网黄合集', 'AI成人短剧', '51原创短剧', '精品动漫', '原创博主', '吃瓜榜单', '瓜友点播', '每日大赛', '伦理道德', '骚男骚女', '领导干部', '软萌甜妹', '竞技吃瓜', '吃瓜看戏', '擦边撩骚', '性爱技巧', '往期活动']
-
+class Spider(Spider):
     def getName(self):
-        return self.name
+        return '51吃瓜'
 
-    def init(self, extend=""):
+    def init(self, extend=''):
+        self.hosts = ['https://51cgf39.com', 'https://51cg1.com', 'https://chigua.com', 'https://cgicg25.com']
+        self.host = self.hosts[0]
         try:
-            super().init(extend)
+            ext = (extend or '').strip()
+            if ext.startswith('{'):
+                ext = json.loads(ext).get('host', '')
+            if ext.startswith('http'):
+                self.host = ext.rstrip('/')
         except Exception:
             pass
-        if extend:
-            try:
-                cfg = json.loads(extend) if isinstance(extend, str) else extend
-                if isinstance(cfg, dict):
-                    hosts = cfg.get("hosts") or (
-                        [cfg["host"]] if cfg.get("host") else None)
-                    if hosts:
-                        self.hosts = [str(h).rstrip("/") for h in hosts
-                                      if str(h).strip()]
-                        self.host = self.hosts[0]
-                        self.header["Referer"] = self.host + "/"
-                    if cfg.get("cookie"):
-                        self.header["Cookie"] = str(cfg["cookie"])
-            except Exception:
-                pass
-
-    # ---------- 请求 ----------
-    def _fetch_once(self, url, _depth=0):
-        # 用 requests 会话（带超时），不用壳 fetch（无超时会转圈挂起）
-        text = None
+        self.headers = {
+            'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 '
+                          '(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
+            'Referer': self.host + '/',
+        }
         try:
             import requests
-            sess = getattr(self, "_sess", None)
-            if sess is None:
-                sess = requests.Session()
-                self._sess = sess
-            rsp = sess.get(url, headers=self.header, timeout=(4, 8),
-                           verify=False)
-            rsp.encoding = rsp.apparent_encoding or "utf-8"
-            text = rsp.text
+            self.session = requests.Session()
+            self.session.headers.update(self.headers)
         except Exception:
-            req = urllib.request.Request(url, headers=self.header)
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                charset = resp.headers.get_content_charset() or "utf-8"
-                raw = resp.read()
-                if resp.headers.get("Content-Encoding", "").lower() == "gzip":
-                    import gzip as _gzip
-                    raw = _gzip.decompress(raw)
-                text = raw.decode(charset, "ignore")
-        # 国内域名常是 JS 跳转页（加载中...），跟随跳转到真实域名
-        if text and _depth < 3 and len(text) < 2000:
-            m = re.search(r'href="(https?://[^"]+)"', text)
-            if m and ("加载" in text or "location" in text.lower()):
-                target = html.unescape(m.group(1))
-                parsed = urllib.parse.urlparse(target)
-                self.host = parsed.scheme + "://" + parsed.netloc
-                if self.host not in self.hosts:
-                    self.hosts.insert(0, self.host)
-                self.header["Referer"] = self.host + "/"
-                return self._fetch_once(target, _depth + 1)
-        return text
-
-    # ---------- 自动发现新域名 ----------
-    slug_categories = [('wpcz', '今日吃瓜'), ('rdsj', '热门大瓜'), ('bkdg', '必看大瓜'), ('whhl', '网红黑料'), ('whmx', '明星爆料'), ('hwcg', '海外吃瓜'), ('rrcg', '人人吃瓜'), ('cgxw', '吃瓜新闻'), ('ysyl', '成人视频'), ('thjx', '探花精选'), ('whhj', '网黄合集'), ('cbdj', 'AI成人短剧'), ('51djc', '51原创短剧'), ('jpdm', '精品动漫'), ('yczq', '原创博主'), ('mrdg', '吃瓜榜单'), ('qghj', '瓜友点播'), ('mrds', '每日大赛'), ('lldd', '伦理道德'), ('snsn', '骚男骚女'), ('ldcg', '领导干部'), ('jpll', '软萌甜妹'), ('sjb', '竞技吃瓜'), ('qubk', '吃瓜看戏'), ('dcbq', '擦边撩骚'), ('zzs', '性爱技巧'), ('51hd', '往期活动')]
-    _discover_urls = ['https://chigua.com/', 'https://cgicg25.com/', 'https://51cg1.com/', 'https://html.duckduckgo.com/html/?q=51%E5%90%83%E7%93%9C+%E6%9C%80%E6%96%B0%E5%9C%B0%E5%9D%80']
-    _discover_pattern = '(?:51cg[a-z0-9]*|cgicg\\d+|chigua)\\.com'
-    _discover_keywords = ['51吃瓜', '吃瓜']
-    _last_discover = 0
-
-    def _discover_hosts(self):
-        """现有域名全挂时自动找新域名：抓永久域名/公告页/搜索结果，
-        提取候选域名，逐个打开首页验证像本站才采用，并记住。
-        每小时最多自动找一次，避免反复重试拖慢加载。"""
-        now = time.time()
-        if now - getattr(self, "_last_discover", 0) < 3600:
-            return []
-        self._last_discover = now
-        known = set()
-        for h in list(self.hosts) + [self.host]:
-            if h:
-                known.add(urllib.parse.urlparse(h).netloc.lower())
-        found = []
-        for url in self._discover_urls:
-            try:
-                page = self._fetch_once(url)
-            except Exception:
-                continue
-            for domain in re.findall(self._discover_pattern, page or "", re.I):
-                domain = domain.lower().strip(".")
-                if domain in known or domain in found:
-                    continue
-                found.append(domain)
-            if found:
-                break
-        adopted = []
-        for domain in found[:8]:
-            for scheme in ("https://", "http://"):
-                candidate = scheme + domain
-                try:
-                    page = self._fetch_once(candidate + "/")
-                except Exception:
-                    continue
-                low = (page or "").lower()
-                if page and len(page) > 500 and any(
-                        k.lower() in low for k in self._discover_keywords):
-                    adopted.append(candidate)
-                    break
-            if len(adopted) >= 3:
-                break
-        if adopted:
-            self.hosts = adopted + [h for h in self.hosts
-                                    if h not in adopted]
-            self.host = adopted[0]
-            self.header["Referer"] = self.host + "/"
-            self._cache.clear()
-        return adopted
-
-    def _fetch(self, path, _retry=True):
-        cached = self._cache.get(path)
-        if cached and time.time() - cached[0] < self._cache_ttl:
-            return cached[1]
-        candidates = []
-        for h in [self.host] + list(self.hosts):
-            if h and h not in candidates:
-                candidates.append(h)
-        last_err = None
-        for host in candidates:
-            try:
-                text = self._fetch_once(host + path)
-            except Exception as e:
-                last_err = e
-                continue
-            low = text.lower() if text else ""
-            if any(k in low for k in ("just a moment", "cf-challenge",
-                                      "attention required",
-                                      "verify you are human")):
-                last_err = IOError("browser verification page from " + host)
-                continue
-            looks_like_site = bool(text) and (
-                text.lstrip().startswith("{")
-                or any(k in text for k in self._discover_keywords)
-                or "archives/" in text or "detail" in low)
-            if text and len(text) > 200 and looks_like_site:
-                if host != self.host:
-                    self.host = host
-                    self.header["Referer"] = host + "/"
-                self._cache[path] = (time.time(), text)
-                return text
-            last_err = IOError("unexpected page from " + host)
-        if _retry and self._discover_hosts():
-            return self._fetch(path, _retry=False)
-        raise last_err or IOError("no host configured")
-
-    def _abs(self, url):
-        if not url:
-            return ""
-        url = html.unescape(str(url).strip())
-        if url.startswith("//"):
-            return "https:" + url
-        return urllib.parse.urljoin((self.host or "") + "/", url)
-
-    # ---------- MacCMS 接口探测 ----------
-    def _probe_api(self):
-        if self._api is not None:
-            return self._api
-        for api in ("/api.php/provide/vod/", "/api.php/provide/vod",
-                    "/index.php/api.php/provide/vod/"):
-            try:
-                data = json.loads(self._fetch(api + "?ac=list"))
-                if isinstance(data, dict) and ("list" in data
-                                               or "class" in data):
-                    self._api = api
-                    return api
-            except Exception:
-                continue
-        self._api = ""
-        return ""
-
-    def _api_get(self, params):
-        api = self._probe_api()
-        if not api:
-            return None
-        try:
-            return json.loads(self._fetch(
-                api + "?" + urllib.parse.urlencode(params)))
-        except Exception:
-            return None
-
-    # ---------- 列表解析（JSON 与 HTML 双路） ----------
-    def _videos_from_json(self, data):
-        videos = []
-        for item in (data or {}).get("list") or []:
-            if not isinstance(item, dict):
-                continue
-            videos.append({
-                "vod_id": str(item.get("vod_id", "")),
-                "vod_name": str(item.get("vod_name", "")),
-                "vod_pic": self._abs(item.get("vod_pic", "")),
-                "vod_remarks": str(item.get("vod_remarks")
-                                   or item.get("vod_duration") or ""),
-            })
-        return [v for v in videos if v["vod_id"] and v["vod_name"]]
-
-    def _videos_from_html(self, page_html):
-        videos, seen = [], set()
-        for m in re.finditer(
-                r'href="/archives/(\d+)/"\s*>\s*<div class="post-card" id="post-card-\1"[\s\S]*?[xz]-bg-loader-url="([^"]+)"'
-                r'[\s\S]*?post-card-title"[^>]*>([^<]+)<', page_html or ""):
-            vid, pic, title = m.group(1), html.unescape(m.group(2)), html.unescape(m.group(3)).strip()
-            if vid in seen or not title:
-                continue
-            seen.add(vid)
-            videos.append({"vod_id": "/archives/%s/" % vid, "vod_name": title,
-                           "vod_pic": self._abs(pic), "vod_remarks": ""})
-        if videos:
-            return videos
-        return self._videos_from_html_generic(page_html)
-
-    def _videos_from_html_generic(self, page_html):
-        videos, seen = [], set()
-        for m in re.finditer(
-                r'href="([^"]*(?:archives|detail|video|play|vod)/[^"]*)"', page_html or ""):
-            href = html.unescape(m.group(1))
-            if href in seen or href.startswith(("javascript:", "#")):
-                continue
-            block = page_html[m.start():m.start() + 1800]
-            tm = re.search(r'title="([^"]{2,})"', block) or re.search(
-                r'alt="([^"]{2,})"', block) or re.search(
-                r'>([^<>]{4,80})</a>', block)
-            pm = re.search(r'<img[^>]+(?:data-src|data-original|src)="([^"]+)"',
-                           block)
-            if not tm or not pm:
-                continue
-            seen.add(href)
-            dm = re.search(r'(\d{1,2}:\d{2}(?::\d{2})?)', block)
-            videos.append({
-                "vod_id": href,
-                "vod_name": html.unescape(tm.group(1)).strip(),
-                "vod_pic": self._abs(pm.group(1)),
-                "vod_remarks": dm.group(1) if dm else "",
-            })
-            if len(videos) >= 60:
-                break
-        return videos
-
-    def _list_result(self, videos, pg):
-        return {
-            "list": videos,
-            "page": pg,
-            "pagecount": 9999 if videos else pg,
-            "limit": len(videos) or 30,
-            "total": 999999 if videos else 0,
-        }
-
-    def _search_videos(self, key, pg):
-        data = self._api_get({"ac": "videolist", "wd": key, "pg": pg})
-        videos = self._videos_from_json(data)
-        if videos:
-            return videos
-        for path in ("/?s=%s&paged=%d" % (urllib.parse.quote_plus(key), pg),
-                     "/page/%d/?s=%s" % (pg, urllib.parse.quote_plus(key)),
-                     "/search/%s/%d" % (urllib.parse.quote(key), pg)):
-            try:
-                videos = self._videos_from_html(self._fetch(path))
-            except Exception:
-                videos = []
-            if videos:
-                return videos
-        return []
-
-    # ---------- TVBox 接口 ----------
-    def homeContent(self, *args):
-        return {"class": [{"type_name": n, "type_id": t}
-                          for t, n in self.slug_categories],
-                "filters": {}, "list": []}
-
-    def homeVideoContent(self, *args):
-        try:
-            return {"list": self._videos_from_html(
-                self._fetch("/category/wpcz/"))}
-        except Exception:
-            return {"list": []}
-
-    def categoryContent(self, *args):
-        tid = str(args[0]) if args else "wpcz"
-        try:
-            pg = max(int(args[1]), 1) if len(args) > 1 else 1
-        except Exception:
-            pg = 1
-        path = "/category/%s/" % tid if pg == 1 else "/category/%s/%d/" % (tid, pg)
-        try:
-            videos = self._videos_from_html(self._fetch(path))
-        except Exception:
-            videos = []
-        return self._list_result(videos, pg)
-
-    def searchContent(self, *args):
-        key = str(args[0]) if args else ""
-        pg = 1
-        if len(args) >= 3:
-            pg = args[2]
-        try:
-            pg = max(int(pg), 1)
-        except Exception:
-            pg = 1
-        try:
-            videos = self._videos_from_html(self._fetch(
-                "/search/%s/%d/" % (urllib.parse.quote(key), pg)))
-        except Exception:
-            videos = []
-        return self._list_result(videos, pg)
-
-    def detailContent(self, *args):
-        ids = args[0] if args else []
-        if isinstance(ids, str):
-            ids = [ids]
-        vod_id = str(ids[0]) if ids else ""
-        # MacCMS 详情
-        if vod_id.isdigit():
-            data = self._api_get({"ac": "videolist", "ids": vod_id})
-            items = (data or {}).get("list") or []
-            if items:
-                item = items[0]
-                return {"list": [{
-                    "vod_id": vod_id,
-                    "vod_name": str(item.get("vod_name", vod_id)),
-                    "vod_pic": self._abs(item.get("vod_pic", "")),
-                    "vod_remarks": str(item.get("vod_remarks", "")),
-                    "vod_content": re.sub(
-                        r"<[^>]+>", "", str(item.get("vod_content", ""))),
-                    "vod_play_from": str(item.get("vod_play_from", "51吃瓜")),
-                    "vod_play_url": str(item.get("vod_play_url", "")),
-                }]}
-        # HTML 详情：抓 m3u8/mp4 直链
-        path = vod_id if vod_id.startswith("/") else "/" + vod_id.lstrip("/")
-        if vod_id.startswith("http"):
-            parsed = urllib.parse.urlparse(vod_id)
-            path = parsed.path + ("?" + parsed.query if parsed.query else "")
-        try:
-            page = self._fetch(path)
-        except Exception:
-            page = ""
-
-        def pick(patterns):
-            for pat in patterns:
-                mm = re.search(pat, page, re.S)
-                if mm:
-                    return html.unescape(mm.group(1)).strip()
-            return ""
-
-        title = pick([
-            r'<meta[^>]+property="og:title"[^>]+content="([^"]+)"',
-            r"<title>([^<]+)</title>",
-        ]) or vod_id
-        title = re.sub(r"\s*[-|].*$", "", title).strip() or vod_id
-        pic = self._abs(pick([
-            r'<meta[^>]+property="og:image"[^>]+content="([^"]+)"',
-            r'<video[^>]+poster="([^"]+)"',
-        ]))
-        urls = []
-        for src in re.findall(
-                r'https?://[^\s"\'<>\\]+\.(?:m3u8|mp4)(?:\?[^\s"\'<>\\]*)?',
-                page.replace("\\/", "/")):
-            u = html.unescape(src)
-            if u not in urls:
-                urls.append(u)
-        urls.sort(key=lambda u: 0 if ".m3u8" in u else 1)
-        episodes = "#".join(
-            "%s$%s" % ("HLS" if ".m3u8" in u else "MP4", u)
-            for u in urls[:4]) or ("播放$" + self._abs(path))
-        return {"list": [{
-            "vod_id": vod_id,
-            "vod_name": title,
-            "vod_pic": pic,
-            "vod_remarks": "",
-            "vod_content": title,
-            "vod_play_from": "51吃瓜",
-            "vod_play_url": episodes,
-        }]}
-
-    def playerContent(self, *args):
-        play_id = str(args[1]) if len(args) > 1 else ""
-        return {"parse": 0, "jx": 0, "url": play_id,
-                "header": dict(self.header)}
-
-    def getDependence(self):
-        return ""
-
-    def localProxy(self, *args):
-        return [404, "text/plain", ""]
+            self.session = None
+        # 不收录涉及未成年暗示 / 偷拍 / 换脸 / 去衣 / 泄露类标题
+        self.block_words = ('萝莉', '幼女', '未成年', '童颜', '少女', '学生',
+                            '偷拍', '监控', '门事件', '换脸', '强奸',
+                            'AI去衣', '去衣', '私拍流出', '私密视频流出', '视频泄密')
+        self.classes = [
+            ('wpcz', '今日吃瓜'), ('rdsj', '热门大瓜'), ('bkdg', '必看大瓜'),
+            ('whhl', '网红黑料'), ('whmx', '明星爆料'), ('hwcg', '海外吃瓜'),
+            ('rrcg', '人人吃瓜'), ('cgxw', '吃瓜新闻'), ('ysyl', '成人视频'),
+            ('thjx', '探花精选'), ('whhj', '网黄合集'), ('cbdj', 'AI成人短剧'),
+            ('51djc', '51原创短剧'), ('jpdm', '精品动漫'), ('yczq', '原创博主'),
+            ('mrdg', '吃瓜榜单'), ('qghj', '瓜友点播'), ('mrds', '每日大赛'),
+            ('lldd', '伦理道德'), ('snsn', '骚男骚女'), ('ldcg', '领导干部'),
+            ('jpll', '软萌甜妹'), ('sjb', '竞技吃瓜'), ('qubk', '吃瓜看戏'),
+            ('dcbq', '擦边撩骚'), ('zzs', '性爱技巧'), ('51hd', '往期活动'),
+        ]
 
     def isVideoFormat(self, url):
-        return bool(re.search(r"\.(m3u8|mp4)(\?|$)", str(url), re.I))
+        return bool(re.search(r'\.(m3u8|mp4)(\?|$)', url or ''))
 
     def manualVideoCheck(self):
         return False
 
-    def action(self, *args):
-        return ""
-
     def destroy(self):
         pass
+
+
+    def _get_session(self):
+        session = getattr(self, 'session', None)
+        if session is None:
+            try:
+                import requests
+                session = requests.Session()
+                session.headers.update(self.headers)
+            except Exception:
+                session = None
+            self.session = session
+        return session
+
+    def _is_media(self, url):
+        from urllib.parse import urlparse
+        url = str(url or '')
+        return urlparse(url).scheme in ('http', 'https') and bool(
+            re.search(r'\.(?:m3u8|mp4)(?:$|[?#])', urlparse(url).path, re.I))
+
+    def _probe_media(self, url):
+        # 真直链门禁：m3u8 必须返回 #EXTM3U，mp4 必须为视频响应/ ftyp
+        if not self._is_media(url):
+            return ''
+        session = self._get_session()
+        if session is None:
+            return ''
+        try:
+            from urllib.parse import urlparse
+            rsp = session.get(
+                url, headers=dict(self.headers, Range='bytes=0-4095'),
+                timeout=(2, 2), verify=False, stream=True,
+                proxies=session.proxies or None)
+            data = next(rsp.iter_content(4096), b'')
+            ctype = rsp.headers.get('Content-Type', '').lower()
+            final = rsp.url
+            rsp.close()
+            if not rsp.ok:
+                return ''
+            if re.search(r'\.m3u8(?:$|[?#])', urlparse(final).path, re.I):
+                return final if b'#EXTM3U' in data else ''
+            return final if ('video/' in ctype or b'ftyp' in data[4:12]) else ''
+        except Exception:
+            return ''
+
+    def _play_result(self, url):
+        verified = self._probe_media(url)
+        if verified:
+            return {'parse': 0, 'playUrl': '', 'url': verified,
+                    'header': json.dumps(self.headers)}
+        # 未通过真直链门禁：不冒充直链，交壳嗅探
+        return {'parse': 1, 'playUrl': '', 'url': str(url or ''),
+                'header': json.dumps(self.headers)}
+
+    def _fetch(self, url):
+        path = url if url.startswith('http') else url
+        if path.startswith('http'):
+            from urllib.parse import urlparse as _up
+            _p = _up(path); path = _p.path + (('?' + _p.query) if _p.query else '')
+        session = self._get_session()
+        if session is None:
+            return ''
+        for host in [self.host] + [h for h in self.hosts if h != self.host]:
+            try:
+                rsp = session.get(host + path, headers=dict(self.headers, Referer=host + '/'),
+                                  timeout=(4, 8), verify=False,
+                                  proxies=session.proxies or None)
+                rsp.encoding = 'utf-8'
+                text = rsp.text or ''
+                # 国内域名 JS 跳转页：跟随到真实域名
+                if len(text) < 2000 and '加载' in text:
+                    m = re.search(r'href="(https?://[^"]+)"', text)
+                    if m:
+                        target = html.unescape(m.group(1))
+                        from urllib.parse import urlparse as _up2
+                        real = _up2(target).scheme + '://' + _up2(target).netloc
+                        rsp = session.get(target, headers=dict(self.headers, Referer=real + '/'),
+                                          timeout=(4, 8), verify=False,
+                                          proxies=session.proxies or None)
+                        rsp.encoding = 'utf-8'; text = rsp.text or ''
+                        if len(text) > 5000 and ('post-card' in text or 'archives/' in text):
+                            self.host = real
+                            if real not in self.hosts: self.hosts.insert(0, real)
+                            return text
+                        continue
+                if len(text) > 5000:
+                    if host != self.host:
+                        self.host = host; self.headers['Referer'] = host + '/'
+                    return text
+            except Exception:
+                continue
+        return ''
+
+    @staticmethod
+    def _clean(text):
+        text = re.sub(r'<[^>]+>', '', text or '')
+        return html.unescape(text).strip()
+
+    def _blocked(self, name):
+        return any(w in (name or '') for w in self.block_words)
+
+    # 封面图床为 AES-CBC 加密内容（binary/octet-stream），直出不显示，走 localProxy 解密
+    # 已实测与每日大赛同 key/iv，解密后为 JPEG（ff d8 ff）
+    IMG_KEY = b'f5d965df75336270'
+    IMG_IV = b'97b60394abc2fbe1'
+
+    def _proxy_pic(self, pic):
+        if not (pic or '').startswith('http'):
+            return pic or ''
+        try:
+            proxy = self.getProxyUrl()
+        except Exception:
+            proxy = ''
+        if proxy:
+            return proxy + '&type=img&url=' + quote(pic, safe='')
+        return pic
+
+    def _decrypt_img(self, data):
+        try:
+            try:
+                from Crypto.Cipher import AES
+                dec = AES.new(self.IMG_KEY, AES.MODE_CBC, self.IMG_IV).decrypt(data)
+            except ImportError:
+                try:
+                    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                    d = Cipher(algorithms.AES(self.IMG_KEY), modes.CBC(self.IMG_IV)).decryptor()
+                    dec = d.update(data) + d.finalize()
+                except ImportError:
+                    return None
+            if dec[:3] == b'\xff\xd8\xff':
+                end = dec.rfind(b'\xff\xd9')
+                return dec[:end + 2] if end != -1 else dec
+            if dec[:8] == b'\x89PNG\r\n\x1a\n' or dec[:4] == b'GIF8' or dec[:4] == b'RIFF':
+                pad = dec[-1]
+                return dec[:-pad] if 0 < pad <= 16 else dec
+            return None
+        except Exception:
+            return None
+
+    def _parse_list(self, page_html):
+        items, seen = [], set()
+        pattern = re.compile(
+            r'href="/archives/(\d+)/"\s*>\s*<div class="post-card" id="post-card-\1"[\s\S]*?[xz]-bg-loader-url="([^"]+)"'
+            r'[\s\S]*?post-card-title"[^>]*>([^<]+)<')
+        for m in pattern.finditer(page_html or ''):
+            vid, pic, title = m.group(1), html.unescape(m.group(2)), self._clean(m.group(3))
+            if vid in seen or not title or self._blocked(title):
+                continue
+            seen.add(vid)
+            items.append({
+                'vod_id': vid,
+                'vod_name': title,
+                'vod_pic': self._proxy_pic(pic),
+                'vod_remarks': '',
+            })
+        return items
+
+    def homeContent(self, filter):
+        return {
+            'class': [{'type_id': t, 'type_name': n} for t, n in self.classes],
+            'filters': {},
+        }
+
+    def homeVideoContent(self):
+        items = self._parse_list(self._fetch('/category/wpcz/1/'))
+        return {'list': items[:40]}
+
+    def categoryContent(self, tid, pg, filter, extend):
+        pg = int(pg or 1)
+        page = self._fetch('/category/%s/%s/' % (tid, pg))
+        items = self._parse_list(page)
+        pages = [int(x) for x in re.findall(r'/category/%s/(\d+)/' % re.escape(str(tid)), page)]
+        pagecount = max(pages) if pages else pg
+        return {
+            'list': items,
+            'page': pg,
+            'pagecount': pagecount,
+            'limit': len(items) or 20,
+            'total': pagecount * (len(items) or 20),
+        }
+
+    def _detail_m3u8(self, page):
+        urls, seen = [], set()
+        for m in re.finditer(r'"video"\s*:\s*\{\s*"url"\s*:\s*"([^"]+\.m3u8[^"]*)"', page or ''):
+            u = html.unescape(m.group(1)).replace('\\/', '/')
+            if u not in seen:
+                seen.add(u)
+                urls.append(u)
+        if not urls:
+            for m in re.finditer(r'(https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*)', page or ''):
+                u = html.unescape(m.group(1)).replace('\\/', '/')
+                if u not in seen:
+                    seen.add(u)
+                    urls.append(u)
+        return urls
+
+    def detailContent(self, ids):
+        if isinstance(ids, (list, tuple)):
+            vid = str(ids[0]) if ids else ''
+        else:
+            vid = str(ids or '')
+        m = re.search(r'(\d+)', vid)
+        vid = m.group(1) if m else vid
+        if not vid:
+            return {'list': []}
+        page = self._fetch('/archives/%s/' % vid)
+        if not page:
+            return {'list': []}
+        title = ''
+        tm = re.search(r'itemprop="headline"\s+content="([^"]+)"', page)
+        if tm:
+            title = self._clean(tm.group(1))
+        if not title:
+            tm = re.search(r'<title>(.*?)</title>', page, re.S)
+            if tm:
+                title = self._clean(tm.group(1)).split('|')[0].strip()
+        # og:image 是站点默认图，真封面在 itemprop="image"
+        pic = ''
+        pm = re.search(r'itemprop="image"\s+content="([^"]+)"', page)
+        if pm:
+            pic = html.unescape(pm.group(1))
+        if not pic:
+            pm = re.search(r'property="og:image"\s+content="([^"]+)"', page)
+            if pm and 'social-default' not in pm.group(1):
+                pic = html.unescape(pm.group(1))
+        desc = ''
+        dm = re.search(r'property="og:description"\s+content="([^"]*)"', page)
+        if dm:
+            desc = self._clean(dm.group(1))
+        urls = self._detail_m3u8(page)
+        eps = []
+        for i, u in enumerate(urls, 1):
+            eps.append('%s$%s' % ('播放' if i == 1 else '播放%d' % i, u))
+        # 无集容错（公告/图文帖）：仍返回详情，播放线路留空不冒充
+        vod = {
+            'vod_id': vid,
+            'vod_name': title or '51吃瓜',
+            'vod_pic': self._proxy_pic(pic),
+            'type_name': '51吃瓜',
+            'vod_year': '',
+            'vod_remarks': '' if eps else '暂无播放源',
+            'vod_content': desc,
+            'vod_play_from': '51吃瓜' if eps else '',
+            'vod_play_url': '#'.join(eps),
+        }
+        return {'list': [vod]}
+
+    def searchContent(self, key, quick, pg='1'):
+        pg = int(pg or 1)
+        items = self._parse_list(self._fetch('/search/%s/%s/' % (quote(key), pg)))
+        return {
+            'list': items,
+            'page': pg,
+            'pagecount': pg + 1 if len(items) >= 12 else pg,
+            'limit': len(items) or 12,
+            'total': len(items),
+        }
+
+    def playerContent(self, flag, id, vipFlags):
+        play_id = str(id)
+        if self._is_media(play_id):
+            return self._play_result(play_id)
+        return {'parse': 1, 'playUrl': '', 'url': play_id,
+                'header': json.dumps(self.headers)}
+
+    def localProxy(self, param):
+        try:
+            if (param or {}).get('type') != 'img':
+                return [404, 'text/plain', '', {}]
+            url = (param or {}).get('url', '')
+            if not url:
+                return [404, 'text/plain', '', {}]
+            session = self._get_session()
+            rsp = session.get(url, headers=self.headers, timeout=(5, 10),
+                              verify=False, proxies=session.proxies or None)
+            content = rsp.content or b''
+            if not content:
+                return [404, 'text/plain', '', {}]
+            if content[:3] != b'\xff\xd8\xff' and content[:8] != b'\x89PNG\r\n\x1a\n':
+                content = self._decrypt_img(content) or b''
+            if not content:
+                return [404, 'text/plain', '', {}]
+            ctype = 'image/jpeg'
+            if content[:8] == b'\x89PNG\r\n\x1a\n':
+                ctype = 'image/png'
+            elif content[:4] == b'GIF8':
+                ctype = 'image/gif'
+            elif content[:4] == b'RIFF' and content[8:12] == b'WEBP':
+                ctype = 'image/webp'
+            return [200, ctype, content, {}]
+        except Exception:
+            return [404, 'text/plain', '', {}]

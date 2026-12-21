@@ -19,6 +19,8 @@ import time
 import urllib.parse
 import urllib.request
 
+import sys
+sys.path.append('..')
 try:
     from base.spider import Spider as _BaseSpider
 except Exception:
@@ -314,12 +316,12 @@ class Spider(_BaseSpider):
         return []
 
     # ---------- TVBox 接口 ----------
-    def homeContent(self, *args):
+    def homeContent(self, filter=False):
         return {"class": [{"type_name": k, "type_id": "k:" + k}
                           for k in self.keyword_categories],
                 "filters": {}, "list": []}
 
-    def homeVideoContent(self, *args):
+    def homeVideoContent(self):
         try:
             videos = self._videos_from_json(
                 self._api_get({"ac": "videolist", "pg": 1}))
@@ -329,7 +331,8 @@ class Spider(_BaseSpider):
         except Exception:
             return {"list": []}
 
-    def categoryContent(self, *args):
+    def categoryContent(self, tid, pg, filter, extend):
+        args = (tid, pg, filter, extend)
         tid = str(args[0]) if args else "k:最新"
         try:
             pg = max(int(args[1]), 1) if len(args) > 1 else 1
@@ -347,7 +350,8 @@ class Spider(_BaseSpider):
                 return self._list_result(videos, pg)
         return self._list_result(self._search_videos(key, pg), pg)
 
-    def searchContent(self, *args):
+    def searchContent(self, key, quick, pg='1'):
+        args = (key, quick, pg)
         key = str(args[0]) if args else ""
         pg = 1
         if len(args) >= 3:
@@ -360,7 +364,8 @@ class Spider(_BaseSpider):
             pg = 1
         return self._list_result(self._search_videos(key, pg), pg)
 
-    def detailContent(self, *args):
+    def detailContent(self, ids):
+        args = (ids,)
         ids = args[0] if args else []
         if isinstance(ids, str):
             ids = [ids]
@@ -428,16 +433,17 @@ class Spider(_BaseSpider):
             "vod_play_url": episodes,
         }]}
 
-    def playerContent(self, *args):
+    def playerContent(self, flag, id, vipFlags):
+        args = (flag, id, vipFlags)
         play_id = str(args[1]) if len(args) > 1 else ""
         return {"parse": 0, "jx": 0, "url": play_id,
-                "header": dict(self.header)}
+                "header": json.dumps(self.header)}
 
     def getDependence(self):
         return ""
 
-    def localProxy(self, *args):
-        return [404, "text/plain", ""]
+    def localProxy(self, param):
+        return [404, "text/plain", "", {}]
 
     def isVideoFormat(self, url):
         return bool(re.search(r"\.(m3u8|mp4)(\?|$)", str(url), re.I))
