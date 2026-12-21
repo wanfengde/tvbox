@@ -1,85 +1,111 @@
 {
+  "doh": [
+    {
+      "name": "AliDNS",
+      "url": "https://dns.alidns.com/dns-query",
+      "ips": [
+        "223.5.5.5",
+        "223.6.6.6"
+      ]
+    },
+    {
+      "name": "DNSPod",
+      "url": "https://doh.pub/dns-query",
+      "ips": [
+        "119.29.29.29"
+      ]
+    }
+  ],
   "sites": [
     {
       "key": "51chigua",
       "name": "🍉51吃瓜┃爆料🍉",
       "type": 3,
-      "api": "./py_51chigua.py",
+      "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/shibata/py_51chigua.py",
       "searchable": 1,
-      "quickSearch": 1,
+      "quickSearch": 0,
       "filterable": 0,
-      "changeable": 0,
-      "timeout": 15,
+      "changeable": 1,
       "style": {
         "type": "rect",
-        "ratio": 1.433
+        "ratio": 1.78
       },
-      "ext": ""
+      "ext": "https://awzqmld.lbppurfvw.cc",
+      "header": {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+      }
     },
     {
       "key": "91shipin",
       "name": "🔞91视频┃秒播🔞",
       "type": 3,
-      "api": "./py_91shipin.py",
+      "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/shibata/py_91shipin.py",
       "searchable": 1,
-      "quickSearch": 1,
+      "quickSearch": 0,
       "filterable": 0,
-      "changeable": 0,
-      "timeout": 15,
+      "changeable": 1,
       "style": {
         "type": "rect",
-        "ratio": 1.433
+        "ratio": 1.78
       },
-      "ext": ""
+      "ext": "https://core.zfkdappyks.cc",
+      "header": {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+      }
     },
     {
       "key": "91porn",
       "name": "🔞91porn┃原创🔞",
       "type": 3,
-      "api": "./py_91porn.py",
+      "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/shibata/py_91porn.py",
       "searchable": 1,
-      "quickSearch": 1,
+      "quickSearch": 0,
       "filterable": 0,
-      "changeable": 0,
-      "timeout": 15,
+      "changeable": 1,
       "style": {
         "type": "rect",
-        "ratio": 1.433
+        "ratio": 1.78
       },
-      "ext": ""
+      "ext": "https://91porna.com",
+      "header": {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+      }
     },
     {
       "key": "xvideos",
       "name": "🔞XVideos┃秒播🔞",
       "type": 3,
-      "api": "./py_xvideos.py",
+      "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/shibata/py_xvideos.py",
       "searchable": 1,
-      "quickSearch": 1,
+      "quickSearch": 0,
       "filterable": 0,
-      "changeable": 0,
-      "timeout": 15,
+      "changeable": 1,
       "style": {
         "type": "rect",
-        "ratio": 1.433
+        "ratio": 1.78
       },
-      "ext": ""
+      "ext": "https://www.xvideos.com",
+      "header": {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+      }
     },
     {
-      "key": "py_xxoo",
+      "key": "xxoo",
       "name": "🔞XXOO┃秒播🔞",
       "type": 3,
-      "api": "./py_xxoo.py",
+      "api": "https://gcore.jsdelivr.net/gh/wanfengde/tvbox@main/shibata/py_xxoo.py",
       "searchable": 1,
-      "quickSearch": 1,
+      "quickSearch": 0,
       "filterable": 0,
-      "changeable": 0,
-      "timeout": 15,
+      "changeable": 1,
       "style": {
         "type": "rect",
-        "ratio": 1.433
+        "ratio": 1.78
       },
-      "ext": ""
+      "ext": "https://xxoo360.com",
+      "header": {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+      }
     }
-  ],
-  "parses": []
+  ]
 }
