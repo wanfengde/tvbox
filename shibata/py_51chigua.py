@@ -21,20 +21,35 @@ class Spider(Spider):
     _redirect_hosts = {}
     _shared_session = None
     _lock = threading.Lock()
-    # 顺序按国内可达优先（2026-12-20 官方公告 + 站内标注核对）：
-    # 1) 国内最新/备用入口域名：返回跳转页，指向官方入口页或最新 .cc 内容镜像；
-    # 2) 入口页公布的最新 .cc 内容镜像；3) 旧 .cc 镜像；
-    # 4) 海外主站与永久域名（官方标注需 VPN）垫底。
-    _default_hosts = [
+    _host_latency = {}      # host -> 最近成功耗时秒（EWMA），慢镜像自动靠后轮换
+    _discovered = []        # 入口页新发现的 .cc 内容镜像
+    _last_diag = []         # 最近一次前台失败的逐域名诊断
+    _last_ok_at = 0
+    _last_fail_at = 0
+    _inflight = {}          # path -> Event，同路径并发请求合并
+    _prefetching = set()
+    _CACHE_FRESH = 1800
+    _CACHE_STALE = 7200
+    # 直连真实内容镜像优先（2026-12-21 实测：入口域名只返回 326B 跳转页，
+    # 旧顺序冷启动要串行走 入口跳转页->官方入口页->.cc镜像 三跳；
+    # .cc 镜像直连一跳出分类页）。入口域名仅作镜像全挂时的发现通道垫底，
+    # 海外主站/永久域名（官方标注需 VPN）最后。
+    _mirror_hosts = [
+        'https://yropxbil.ixsjqnkg.cc', 'https://wflpdlvgj.ptsmgqtok.cc',
+        'https://ensf0.ptsmgqtok.cc', 'https://c9kjq.ptsmgqtok.cc',
+        'https://o0bf9.ptsmgqtok.cc',
+    ]
+    _entry_hosts = [
         'https://51cgf39.com', 'https://51cge39.com',
         'https://51cgo38.com', 'https://51cgf38.com',
         'https://cgicg24.com', 'https://cgicg25.com',
-        'https://yropxbil.ixsjqnkg.cc', 'https://wflpdlvgj.ptsmgqtok.cc',
-        'https://ensf0.ptsmgqtok.cc',
-        'https://c9kjq.lbppurfvw.cc', 'https://o0bf9.adsvdxesk.cc',
-        'https://gffyscvv.adsvdxesk.cc', 'https://awzqmld.lbppurfvw.cc',
-        'https://51cg1.com', 'https://chigua.com',
     ]
+    _alias_hosts = [
+        'https://gffyscvv.adsvdxesk.cc', 'https://c9kjq.lbppurfvw.cc',
+        'https://o0bf9.adsvdxesk.cc', 'https://awzqmld.lbppurfvw.cc',
+    ]
+    _overseas_hosts = ['https://51cg1.com', 'https://chigua.com']
+    _default_hosts = _mirror_hosts + _entry_hosts + _alias_hosts + _overseas_hosts
     IMG_KEY = b'f5d965df75336270'
     IMG_IV = b'97b60394abc2fbe1'
     block_words = ('萝莉', '幼女', '未成年', '童颜', '少女', '学生',
@@ -111,19 +126,22 @@ class Spider(Spider):
 
     def init(self, extend=''):
         self._ext_host = self._parse_ext_host(extend)
+        self._diag = []
         with Spider._lock:
             good = Spider._good_host
             effective_ext = Spider._redirect_hosts.get(self._ext_host, self._ext_host)
-        if effective_ext:
+        # ext 若是入口跳转域名（如接口里填的 51cgf39.com）不抢首位：
+        # 它只会多走两跳；直连 .cc 镜像，入口仅作发现通道。
+        # ext 是未知真实域名/已知镜像时尊重配置放首位。
+        if effective_ext and effective_ext not in self._entry_hosts:
             self.hosts = [effective_ext] + [h for h in self._default_hosts if h != effective_ext]
-            self.host = effective_ext
         else:
             self.hosts = list(self._default_hosts)
             if good:
                 if good in self.hosts:
                     self.hosts.remove(good)
                 self.hosts.insert(0, good)
-            self.host = self.hosts[0]
+        self.host = self.hosts[0]
         self._page_cache = Spider._shared_cache
         self.headers = self._make_headers(self.host)
         self.session = self._get_session()
@@ -145,6 +163,14 @@ class Spider(Spider):
                 with Spider._lock:
                     if Spider._shared_session is None:
                         Spider._shared_session = requests.Session()
+                        try:
+                            from requests.adapters import HTTPAdapter
+                            adapter = HTTPAdapter(pool_connections=10,
+                                                  pool_maxsize=20, max_retries=0)
+                            Spider._shared_session.mount('https://', adapter)
+                            Spider._shared_session.mount('http://', adapter)
+                        except Exception:
+                            pass
                 session = Spider._shared_session
             except ImportError:
                 session = None
@@ -164,45 +190,208 @@ class Spider(Spider):
         return urlparse(url).scheme in ('http', 'https') and bool(
             re.search(r'\.(?:m3u8|mp4)(?:$|[?#])', urlparse(url).path, re.I))
 
-    def _probe_media(self, url):
-        if not self._is_media(url):
-            return ''
-        session = self._get_session()
-        if session is None:
-            return ''
-        for attempt in range(2):
-            try:
-                rsp = session.get(
-                    url, headers=self.headers,
-                    timeout=(3, 4), verify=False, stream=True,
-                    proxies=session.proxies or None)
-                data = next(rsp.iter_content(4096), b'')
-                ctype = rsp.headers.get('Content-Type', '').lower()
-                final = rsp.url
-                ok = rsp.ok
-                rsp.close()
-                if not ok:
-                    return ''
-                if re.search(r'\.m3u8(?:$|[?#])', urlparse(final).path, re.I):
-                    return final if b'#EXTM3U' in data else ''
-                return final if ('video/' in ctype or b'ftyp' in data[4:12]) else ''
-            except Exception:
-                if attempt == 1:
-                    return ''
-        return ''
+    def _play_header(self):
+        return json.dumps({
+            'User-Agent': self.headers.get('User-Agent', ''),
+            'Referer': self.host + '/',
+        })
 
     def _play_result(self, url):
-        verified = self._probe_media(url)
-        if verified:
-            return {'parse': 0, 'playUrl': '', 'url': verified,
-                    'header': json.dumps(self.headers)}
-        return {'parse': 1, 'playUrl': '', 'url': str(url or ''),
-                'header': json.dumps(self.headers)}
+        # 详情页已提取真 m3u8 直链，直接 parse:0 交播放器。
+        # 旧版先 _probe_media 串行请求一遍清单（冷连接实测 +1.76s），
+        # 播放器随后还要再请求同一清单，纯属重复等待，已去掉。
+        return {'parse': 0, 'playUrl': '', 'url': str(url or ''),
+                'header': self._play_header()}
 
-    def _entry_mirrors(self, session, entry_host, deadline):
+    # ---------- 诊断 ----------
+    @staticmethod
+    def _short_host(host):
+        return urlparse(host or '').netloc or str(host or '')
+
+    def _diag_text(self):
+        diag = getattr(self, '_diag', None) or Spider._last_diag
+        return '\n'.join(diag)
+
+    def _diag_item(self):
+        """失败时返回可诊断的占位项，不静默空列表。"""
+        diag = getattr(self, '_diag', None) or Spider._last_diag
+        summary = '；'.join(diag) if diag else '无可用镜像'
+        if len(summary) > 140:
+            summary = summary[:140] + '…'
+        return {
+            'vod_id': 'diag',
+            'vod_name': '⚠ 51吃瓜加载失败（点开看诊断）',
+            'vod_pic': '',
+            'vod_remarks': '镜像轮换全失败：' + summary,
+            'diag': self._diag_text(),
+        }
+
+    def _diag_vod(self):
+        diag = getattr(self, '_diag', None) or Spider._last_diag
+        with Spider._lock:
+            good = Spider._good_host
+            latency = dict(Spider._host_latency)
+        lines = []
+        if diag:
+            lines.append('本次失败逐域名诊断（已自动轮换全部镜像）：')
+            lines.extend('· ' + d for d in diag)
+            lines.append('建议：换网络/Wi-Fi 后重试，或稍后再开（镜像可能临时被墙）。')
+        else:
+            lines.append('暂无失败记录，镜像轮换正常。')
+        if good:
+            lines.append('当前可用镜像：%s（最近耗时 %.2fs）'
+                         % (self._short_host(good), latency.get(good, 0)))
+        summary = '；'.join(diag) if diag else '镜像正常'
+        return {
+            'vod_id': 'diag',
+            'vod_name': '⚠ 51吃瓜诊断',
+            'vod_pic': '',
+            'type_name': '51吃瓜',
+            'vod_year': '',
+            'vod_remarks': summary[:140],
+            'vod_content': '\n'.join(lines),
+            'vod_play_from': '',
+            'vod_play_url': '',
+            'diag': self._diag_text(),
+        }
+
+    # ---------- 镜像轮换排序 ----------
+    def _ordered_hosts(self):
+        now = time.time()
+        with Spider._lock:
+            good = Spider._good_host
+            bad = dict(Spider._bad_hosts)
+            latency = dict(Spider._host_latency)
+            redirect = dict(Spider._redirect_hosts)
+            discovered = list(Spider._discovered)
+        ext = redirect.get(self._ext_host, self._ext_host)
+        mirrors = list(self._mirror_hosts)
+        for d in discovered:
+            if d not in mirrors:
+                mirrors.append(d)
+
+        def key(base):
+            def _k(item):
+                i, h = item
+                est = latency.get(h, base + 0.15 * i)
+                if h == good:
+                    est *= 0.7
+                return (1 if bad.get(h, 0) > now else 0, est)
+            return _k
+
+        ordered = []
+        if ext and ext not in self._entry_hosts:
+            ordered.append(ext)
+        ordered += [h for _, h in sorted(enumerate(mirrors), key=key(0.6))]
+        entry = list(self._entry_hosts)
+        if ext in entry:
+            entry.remove(ext)
+            entry.insert(0, ext)
+        ordered += [h for _, h in sorted(enumerate(entry), key=key(2.0))]
+        ordered += [h for _, h in sorted(enumerate(self._alias_hosts), key=key(3.0))]
+        ordered += [h for _, h in sorted(enumerate(self._overseas_hosts), key=key(4.0))]
+        # 已知跳转关系直接替换成真实域名，省一跳
+        ordered = [redirect.get(h, h) for h in ordered]
+        return list(dict.fromkeys(ordered))
+
+    def _record_ok(self, host, real_host, path, text, ms, source=''):
+        now = time.time()
+        with Spider._lock:
+            Spider._good_host = real_host
+            Spider._bad_hosts.pop(host, None)
+            Spider._bad_hosts.pop(real_host, None)
+            for h in {host, real_host}:
+                old = Spider._host_latency.get(h)
+                Spider._host_latency[h] = ms if old is None else old * 0.5 + ms * 0.5
+            if real_host != host:
+                Spider._redirect_hosts[host] = real_host
+            if source and source != real_host:
+                Spider._redirect_hosts[source] = real_host
+            Spider._shared_cache[path] = (now, text)
+            if len(Spider._shared_cache) > 240:
+                for k in sorted(Spider._shared_cache,
+                                key=lambda k: Spider._shared_cache[k][0])[:40]:
+                    Spider._shared_cache.pop(k, None)
+            Spider._last_ok_at = now
+        self.host = real_host
+        self.headers['Referer'] = real_host + '/'
+
+    def _record_fail(self, host, ms):
+        with Spider._lock:
+            Spider._bad_hosts[host] = time.time() + 45
+            Spider._host_latency[host] = max(Spider._host_latency.get(host, 0), ms, 2.0)
+            if Spider._good_host == host:
+                Spider._good_host = ''
+
+    @staticmethod
+    def _err_reason(exc):
+        name = type(exc).__name__
+        if 'ConnectTimeout' in name:
+            return '连接超时'
+        if 'ReadTimeout' in name:
+            return '读取超时'
+        if 'SSLError' in name or 'Certificate' in name:
+            return 'TLS失败'
+        if 'ConnectionError' in name or 'NewConnection' in name:
+            return '连接失败'
+        if 'Timeout' in name:
+            return '超时'
+        return name
+
+    def _attempt(self, session, host, path, deadline):
+        """单域名尝试。返回 dict: kind=ok/jump/fail, text/real/target/reason, ms。"""
+        t0 = time.time()
+        rem = deadline - t0
+        if rem < 0.5:
+            return {'kind': 'fail', 'reason': '总时限已到', 'ms': 0}
+        try:
+            rsp = session.get(
+                host + path,
+                headers=dict(self.headers, Referer=host + '/'),
+                timeout=(min(1.0, rem), max(0.8, min(3.0, rem - 0.3))),
+                verify=False, stream=True,
+                proxies=session.proxies or None)
+            status = rsp.status_code
+            if status != 200:
+                rsp.close()
+                return {'kind': 'fail', 'reason': 'HTTP %d' % status,
+                        'ms': time.time() - t0}
+            chunks, size = [], 0
+            for chunk in rsp.iter_content(65536):
+                if chunk:
+                    chunks.append(chunk)
+                    size += len(chunk)
+                if time.time() > deadline or size > 1500000:
+                    break
+            final_url = rsp.url or ''
+            rsp.close()
+            text = b''.join(chunks).decode('utf-8', 'ignore')
+            ms = time.time() - t0
+            low = text[:4000].lower()
+            if (len(text) > 500 and 'checkpoint' not in low
+                    and 'just a moment' not in low
+                    and ('/archives/' in text or 'post-card' in text or 'm3u8' in text)):
+                fp = urlparse(final_url)
+                real = fp.scheme + '://' + fp.netloc if fp.netloc else host
+                return {'kind': 'ok', 'text': text, 'real': real, 'ms': ms}
+            if len(text) < 2000:
+                m = re.search(r'href="(https?://[^"]+)"', text)
+                if m:
+                    tp = urlparse(html.unescape(m.group(1)))
+                    target = tp.scheme + '://' + tp.netloc
+                    if target and target != host and '.' in tp.netloc:
+                        return {'kind': 'jump', 'target': target, 'ms': ms,
+                                'reason': '跳转页→' + tp.netloc}
+            return {'kind': 'fail', 'reason': '无效页(%dB)' % len(text), 'ms': ms}
+        except Exception as exc:
+            return {'kind': 'fail', 'reason': self._err_reason(exc),
+                    'ms': time.time() - t0}
+
+    def _entry_mirrors(self, session, entry_host, deadline, diag):
         """抓官方入口页首页，提取 .cc 内容镜像（页面靠后的“最新地址”优先）。"""
         rem = deadline - time.time()
         if rem < 1:
+            diag.append('%s 入口页无时间抓取' % self._short_host(entry_host))
             return []
         try:
             rsp = session.get(
@@ -212,9 +401,12 @@ class Spider(Spider):
                 verify=False, proxies=session.proxies or None)
             text = rsp.text or ''
             rsp.close()
-        except Exception:
+        except Exception as exc:
+            diag.append('%s 入口页%s' % (self._short_host(entry_host),
+                                         self._err_reason(exc)))
             return []
         if '官方入口' not in text:
+            diag.append('%s 入口页无镜像信息' % self._short_host(entry_host))
             return []
         mirrors = []
         for m in re.finditer(r'https?://([\w-]+\.[\w-]+\.cc)\b', text):
@@ -222,9 +414,115 @@ class Spider(Spider):
             if mirror != entry_host and mirror not in mirrors:
                 mirrors.append(mirror)
         mirrors.reverse()
+        with Spider._lock:
+            for mirror in mirrors:
+                if mirror not in Spider._discovered:
+                    Spider._discovered.append(mirror)
         return mirrors
 
-    def _fetch(self, url):
+    def _race(self, hosts, path, diag):
+        """冷启动多镜像并行竞速：先出有效页者胜，其余后台收尾只记耗时。"""
+        state = {'decided': False, 'text': '', 'done': 0, 'jumps': []}
+        lock = threading.Lock()
+        finished = threading.Event()
+        deadline = time.time() + 6
+
+        def worker(host):
+            session = None
+            try:
+                import requests
+                session = requests.Session()
+                r = self._attempt(session, host, path, deadline)
+            except Exception as exc:
+                r = {'kind': 'fail', 'reason': self._err_reason(exc), 'ms': 0}
+            finally:
+                if session is not None:
+                    try:
+                        session.close()
+                    except Exception:
+                        pass
+            with lock:
+                if r['kind'] == 'ok' and not state['decided']:
+                    state['decided'] = True
+                    state['text'] = r['text']
+                    self._record_ok(host, r['real'], path, r['text'], r['ms'])
+                elif r['kind'] == 'ok':
+                    with Spider._lock:
+                        Spider._host_latency[host] = r['ms']
+                else:
+                    diag.append('%s %s(%.1fs)' % (self._short_host(host),
+                                                  r.get('reason', '失败'), r['ms']))
+                    if r['kind'] == 'jump':
+                        state['jumps'].append((host, r['target']))
+                    self._record_fail(host, r['ms'])
+                state['done'] += 1
+                if state['decided'] or state['done'] >= len(hosts):
+                    finished.set()
+
+        for host in hosts:
+            threading.Thread(target=worker, args=(host,), daemon=True).start()
+        finished.wait(6.5)
+        return state['text'], state['jumps']
+
+    # ---------- 预取 ----------
+    def _prefetch(self, paths):
+        todo = []
+        now = time.time()
+        with Spider._lock:
+            if Spider._last_fail_at > Spider._last_ok_at and now - Spider._last_fail_at < 30:
+                return
+            for path in paths:
+                hit = Spider._shared_cache.get(path)
+                if hit and now - hit[0] < self._CACHE_FRESH:
+                    continue
+                if path in Spider._prefetching or path in Spider._inflight:
+                    continue
+                Spider._prefetching.add(path)
+                todo.append(path)
+        if not todo:
+            return
+        queue = list(todo)
+        qlock = threading.Lock()
+
+        def worker():
+            clone = Spider()
+            clone.init(self._ext_host)
+            while True:
+                with qlock:
+                    if not queue:
+                        return
+                    path = queue.pop(0)
+                try:
+                    clone._fetch(path, foreground=False)
+                except Exception:
+                    pass
+                finally:
+                    with Spider._lock:
+                        Spider._prefetching.discard(path)
+
+        for _ in range(min(3, len(todo))):
+            threading.Thread(target=worker, daemon=True).start()
+
+    def _schedule_refresh(self, path):
+        with Spider._lock:
+            if path in Spider._prefetching:
+                return
+            Spider._prefetching.add(path)
+
+        def worker():
+            try:
+                clone = Spider()
+                clone.init(self._ext_host)
+                clone._fetch(path, force=True, foreground=False)
+            except Exception:
+                pass
+            finally:
+                with Spider._lock:
+                    Spider._prefetching.discard(path)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _fetch(self, url, force=False, foreground=True):
         path = str(url or '')
         if path.startswith('http'):
             p = urlparse(path)
@@ -233,107 +531,116 @@ class Spider(Spider):
             path = '/' + path
         session = self._get_session()
         if session is None:
+            self._diag = ['requests 不可用']
             return ''
+        # 缓存：新鲜直返；分类/搜索过期先返旧页后台刷新（stale-while-revalidate）
         with Spider._lock:
             hit = Spider._shared_cache.get(path)
-        if hit and time.time() - hit[0] < 1800:
-            return hit[1]
-        hosts = list(self.hosts)
+        if hit and not force:
+            age = time.time() - hit[0]
+            if age < self._CACHE_FRESH:
+                return hit[1]
+            if age < self._CACHE_STALE and path.startswith(('/category/', '/search/')):
+                self._schedule_refresh(path)
+                return hit[1]
+        # 同路径并发合并：预取在跑时前台等它，不重复请求
+        event = None
+        for _ in range(2):
+            with Spider._lock:
+                existing = Spider._inflight.get(path)
+                if existing is None:
+                    event = threading.Event()
+                    Spider._inflight[path] = event
+                    break
+            if force:
+                break
+            existing.wait(9)
+            with Spider._lock:
+                hit = Spider._shared_cache.get(path)
+            if hit and time.time() - hit[0] < self._CACHE_FRESH:
+                return hit[1]
+        try:
+            return self._fetch_inner(path, session, hit, foreground)
+        finally:
+            if event is not None:
+                with Spider._lock:
+                    if Spider._inflight.get(path) is event:
+                        Spider._inflight.pop(path, None)
+                event.set()
+
+    def _fetch_inner(self, path, session, hit, foreground):
+        diag = []
+        start = time.time()
+        hosts = self._ordered_hosts()
         with Spider._lock:
-            good = Spider._good_host
-            bad = dict(Spider._bad_hosts)
-            redirect = dict(Spider._redirect_hosts)
-        if not self._ext_host and good:
-            if good in hosts:
-                hosts.remove(good)
-            hosts.insert(0, good)
-        hosts = [redirect.get(h, h) for h in hosts]
-        hosts = list(dict.fromkeys(hosts))
-        now = time.time()
-        hosts.sort(key=lambda h: 1 if bad.get(h, 0) > now else 0)
-        deadline = time.time() + 8
+            cold = not Spider._good_host
         tried = set()
-        queue = list(hosts)
         pending_redirect = {}
+        # 冷启动：前 3 个真实镜像并行竞速，避开逐个超时串行等待
+        if cold:
+            race_hosts = [h for h in hosts if h not in self._entry_hosts][:3]
+            if len(race_hosts) >= 2:
+                text, jumps = self._race(race_hosts, path, diag)
+                tried.update(race_hosts)
+                if text:
+                    self._diag = diag
+                    return text
+                for src, target in jumps:
+                    pending_redirect[target] = src
+                    if target not in tried and target not in hosts:
+                        hosts.insert(0, target)
+        deadline = max(start + 8, time.time() + 4)
+        queue = [h for h in hosts if h not in tried]
         entry_seen = set()
         while queue:
             host = queue.pop(0)
             if host in tried:
                 continue
             tried.add(host)
-            rem = deadline - time.time()
-            if rem < 1:
+            if deadline - time.time() < 0.5:
+                diag.append('总时限已到，未试：' + ','.join(
+                    self._short_host(h) for h in queue[:4]))
                 break
-            try:
-                rsp = session.get(
-                    host + path,
-                    headers=dict(self.headers, Referer=host + '/'),
-                    timeout=(1, max(0.8, min(2.5, rem - 0.5))),
-                    verify=False, stream=True,
-                    proxies=session.proxies or None)
-                chunks, size = [], 0
-                for chunk in rsp.iter_content(65536):
-                    if chunk:
-                        chunks.append(chunk)
-                        size += len(chunk)
-                    if time.time() > deadline or size > 1500000:
-                        break
-                status = rsp.status_code
-                final_url = rsp.url or ''
-                rsp.close()
-                text = b''.join(chunks).decode('utf-8', 'ignore')
-                low = text[:4000].lower()
-                if (status == 200 and len(text) > 500
-                        and 'checkpoint' not in low and 'just a moment' not in low
-                        and ('/archives/' in text or 'post-card' in text or 'm3u8' in text)):
-                    fp = urlparse(final_url)
-                    real_host = fp.scheme + '://' + fp.netloc if fp.netloc else host
-                    with Spider._lock:
-                        Spider._good_host = real_host
-                        Spider._bad_hosts.pop(host, None)
-                        Spider._bad_hosts.pop(real_host, None)
-                        Spider._shared_cache[path] = (time.time(), text)
-                        if real_host != host:
-                            Spider._redirect_hosts[host] = real_host
-                        if host in pending_redirect:
-                            Spider._redirect_hosts[pending_redirect[host]] = real_host
-                    self.host = real_host
-                    self.headers['Referer'] = real_host + '/'
-                    return text
-                if len(text) < 2000:
-                    m = re.search(r'href="(https?://[^"]+)"', text)
-                    if m:
-                        tp = urlparse(html.unescape(m.group(1)))
-                        real = tp.scheme + '://' + tp.netloc
-                        if real and real != host and '.' in tp.netloc:
-                            # 国内入口常跳到 www.*.cc 官方入口页（无分类页），
-                            # 需抓其首页提取最新 .cc 内容镜像再排到队首。
-                            if tp.netloc.startswith('www.'):
-                                if real in entry_seen:
-                                    continue
-                                entry_seen.add(real)
-                                mirrors = self._entry_mirrors(
-                                    session, real, deadline)
-                                for mirror in reversed(mirrors):
-                                    pending_redirect[mirror] = host
-                                    if mirror in tried:
-                                        continue
-                                    if mirror in queue:
-                                        queue.remove(mirror)
-                                    queue.insert(0, mirror)
-                                if mirrors:
-                                    continue
-                            pending_redirect[real] = host
-                            if real not in tried:
-                                queue.insert(0, real)
+            r = self._attempt(session, host, path, deadline)
+            if r['kind'] == 'ok':
+                self._record_ok(host, r['real'], path, r['text'], r['ms'],
+                                source=pending_redirect.get(host, ''))
+                self._diag = diag
+                return r['text']
+            diag.append('%s %s(%.1fs)' % (self._short_host(host),
+                                          r.get('reason', '失败'), r['ms']))
+            if r['kind'] == 'jump':
+                target = r['target']
+                # 入口常跳 www.*.cc 官方入口页（无分类页），
+                # 抓其首页提取最新 .cc 内容镜像排队首
+                if urlparse(target).netloc.startswith('www.'):
+                    if target in entry_seen:
+                        continue
+                    entry_seen.add(target)
+                    mirrors = self._entry_mirrors(session, target, deadline, diag)
+                    for mirror in reversed(mirrors):
+                        pending_redirect[mirror] = host
+                        if mirror in tried:
                             continue
-                raise ValueError('invalid page from %s' % host)
-            except Exception:
-                with Spider._lock:
-                    Spider._bad_hosts[host] = time.time() + 60
-                    if Spider._good_host == host:
-                        Spider._good_host = ''
+                        if mirror in queue:
+                            queue.remove(mirror)
+                        queue.insert(0, mirror)
+                    if mirrors:
+                        continue
+                    self._record_fail(host, r['ms'])
+                    continue
+                pending_redirect[target] = host
+                if target not in tried:
+                    queue.insert(0, target)
+                continue
+            self._record_fail(host, r['ms'])
+        self._diag = diag
+        if foreground:
+            with Spider._lock:
+                Spider._last_diag = diag
+                Spider._last_fail_at = time.time()
         return hit[1] if hit else ''
+
 
     @staticmethod
     def _clean(text):
@@ -479,11 +786,17 @@ class Spider(Spider):
         return items
 
     def homeContent(self, filter=False):
+        # 后台预取前 10 个分类，用户点分类时直接命中缓存
+        self._prefetch(['/category/%s/' % t for t, _ in self.classes[:10]])
         return {'class': [{'type_id': t, 'type_name': n} for t, n in self.classes],
                 'filters': {}, 'list': []}
 
     def homeVideoContent(self):
         items = self._parse_list(self._fetch('/category/wpcz/'))
+        if not items:
+            return {'list': [self._diag_item()]}
+        self._prefetch(['/category/%s/' % t for t, _ in self.classes[1:10]]
+                       + ['/archives/%s/' % it['vod_id'] for it in items[:4]])
         return {'list': items[:40]}
 
     def categoryContent(self, tid, pg, filter, extend):
@@ -493,6 +806,19 @@ class Spider(Spider):
         items = self._parse_list(page)
         pages = [int(x) for x in re.findall(r'/category/%s/(\d+)/' % re.escape(str(tid)), page)]
         pagecount = max(pages) if pages else pg
+        if not items:
+            return {'list': [self._diag_item()], 'page': pg,
+                    'pagecount': pg, 'limit': 1, 'total': 1}
+        # 预取：下一页 + 前 4 条详情（点视频秒开）+ 后续 3 个分类
+        todo = ['/archives/%s/' % it['vod_id'] for it in items[:4]]
+        if pg < pagecount:
+            todo.insert(0, '/category/%s/%s/' % (tid, pg + 1))
+        if pg == 1:
+            tids = [t for t, _ in self.classes]
+            if tid in tids:
+                i = tids.index(tid)
+                todo += ['/category/%s/' % t for t in tids[i + 1:i + 4]]
+        self._prefetch(todo)
         return {
             'list': items,
             'page': pg,
@@ -521,13 +847,13 @@ class Spider(Spider):
             vid = str(ids[0]) if ids else ''
         else:
             vid = str(ids or '')
+        if vid == 'diag' or not re.search(r'\d', vid):
+            return {'list': [self._diag_vod()]}
         m = re.search(r'(\d+)', vid)
         vid = m.group(1) if m else vid
-        if not vid:
-            return {'list': []}
         page = self._fetch('/archives/%s/' % vid)
         if not page:
-            return {'list': []}
+            return {'list': [self._diag_vod()]}
         title = ''
         tm = re.search(r'itemprop="headline"\s+content="([^"]+)"', page)
         if tm:
@@ -569,6 +895,9 @@ class Spider(Spider):
         pg = int(pg or 1)
         page = self._fetch('/search/%s/%s/' % (quote(str(key)), pg))
         items = self._parse_list(page)
+        if not items:
+            return {'list': [self._diag_item()], 'page': pg,
+                    'pagecount': pg, 'limit': 1, 'total': 1}
         pages = [int(x) for x in re.findall(r'/search/[^"\']*/(\d+)/', page)]
         pagecount = max(pages) if pages else (pg + 1 if len(items) >= 12 else pg)
         return {
@@ -584,7 +913,7 @@ class Spider(Spider):
         if self._is_media(play_id):
             return self._play_result(play_id)
         return {'parse': 1, 'playUrl': '', 'url': play_id,
-                'header': json.dumps(self.headers)}
+                'header': self._play_header()}
 
     def localProxy(self, param):
         try:

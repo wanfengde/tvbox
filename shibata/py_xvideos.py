@@ -53,7 +53,7 @@ class Spider(Spider):
         "Referer": "https://www.xvideos3.top/",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        "Accept-Encoding": "identity",
+        "Accept-Encoding": "gzip, deflate",
         "Upgrade-Insecure-Requests": "1",
         "Sec-Fetch-Dest": "document",
         "Sec-Fetch-Mode": "navigate",
@@ -68,6 +68,8 @@ class Spider(Spider):
     _G = ''          # 类级记住的可用域名
     _B = {}          # 类级坏域名拉黑 host -> 解封时间戳（60 秒）
     _SE = None       # 类级共享 requests Session
+    _IC = {}         # 类级封面缓存 url -> (ts, ctype, bytes)，1 小时，上限 200 张
+    _DIAG = []       # 最近一次 _fetch 的镜像轮换记录（诊断卡用）
     _L = threading.Lock()
 
     # tid 直接编码列表路径，分页时在末尾追加页码（站点页码从 0 开始）
@@ -177,29 +179,40 @@ class Spider(Spider):
         except Exception:
             pass
         self.headers["Referer"] = self.host + "/"
-        try:
-            import requests
-            with type(self)._L:
-                if type(self)._SE is None:
-                    type(self)._SE = requests.Session()
-            self.session = type(self)._SE
-        except Exception:
-            self.session = None
+        self.session = self._get_session()
 
-    # ---------- 基础请求（照 chigua51_v12 _fetch 模式） ----------
-    # 总时限 6 秒；单请求 timeout(1, 2.5) 且不超过剩余时限；
-    # stream 分块读取；30 分钟类级缓存；坏域名类级拉黑 60 秒（排最后）；
-    # 类级记住可用域名，后续请求排第一。
+    def _get_session(self):
+        C = type(self)
+        if C._SE is None:
+            try:
+                import requests
+                from requests.adapters import HTTPAdapter
+                with C._L:
+                    if C._SE is None:
+                        s = requests.Session()
+                        # 连接池放大：列表页几十张封面并发走代理时复用连接
+                        ad = HTTPAdapter(pool_connections=10, pool_maxsize=30,
+                                         max_retries=0)
+                        s.mount("https://", ad)
+                        s.mount("http://", ad)
+                        C._SE = s
+            except Exception:
+                return None
+        return C._SE
+
+    # ---------- 基础请求 ----------
+    # 总时限 6 秒，单轮多镜像自动轮换：记住的可用域名/ext 域名
+    # 优先，其余按拉黑状态排序逐个试，6 秒内试完全部镜像，不再
+    # 两轮重试；每次尝试记入 _DIAG，全部失败时返回诊断卡而非
+    # 静默空列表。首选域名 timeout(1.5, 4)，慢但能打开的
+    # 镜像不被 2.5 秒读超时误杀后转去逐个试死域名；后续域名 (1, 2.5)。
+    # 30 分钟类级缓存；坏域名拉黑 60 秒排最后，但记住的可用域名
+    # 永远排第一，一次慢响应不把它打入冷宫拖慢后续分类。
     def _fetch(self, url):
         C = type(self)
         if getattr(self, "session", None) is None:
-            try:
-                import requests
-                with C._L:
-                    if C._SE is None:
-                        C._SE = requests.Session()
-                self.session = C._SE
-            except Exception:
+            self.session = self._get_session()
+            if self.session is None:
                 return ""
         parsed = urllib.parse.urlparse(str(url or ""))
         path = parsed.path or "/"
@@ -210,68 +223,109 @@ class Spider(Spider):
         if hit and time.time() - hit[0] < 1800:
             return hit[1]
         hs = list(getattr(self, "hosts", None) or self._DEFAULT_HOSTS)
-        if C._G in hs:
-            hs.remove(C._G)
-            hs.insert(0, C._G)
         now = time.time()
-        hs.sort(key=lambda h: 1 if C._B.get(h, 0) > now else 0)
+        good = C._G if C._G in hs else ""
+        rest = [h for h in hs if h != good]
+        rest.sort(key=lambda h: 1 if C._B.get(h, 0) > now else 0)
+        hs = ([good] if good else []) + rest
         dl = time.time() + 6
-        # 两轮尝试：镜像偶发抖动时同域名重试，仍受 6 秒总时限约束
-        for _pass in range(2):
-            for host in hs:
-                rem = dl - time.time()
-                if rem < 1:
-                    return hit[1] if hit else ""
-                try:
+        diag = []
+        self._diag_path = path
+        for idx, host in enumerate(hs):
+            rem = dl - time.time()
+            if rem < 0.6:
+                diag.append("%s 未试（总时限 6 秒已到）" % host)
+                continue
+            t0 = time.time()
+            try:
+                if idx == 0:
+                    _to = (min(1.5, max(0.2, rem - 0.5)),
+                           max(0.5, min(4, rem - 0.5)))
+                else:
                     _to = (min(1, max(0.2, rem - 0.5)),
                            max(0.5, min(2.5, rem - 0.5)))
-                    if host.endswith("xvideos.surf"):
-                        # 编码代理通道：POST 同路径取 base64 HTML，绕关键词过滤
-                        r = self.session.post(
-                            host + path, json={"action": "fetch_html"},
-                            headers=dict(self.headers, Referer=host + "/"),
-                            timeout=_to, verify=False, stream=True)
-                    else:
-                        r = self.session.get(
-                            host + path,
-                            headers=dict(self.headers, Referer=host + "/"),
-                            timeout=_to, verify=False, stream=True)
-                    ch = []
-                    sz = 0
-                    for c in r.iter_content(65536):
-                        if c:
-                            ch.append(c)
-                            sz += len(c)
-                        if time.time() > dl or sz > 2500000:
-                            break
-                    status = r.status_code
-                    r.close()
-                    tx = b"".join(ch).decode("utf-8", "ignore")
-                    if host.endswith("xvideos.surf"):
-                        tx = base64.b64decode(
-                            json.loads(tx).get("encodedHtml", "")
-                        ).decode("utf-8", "ignore")
-                    low = tx[:4000].lower()
-                    if not (status == 200 and len(tx) > 500
-                            and "just a moment" not in low
-                            and "cf-challenge" not in low
-                            and "attention required" not in low
-                            and "verify you are human" not in low
-                            and ("thumb-block" in tx or "setVideo" in tx)):
-                        raise ValueError("unexpected page from " + host)
-                    with C._L:
-                        C._G = host
-                        C._B.pop(host, None)
+                if host.endswith("xvideos.surf"):
+                    # 编码代理通道：POST 同路径取 base64 HTML，绕关键词过滤
+                    r = self.session.post(
+                        host + path, json={"action": "fetch_html"},
+                        headers=dict(self.headers, Referer=host + "/"),
+                        timeout=_to, verify=False, stream=True)
+                else:
+                    r = self.session.get(
+                        host + path,
+                        headers=dict(self.headers, Referer=host + "/"),
+                        timeout=_to, verify=False, stream=True)
+                ch = []
+                sz = 0
+                for c in r.iter_content(65536):
+                    if c:
+                        ch.append(c)
+                        sz += len(c)
+                    if time.time() > dl or sz > 2500000:
+                        break
+                status = r.status_code
+                r.close()
+                tx = b"".join(ch).decode("utf-8", "ignore")
+                if host.endswith("xvideos.surf"):
+                    tx = base64.b64decode(
+                        json.loads(tx).get("encodedHtml", "")
+                    ).decode("utf-8", "ignore")
+                low = tx[:4000].lower()
+                if not (status == 200 and len(tx) > 500
+                        and "just a moment" not in low
+                        and "cf-challenge" not in low
+                        and "attention required" not in low
+                        and "verify you are human" not in low
+                        and ("thumb-block" in tx or "setVideo" in tx)):
+                    raise ValueError(
+                        "HTTP %s，页面 %d 字节，无列表/播放标记%s"
+                        % (status, len(tx),
+                           "（疑似验证页）" if "just a moment" in low
+                           or "cf-challenge" in low else ""))
+                diag.append("%s 成功（%.1f 秒）" % (host, time.time() - t0))
+                with C._L:
+                    C._G = host
+                    C._B.pop(host, None)
+                    # 残页（列表标记过少）不入缓存，避免 1 条的坏页
+                    # 被 30 分钟缓存粘住；详情页靠 setVideo 不受影响
+                    if tx.count("thumb-block") >= 5 or "setVideo" in tx:
                         C._C[path] = (time.time(), tx)
-                    self.host = host
-                    self.headers["Referer"] = host + "/"
-                    return tx
-                except Exception:
-                    with C._L:
-                        C._B[host] = time.time() + 60
-                        if C._G == host:
-                            C._G = ""
+                    C._DIAG = diag
+                self.host = host
+                self.headers["Referer"] = host + "/"
+                return tx
+            except Exception as e:
+                diag.append("%s 失败（%.1f 秒）：%s %s"
+                            % (host, time.time() - t0, type(e).__name__,
+                               str(e)[:120]))
+                with C._L:
+                    # 不清 _G：记住的可用域名下次仍排第一，避免一次
+                    # 抖动后逐个试死域名；拉黑只影响其余域名排序
+                    C._B[host] = time.time() + 60
+        with C._L:
+            C._DIAG = diag
         return hit[1] if hit else ""
+
+    def _diag_text(self):
+        C = type(self)
+        lines = ["路径：%s" % getattr(self, "_diag_path", ""),
+                 "记住的可用域名：%s" % (C._G or "无"),
+                 "镜像轮换记录："]
+        lines += ["· " + d for d in (C._DIAG or ["（无记录）"])]
+        return "\n".join(lines)
+
+    def _diag_card(self, what="加载"):
+        # 全部镜像失败时返回诊断卡，不静默空列表；点开看轮换记录
+        C = type(self)
+        if C._DIAG and "成功" in C._DIAG[-1]:
+            C._DIAG = C._DIAG + ["页面已取回但解析 0 条（残页或结构变化），未入缓存，重进可重试"]
+        first = (C._DIAG or [""])[0]
+        return {
+            "vod_id": "__diag__",
+            "vod_name": "⚠ %s失败：全部镜像不可用（点开看诊断）" % what,
+            "vod_pic": "",
+            "vod_remarks": first[:60],
+        }
 
     def _abs(self, url):
         if not url:
@@ -280,6 +334,27 @@ class Spider(Spider):
         if url.startswith("//"):
             return "https:" + url
         return urllib.parse.urljoin(self.host + "/", url)
+
+    def _proxy_pic(self, pic):
+        # 封面直链 thumb-cdn77.xvideos-cdn.com 在用户网络下不显示
+        # （镜像站封面域名试过均 404/无解析，无可用镜像封面域名），
+        # 改走 localProxy：由源带 Referer/UA 用 requests 取图，
+        # 与 51吃瓜封面同路（用户实测 51 有封面）。代理不可用时
+        # 回退直链，不比原来更差。
+        if not (pic or "").startswith("http"):
+            return pic or ""
+        try:
+            return self.proxyUrl({'type': 'img', 'url': pic})
+        except Exception:
+            pass
+        try:
+            proxy = self.getProxyUrl()
+        except Exception:
+            proxy = ""
+        if proxy:
+            sep = "&" if "?" in proxy else "?"
+            return proxy + sep + "type=img&url=" + urllib.parse.quote(pic, safe="")
+        return pic
 
     # ---------- 列表解析 ----------
     def _parse_list(self, page_html):
@@ -323,7 +398,7 @@ class Spider(Spider):
             videos.append({
                 "vod_id": vod_id,
                 "vod_name": title,
-                "vod_pic": pic,
+                "vod_pic": self._proxy_pic(pic),
                 "vod_remarks": remarks,
             })
         return [v for v in videos if not _AD_RE.search(v.get('vod_name',''))]
@@ -333,6 +408,10 @@ class Spider(Spider):
             videos = self._parse_list(self._fetch(url))
         except Exception:
             videos = []
+        if not videos:
+            # 全部镜像失败/解析为空：诊断卡代替静默空列表
+            return {"list": [self._diag_card()], "page": pg,
+                    "pagecount": pg, "limit": 1, "total": 1}
         # 站点不给总页数：满页视为还有下一页，不伪造 99/999/9999
         pagecount = pg + 1 if len(videos) >= 20 else pg
         return {
@@ -363,9 +442,10 @@ class Spider(Spider):
         return {'class': [{'type_name': n, 'type_id': t} for n, t in self.categories], 'filters': {}, 'list': []}
     def homeVideoContent(self):
         try:
-            return {"list": self._parse_list(self._fetch(self.host + "/"))}
+            videos = self._parse_list(self._fetch(self.host + "/"))
         except Exception:
-            return {"list": []}
+            videos = []
+        return {"list": videos or [self._diag_card("首页")]}
 
     def categoryContent(self, tid, pg, filter, extend):
         args = (tid, pg, filter, extend)
@@ -406,11 +486,31 @@ class Spider(Spider):
         # 镜像站详情长路径 /video.<id>/<数字>/<数字>/<slug> 返回 404，
         # 规范化为 /video.<id>/<slug>（原站同样可达）
         vod_id = re.sub(r"^(video\.[^/]+)/\d+/\d+/", r"\1/", vod_id)
+        if vod_id == "__diag__":
+            return {"list": [{
+                "vod_id": "__diag__",
+                "vod_name": "⚠ 诊断信息",
+                "vod_pic": "",
+                "vod_remarks": "全部镜像轮换记录",
+                "vod_content": self._diag_text(),
+                "vod_play_from": "",
+                "vod_play_url": "",
+            }]}
         url = vod_id if vod_id.startswith("http") else "%s/%s" % (self.host, vod_id)
         try:
             page = self._fetch(url)
         except Exception:
             page = ""
+        if not page:
+            return {"list": [{
+                "vod_id": vod_id,
+                "vod_name": "⚠ 详情加载失败：全部镜像不可用",
+                "vod_pic": "",
+                "vod_remarks": "点开看诊断",
+                "vod_content": self._diag_text(),
+                "vod_play_from": "",
+                "vod_play_url": "",
+            }]}
 
         def pick(patterns):
             for pat in patterns:
@@ -454,7 +554,7 @@ class Spider(Spider):
         vod = {
             "vod_id": vod_id,
             "vod_name": title,
-            "vod_pic": pic,
+            "vod_pic": self._proxy_pic(pic),
             "vod_remarks": duration,
             "vod_tag": ",".join(tags[:12]),
             "vod_content": title,
@@ -463,38 +563,15 @@ class Spider(Spider):
         }
         return {"list": [vod]}
 
-    def _probe_media(self, url):
-        # 真直链门禁：m3u8 必须返回 #EXTM3U，mp4 必须像视频响应
-        if not re.search(r"\.(m3u8|mp4)(\?|$)", str(url), re.I):
-            return ""
-        try:
-            if getattr(self, "session", None) is None:
-                self.init("")
-            r = self.session.get(
-                url, headers=dict(self.headers, Range="bytes=0-4095"),
-                timeout=(1, 1.5), verify=False, stream=True)
-            data = next(r.iter_content(4096), b"")
-            ctype = r.headers.get("Content-Type", "").lower()
-            final = r.url
-            r.close()
-            if r.status_code >= 400:
-                return ""
-            if ".m3u8" in final.lower():
-                return final if b"#EXTM3U" in data else ""
-            return final if ("video/" in ctype or b"ftyp" in data[4:12]) else ""
-        except Exception:
-            return ""
-
     def playerContent(self, flag, id, vipFlags):
         args = (flag, id, vipFlags)
-        # detail 里已经给出 setVideoHLS/UrlHigh 真直链；先探活确认，
-        # 探活失败（CDN 区域差异等）仍返回该直链，不退回播放页
+        # detail 里已经给出 setVideoHLS/UrlHigh 真直链，直接返回，
+        # 不再探活（探活实测多花 0.7~2.5 秒，是点播慢的主因之一）
         play_id = str(args[1]) if len(args) > 1 else ""
-        probed = self._probe_media(play_id)
         return {
             "parse": 0,
             "jx": 0,
-            "url": probed or play_id,
+            "url": play_id,
             "header": json.dumps(self.headers),
         }
 
@@ -510,7 +587,59 @@ class Spider(Spider):
 
 
     def localProxy(self, param):
-        return [404, "text/plain", "", {}]
+        # 封面代理：带 Referer/UA 取 thumb-cdn 图，类级缓存 1 小时
+        # （上限 200 张，超限淘汰最旧），回列表/翻页不重复下载
+        try:
+            if (param or {}).get("type") != "img":
+                return [404, "text/plain", "", {}]
+            url = (param or {}).get("url", "")
+            if not url.startswith("http"):
+                return [404, "text/plain", "", {}]
+            C = type(self)
+            with C._L:
+                hit = C._IC.get(url)
+            if hit and time.time() - hit[0] < 3600:
+                return [200, hit[1], hit[2], {}]
+            session = self._get_session()
+            if session is None:
+                return [404, "text/plain", "", {}]
+            headers = {
+                "User-Agent": self.headers.get("User-Agent", ""),
+                "Referer": (C._G or self.host) + "/",
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            }
+            rsp = session.get(url, headers=headers, timeout=(3, 8),
+                              verify=False, stream=True)
+            chunks, size = [], 0
+            for chunk in rsp.iter_content(65536):
+                if chunk:
+                    chunks.append(chunk)
+                    size += len(chunk)
+                if size > 5000000:
+                    break
+            status = rsp.status_code
+            rsp.close()
+            content = b"".join(chunks)
+            if status != 200 or not content:
+                return [404, "text/plain", "", {}]
+            if content[:3] == b"\xff\xd8\xff":
+                ctype = "image/jpeg"
+            elif content[:8] == b"\x89PNG\r\n\x1a\n":
+                ctype = "image/png"
+            elif content[:4] == b"GIF8":
+                ctype = "image/gif"
+            elif content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+                ctype = "image/webp"
+            else:
+                return [404, "text/plain", "", {}]
+            with C._L:
+                C._IC[url] = (time.time(), ctype, content)
+                while len(C._IC) > 200:
+                    C._IC.pop(next(iter(C._IC)))
+            return [200, ctype, content, {}]
+        except Exception:
+            return [404, "text/plain", "", {}]
 
     def isVideoFormat(self, url):
         return bool(re.search(r"\.(m3u8|mp4)(\?|$)", str(url), re.I))
