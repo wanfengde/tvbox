@@ -891,6 +891,32 @@ class Spider(Spider):
         return p.scheme in ('http', 'https') and bool(
             re.search(r'\.(?:m3u8|mp4)(?:$|[?#])', p.path, re.I))
 
+    def _probe_media(self, url, referer):
+        # 真直链门禁：m3u8 必须返回 #EXTM3U 才 parse:0
+        if not self._is_media(url):
+            return ''
+        session = self._get_session()
+        if session is None:
+            return ''
+        try:
+            rsp = session.get(
+                url, headers={'User-Agent': self.headers['User-Agent'],
+                              'Referer': referer, 'Origin': self.host,
+                              'Accept': '*/*'},
+                timeout=(2, 2), verify=False, stream=True,
+                proxies=session.proxies or None)
+            data = next(rsp.iter_content(4096), b'')
+            final = rsp.url
+            rsp.close()
+            if rsp.ok and b'#EXTM3U' in data:
+                return final
+            if rsp.ok and 'video/' in rsp.headers.get(
+                    'Content-Type', '').lower():
+                return final
+        except Exception:
+            pass
+        return ''
+
     def playerContent(self, flag, id, vipFlags):
         # flag/vipFlags 本源不使用（单线路 XXOO，无 VIP 线路之分）。
         # 去探测：详情 data-url 为明文 m3u8，直接 parse:0 交播放器，
@@ -943,8 +969,9 @@ class Spider(Spider):
             'User-Agent': self.headers['User-Agent'],
             'Referer': referer,
             'Origin': self.host})
-        if url and self._is_media(url):
-            return {'parse': 0, 'playUrl': '', 'url': url,
+        verified = self._probe_media(url, referer) if url else ''
+        if verified:
+            return {'parse': 0, 'playUrl': '', 'url': verified,
                     'header': header}
         return {'parse': 1, 'playUrl': '', 'url': url, 'header': header}
 
