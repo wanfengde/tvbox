@@ -22,9 +22,9 @@
   auth_key 在 URL 里）+ data.cdn 鉴权头；playerContent 实拉验证
   #EXTM3U 后才 parse:0，验证不过回退 parse:1 嗅探。
 - 封面为 AES-128-CBC 加密二进制（binary/octet-stream、无图片魔数），
-  前端 lazyload.js 解密：key/iv 为 16 字节 ASCII；优先取
-  new2.hfdqcn.cn 同路径 .webp 版（更小）解密，失败回退原图解密，
-  经 localProxy 返回真实 JPEG/WebP。
+  前端 lazyload.js 解密：key/iv 为 16 字节 ASCII；原图 JPEG 解密
+  优先（部分壳不渲染 WebP，曾致封面不显示），WebP 版仅兜底，
+  经 localProxy 返回真实 JPEG；壳内无 Crypto 时纯 Python AES 兜底。
 - 请求层：总时限 6 秒、单请求 timeout(1, 2.5)、stream 读取、
   30 分钟类级缓存、坏域名拉黑 60 秒、类级记住可用/跳转真实域名、
   ext 域名排第一、真浏览器请求头、广告标题过滤、真实分页解析。
@@ -427,39 +427,102 @@ class Spider(Spider):
 
     def _proxy_pic(self, pic):
         pic = self._fix_url(pic)
-        if not pic.startswith("http"):
-            return pic
+        if not (pic or '').startswith('http'):
+            return pic or ''
+        # 优先壳的 proxyUrl（自动带 siteKey），其次 getProxyUrl 拼接；
+        # getProxyUrl 可能不带 '?'，不能盲目拼 '&'
+        try:
+            return self.proxyUrl({'type': 'img', 'url': pic})
+        except Exception:
+            pass
         try:
             proxy = self.getProxyUrl()
         except Exception:
-            proxy = ""
+            proxy = ''
         if proxy:
-            return proxy + "&type=img&url=" + urllib.parse.quote(pic,
-                                                                 safe="")
+            sep = '&' if '?' in proxy else '?'
+            return proxy + sep + 'type=img&url=' + urllib.parse.quote(pic, safe='')
         return pic
+
+    @staticmethod
+    def _aes_cbc_decrypt_pure(data, key, iv):
+        def mul(a,b):
+            r=0
+            while b:
+                if b&1:r^=a
+                a=((a<<1)^(0x1B if a&0x80 else 0))&0xFF;b>>=1
+            return r
+        def pw(a,e):
+            r=1
+            while e:
+                if e&1:r=mul(r,a)
+                a=mul(a,a);e>>=1
+            return r
+        sbox=[]
+        for i in range(256):
+            inv=0 if i==0 else pw(i,254);s=inv
+            for sh in (1,2,3,4):s^=((inv<<sh)|(inv>>(8-sh)))&0xFF
+            sbox.append((s^0x63)&0xFF)
+        inv_sbox=[0]*256
+        for i,v in enumerate(sbox):inv_sbox[v]=i
+        Td=[[],[],[],[]]
+        for x in range(256):
+            v=inv_sbox[x]
+            a,b,c,d=mul(v,14),mul(v,9),mul(v,13),mul(v,11)
+            Td[0].append(a<<24|b<<16|c<<8|d)
+            Td[1].append(d<<24|a<<16|b<<8|c)
+            Td[2].append(c<<24|d<<16|a<<8|b)
+            Td[3].append(b<<24|c<<16|d<<8|a)
+        w=list(key);rcon=1
+        for i in range(4,44):
+            t=w[(i-1)*4:i*4]
+            if i%4==0:
+                t=[sbox[t[1]]^rcon,sbox[t[2]],sbox[t[3]],sbox[t[0]]];rcon=mul(rcon,2)
+            for j in range(4):w.append(w[(i-4)*4+j]^t[j])
+        W=[int.from_bytes(bytes(w[i*4:i*4+4]),'big') for i in range(44)]
+        def im(x):
+            a,b,c,d=x>>24&255,x>>16&255,x>>8&255,x&255
+            return (mul(a,14)^mul(b,11)^mul(c,13)^mul(d,9))<<24|(mul(a,9)^mul(b,14)^mul(c,11)^mul(d,13))<<16|(mul(a,13)^mul(b,9)^mul(c,14)^mul(d,11))<<8|(mul(a,11)^mul(b,13)^mul(c,9)^mul(d,14))
+        rk=[W[40:]]+[[im(x) for x in W[r*4:r*4+4]] for r in range(9,0,-1)]+[W[:4]]
+        out=bytearray();prev=int.from_bytes(iv,'big')
+        T0,T1,T2,T3=Td
+        for off in range(0,len(data)-15,16):
+            blk=data[off:off+16]
+            s=[int.from_bytes(blk[j*4:j*4+4],'big')^rk[0][j] for j in range(4)]
+            for rnd in range(1,10):
+                k=rk[rnd]
+                s=[T0[s[j]>>24&255]^T1[s[(j-1)%4]>>16&255]^T2[s[(j-2)%4]>>8&255]^T3[s[(j-3)%4]&255]^k[j] for j in range(4)]
+            k=rk[10];pl=bytearray()
+            for j in range(4):
+                word=bytes((inv_sbox[s[j]>>24&255],inv_sbox[s[(j-1)%4]>>16&255],inv_sbox[s[(j-2)%4]>>8&255],inv_sbox[s[(j-3)%4]&255]))
+                pl+=(int.from_bytes(word,'big')^k[j]).to_bytes(4,'big')
+            cur=int.from_bytes(blk,'big')
+            out+=(int.from_bytes(pl,'big')^prev).to_bytes(16,'big');prev=cur
+        return bytes(out)
 
     def _decrypt_img(self, data):
         try:
             try:
                 from Crypto.Cipher import AES
-                dec = AES.new(self.IMG_KEY, AES.MODE_CBC,
-                              self.IMG_IV).decrypt(data)
+                dec = AES.new(self.IMG_KEY, AES.MODE_CBC, self.IMG_IV).decrypt(data)
             except ImportError:
-                from cryptography.hazmat.primitives.ciphers import (
-                    Cipher, algorithms, modes)
-                d = Cipher(algorithms.AES(self.IMG_KEY),
-                           modes.CBC(self.IMG_IV)).decryptor()
-                dec = d.update(data) + d.finalize()
+                try:
+                    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+                    d = Cipher(algorithms.AES(self.IMG_KEY), modes.CBC(self.IMG_IV)).decryptor()
+                    dec = d.update(data) + d.finalize()
+                except ImportError:
+                    # 壳内无 Crypto/cryptography 时纯 Python 兜底，
+                    # 否则加密封面在壳端全部不显示
+                    dec = self._aes_cbc_decrypt_pure(data, self.IMG_KEY, self.IMG_IV)
+            if dec[:3] == b'\xff\xd8\xff':
+                end = dec.rfind(b'\xff\xd9')
+                return dec[:end + 2] if end != -1 else dec
+            if dec[:8] == b'\x89PNG\r\n\x1a\n' or dec[:4] == b'GIF8' or (dec[:4] == b'RIFF' and dec[8:12] == b'WEBP'):
+                pad = dec[-1]
+                return dec[:-pad] if 0 < pad <= 16 else dec
+            return None
         except Exception:
             return None
-        if dec[:3] == b"\xff\xd8\xff":
-            end = dec.rfind(b"\xff\xd9")
-            return dec[:end + 2] if end != -1 else dec
-        if (dec[:8] == b"\x89PNG\r\n\x1a\n" or dec[:4] == b"GIF8"
-                or (dec[:4] == b"RIFF" and dec[8:12] == b"WEBP")):
-            pad = dec[-1]
-            return dec[:-pad] if 0 < pad <= 16 else dec
-        return None
 
     @staticmethod
     def _img_type(content):
@@ -504,12 +567,14 @@ class Spider(Spider):
                 return [404, "text/plain", "", {}]
             # 优先 webp 版（同路径 .webp、无签名、体积约 1/3），
             # 解密/魔数不过再回退原图；明文图直接返回。
-            candidates = []
+            # 原图 JPEG 优先：部分壳图片加载器不渲染 WebP，
+            # 91视频封面不显示即因此（91porn 同图 JPEG 正常）；
+            # WebP 版仅作原图失败时的兜底
+            candidates = [url]
             p = urllib.parse.urlparse(url)
             if (p.netloc in self._WEBP_HOSTS
                     and re.search(r"\.(?:jpe?g|png|bmp)$", p.path, re.I)):
                 candidates.append(self._WEBP_BASE + p.path + ".webp")
-            candidates.append(url)
             for cand in candidates:
                 try:
                     content = self._fetch_img(cand)
