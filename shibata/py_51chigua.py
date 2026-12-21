@@ -19,7 +19,7 @@ class Spider(Spider):
         return '51吃瓜'
 
     def init(self, extend=''):
-        self.hosts = ['https://chigua.com', 'https://51cg1.com', 'https://51cgf39.com', 'https://cgicg25.com']
+        self.hosts = ['https://51cgf39.com', 'https://cgicg25.com', 'https://chigua.com', 'https://51cg1.com']
         self._page_cache = {}
         self.host = self.hosts[0]
         try:
