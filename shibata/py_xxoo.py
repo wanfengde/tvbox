@@ -21,16 +21,24 @@
 #   ?w=/thumb/cdn-cgi 等均无效），纯 Python 解密手机单张最长约 7 秒，
 #   12 张并发被 GIL 串行化超壳图片超时致无封面。修复：解密表缓存 +
 #   优化循环 + 原生 AES 优先（Crypto/Cryptodome/cryptography/
-#   javax.crypto）、解密图类级缓存（32MB LRU）、列表返回后后台
-#   预取封面入缓存（与壳请求同 URL 去重）、大图 PIL 缩至 540 宽、
+#   javax.crypto）、解密图类级缓存（32MB LRU）、大图 PIL 缩至 540 宽、
 #   图片超时 (2,6) 流式限 3MB、页面改 gzip（原 identity 慢约 3 倍）、
-#   分类预取下一页、播放去探测直出 parse:0、详情缓存播放地址。
+#   详情缓存播放地址。
 # 多镜像轮换：ext 域名 > 已验证可用 > 默认双域名 > 页面发现的
 #   xxoo* 镜像；坏域名拉黑 60 秒降序后试。全镜像失败不静默空列表，
 #   返回诊断条目（vod_id=__diag__），点详情看各镜像错误与耗时。
-# 请求层照 adult fetch 模式：总时限 6 秒、单请求 timeout(1, 2.5)、
-# stream 读取限 1.5MB、30 分钟缓存、坏域名类级拉黑 60 秒降序后试、
-# 类级记住可用域名优先；ext 域名排第一。
+# 请求层照 adult fetch 模式：顺序请求（无后台预取线程）、总时限 8 秒、
+# 单请求 timeout(1, 2.5)、stream 读取限 1.5MB、30 分钟缓存、网络失败
+# 的坏域名类级拉黑 60 秒降序后试、类级记住可用域名优先；ext 域名
+# 排第一。2026-12-21 二次修复（用户实测只能开第一个分类且慢）：
+# 原后台预取下一页与前台共用会话抢带宽，预取一失败就把唯一支持
+# /show/ 的镜像拉黑并清掉可用域名，后续分类被迫先串行试不支持
+# /show/ 的旧站（404 大页）才轮到镜像，6 秒时限内常轮不到。
+# 现去掉全部预取线程；排序按路径分族（MacCMS 路径先镜像族、旧
+# /cn/ 路径先旧站族）；404/无效页只说明该域名不支持此路径，不拉黑、
+# 不清可用域名，只有超时/连接/DNS/SSL 等网络失败才拉黑；非 200
+# 不读响应体直接换下一个域名。首页推荐截 50 条（原 /xxoo 页解析出
+# 150 条，壳要连下 150 张封面，拖慢切分类）。
 # ext 示例："https://xxoo360.com"，或 {"host": "https://镜像"} /
 # {"hosts": ["https://镜像1", "https://镜像2"], "cookie": ""}
 # 成人站点，仅供成年用户在当地法律允许的范围内使用。
@@ -73,13 +81,11 @@ class Spider(Spider):
     _img_key_iv = None       # (key_bytes, iv_bytes)，页面 data-key/data-iv
     _img_cache = {}          # url -> (时间戳, bytes, ctype)，解密后缓存
     _img_cache_bytes = 0
-    _img_inflight = {}       # url -> threading.Event，同图只下一次
     _aes_tables = {}         # key -> (Td, rk, F)，解密表只建一次
     _play_cache = {}         # vid -> m3u8，详情解析时顺带缓存
     _extra_hosts = []        # 页面发现的 xxoo* 镜像域名
     _last_diag = ''          # 最近一次全镜像失败诊断文本
-    _pool = None             # 后台预取线程池（封面/下一页）
-    _lock = threading.Lock()
+    _lock = threading.Lock()  # 只护类级状态，无后台线程
     _default_hosts = ['https://hexi-bqal-xleq.xxxooav-108.com',
                       'https://xxoo360.com', 'https://www.xxoo360.com']
     # 实测兜底 key/iv（hex）；页面里能解析到新的以页面为准
@@ -142,6 +148,8 @@ class Spider(Spider):
             if host and host not in ordered:
                 ordered.append(host)
         self.hosts = ordered or list(self._default_hosts)
+        self._ext_hosts = [h for h in
+                           (self._norm_host(v) for v in ext_hosts) if h]
         self.host = self.hosts[0]
         self.headers = {
             'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Pixel 7) '
@@ -197,10 +205,15 @@ class Spider(Spider):
         return session
 
     def _fetch(self, path):
-        # adult fetch 模式：总时限 6 秒、timeout(1, 2.5)、stream 限
-        # 1.5MB、30 分钟缓存、坏域名 60 秒拉黑（降序后试）、类级记住
-        # 可用域名优先（ext 在 init 已排第一，此处不覆盖 ext 顺序时
-        # 仍允许已验证可用域名提前，避免 ext 域名已死时反复超时）。
+        # adult fetch 模式（顺序、无后台线程）：总时限 8 秒、
+        # timeout(1, 2.5)、stream 限 1.5MB、30 分钟缓存、网络失败
+        # 坏域名 60 秒拉黑降序后试、类级记住可用域名优先、ext 排前。
+        # 排序按路径分族：镜像族（ext/xxxooav/页面发现）只认 MacCMS
+        # 路径（/show/ /voddetail/ /v/ /s/ /xxoo），旧站族
+        # （xxoo360）只认 /cn/ 与 /?q=；不兼容的族永远垫底，避免
+        # 镜像被拉黑后分类先串行耗在旧站 404 上轮不到镜像。
+        # 404/无效页是路径不兼容，不是域名坏：不拉黑、不清可用
+        # 域名（旧版搜索兜底 /?q= 打到镜像就会误拉黑镜像）。
         if path.startswith('http'):
             p = urlparse(path)
             path = p.path + (('?' + p.query) if p.query else '')
@@ -213,19 +226,36 @@ class Spider(Spider):
         session = self._get_session()
         if session is None:
             return hit[1] if hit else ''
-        hosts = list(self.hosts)
+        maccms = path.startswith(('/show/', '/voddetail/', '/v/',
+                                  '/s/', '/xxoo'))
         with Spider._lock:
             good = Spider._good_host
             bad = dict(Spider._bad_hosts)
-            for extra in Spider._extra_hosts:
-                if extra not in hosts:
-                    hosts.append(extra)
-        if good in hosts:
-            hosts.remove(good)
+            extra = list(Spider._extra_hosts)
+        hosts = list(self.hosts)
+        for host in extra:
+            if host not in hosts:
+                hosts.append(host)
+        if good and good not in hosts:
             hosts.insert(0, good)
+        ext_hosts = getattr(self, '_ext_hosts', [])
         now = time.time()
-        hosts.sort(key=lambda h: 1 if bad.get(h, 0) > now else 0)
-        deadline = time.time() + 6
+
+        def sort_key(item):
+            idx, host = item
+            old_family = 'xxoo360.com' in host
+            incompatible = 1 if old_family == maccms else 0
+            blacklisted = 1 if bad.get(host, 0) > now else 0
+            if host == good:
+                prio = 0
+            elif host in ext_hosts:
+                prio = 1 + ext_hosts.index(host)
+            else:
+                prio = 10 + idx
+            return (incompatible, blacklisted, prio)
+
+        hosts = [h for _, h in sorted(enumerate(hosts), key=sort_key)]
+        deadline = time.time() + 8
         errors = []
         for host in hosts:
             rem = deadline - time.time()
@@ -239,6 +269,11 @@ class Spider(Spider):
                     timeout=(1, max(0.8, min(2.5, rem - 0.5))),
                     verify=False, stream=True,
                     proxies=session.proxies or None)
+                status = rsp.status_code
+                if status != 200:
+                    # 不读响应体：旧站 404 页有 84KB，读完纯浪费时限
+                    rsp.close()
+                    raise ValueError('HTTP %d' % status)
                 chunks, size = [], 0
                 try:
                     for chunk in rsp.iter_content(65536):
@@ -251,9 +286,7 @@ class Spider(Spider):
                     rsp.close()
                 text = b''.join(chunks).decode('utf-8', 'ignore')
                 low = text[:4000].lower()
-                if rsp.status_code != 200:
-                    raise ValueError('HTTP %d' % rsp.status_code)
-                if not (rsp.status_code == 200 and len(text) > 500
+                if not (len(text) > 500
                         and 'just a moment' not in low
                         and 'cf-challenge' not in low
                         and 'attention required' not in low
@@ -265,15 +298,23 @@ class Spider(Spider):
                     Spider._good_host = host
                     Spider._bad_hosts.pop(host, None)
                     Spider._shared_cache[path] = (time.time(), text)
+                    if len(Spider._shared_cache) > 240:
+                        for k in sorted(
+                                Spider._shared_cache,
+                                key=lambda k: Spider._shared_cache[k][0]
+                        )[:40]:
+                            Spider._shared_cache.pop(k, None)
                 self.host = host
                 self._remember_img_key(text)
                 self._discover_mirrors(text)
                 return text
             except Exception as exc:
                 raw = type(exc).__name__ + ' ' + str(exc)
+                incompatible = 'HTTP ' in raw or 'bad page' in raw
                 if 'HTTP ' in raw:
-                    reason = raw.split('HTTP ')[1][:3] + ' 状态码'
-                    reason = 'HTTP ' + reason
+                    reason = 'HTTP ' + raw.split('HTTP ')[1][:3] + ' 状态码'
+                elif 'bad page' in raw:
+                    reason = '无效页（不支持此路径）'
                 elif 'Timeout' in raw or 'timed out' in raw:
                     reason = '连接超时'
                 elif 'NameResolution' in raw or 'getaddrinfo' in raw:
@@ -286,10 +327,11 @@ class Spider(Spider):
                     reason = raw[:50]
                 errors.append('%s：%s（%.1f秒）' % (
                     host, reason, time.time() - started))
-                with Spider._lock:
-                    Spider._bad_hosts[host] = time.time() + 60
-                    if Spider._good_host == host:
-                        Spider._good_host = ''
+                if not incompatible:
+                    with Spider._lock:
+                        Spider._bad_hosts[host] = time.time() + 60
+                        if Spider._good_host == host:
+                            Spider._good_host = ''
         if errors and not hit:
             with Spider._lock:
                 Spider._last_diag = (
@@ -356,13 +398,27 @@ class Spider(Spider):
         key_hex, iv_hex = self._fallback_key_iv
         return bytes.fromhex(key_hex), bytes.fromhex(iv_hex)
 
+    def _fix_url(self, url):
+        url = html.unescape(str(url or '')).strip()
+        if url.startswith('//'):
+            return 'https:' + url
+        if url.startswith('/'):
+            return self.host + url
+        return url
+
     def _proxy_pic(self, pic):
-        if not (pic or '').startswith('http'):
+        # 与 51吃瓜同格式：先 _fix_url 补全相对/协议相对地址，
+        # 再 proxyUrl({'type': 'img', 'url': pic})（自动带 siteKey），
+        # 其次 getProxyUrl 拼接（可能不带 '?'，不能盲目拼 '&'）。
+        # 例外：镜像站封面是普通 jpg 直链，实测无 Referer 也 200、
+        # JPEG 魔数正常，直出比走 localProxy 少一跳 Python 下载，
+        # 50 张封面不挤占壳的代理线程；只有 eracdn 加密封面
+        # 必须走 proxy 解密。
+        pic = self._fix_url(pic)
+        if not pic.startswith('http'):
             return pic or ''
         if 'eracdn.com' not in pic:
-            return pic  # 镜像站封面直链 jpg，不走代理更快
-        # 优先壳的 proxyUrl（自动带 siteKey），其次 getProxyUrl 拼接；
-        # getProxyUrl 可能不带 '?'，不能盲目拼 '&'
+            return pic
         try:
             return self.proxyUrl({'type': 'img', 'url': pic})
         except Exception:
@@ -563,22 +619,13 @@ class Spider(Spider):
         return 'image/jpeg'
 
     def _fetch_img(self, url):
-        # 解密图缓存 + 同图去重：预取与壳请求撞同一 URL 只下/解一次，
-        # 后到者等结果；缓存 32MB LRU、2 小时过期
+        # 解密图缓存 32MB LRU、2 小时过期；不做同图等待去重
+        # （旧版后到请求最长等 12 秒，超壳图片超时反而不出图），
+        # 并发同图各下各的，缓存命中后不再下载。
         with Spider._lock:
             hit = Spider._img_cache.get(url)
-            if hit and time.time() - hit[0] < 7200:
-                return hit[1], hit[2]
-            event = Spider._img_inflight.get(url)
-            owner = event is None
-            if owner:
-                event = threading.Event()
-                Spider._img_inflight[url] = event
-        if not owner:
-            event.wait(12)
-            with Spider._lock:
-                hit = Spider._img_cache.get(url)
-            return (hit[1], hit[2]) if hit else (b'', '')
+        if hit and time.time() - hit[0] < 7200:
+            return hit[1], hit[2]
         try:
             session = self._get_session()
             if session is None:
@@ -621,36 +668,6 @@ class Spider(Spider):
             return content, ctype
         except Exception:
             return b'', ''
-        finally:
-            with Spider._lock:
-                Spider._img_inflight.pop(url, None)
-            event.set()
-
-    def _prefetch(self, page, next_path=''):
-        # 列表返回后后台预取封面入缓存（壳随后请求直接命中），
-        # 再预取下一页 HTML；6 线程封顶，不与前台抢满带宽
-        try:
-            pics = []
-            for card in (page or '').split('thumbnail group')[1:]:
-                m = re.search(r'data-src="([^"]+)"', card)
-                if m:
-                    pics.append(html.unescape(m.group(1)))
-            if not pics and not next_path:
-                return
-            with Spider._lock:
-                if Spider._pool is None:
-                    from concurrent.futures import ThreadPoolExecutor
-                    Spider._pool = ThreadPoolExecutor(
-                        max_workers=6, thread_name_prefix='xxoo-pre')
-                pool = Spider._pool
-                cached = set(Spider._img_cache)
-            for pic in pics[:12]:
-                if pic not in cached:
-                    pool.submit(self._fetch_img, pic)
-            if next_path:
-                pool.submit(self._fetch, next_path)
-        except Exception:
-            pass
 
     def _clean(self, text):
         return re.sub(r'\s+', ' ', html.unescape(str(text or ''))).strip()
@@ -750,8 +767,9 @@ class Spider(Spider):
         items = self._parse_list(page)
         if not items:
             return {'list': [self._diag_item()]}
-        self._prefetch(page, '/show/232/page/2/')
-        return {'list': items}
+        # /xxoo 页含多个板块共约 150 条，截 50 条与分类页一致，
+        # 免得壳连下 150 张封面拖慢切分类
+        return {'list': items[:50]}
 
     def categoryContent(self, tid, pg, filter, extend):
         # filter/extend 本源不使用（分类无筛选维度，排序走站点默认）
@@ -777,11 +795,6 @@ class Spider(Spider):
                 pagecount = max(pages)
         if items and pagecount < pg:
             pagecount = pg
-        self._prefetch(
-            page, ('/show/%s/page/%d/' % (tid, pg + 1)
-                   if str(tid).isdigit()
-                   else '/cn/%s?page=%d' % (tid, pg + 1))
-            if pg < pagecount else '')
         return {'list': items, 'page': pg, 'pagecount': pagecount,
                 'limit': len(items) or 12,
                 'total': pagecount * (len(items) or 12) if items else 0}
@@ -878,7 +891,6 @@ class Spider(Spider):
         if not items:
             return {'list': [self._diag_item()], 'page': pg,
                     'pagecount': pg, 'limit': 12, 'total': 0}
-        self._prefetch(page)
         # 搜索页只有下一页链接、无总页数：有 page=pg+1 才报还有下一页
         has_next = bool(items) and ('page=%d' % (pg + 1)) in (page or '')
         pagecount = pg + 1 if has_next else pg

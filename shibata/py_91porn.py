@@ -22,19 +22,19 @@
         data.streams.main（m3u8）+ data.cdn 鉴权头 x-cdn-auth / x-cdn-app；
         playerContent 不再探测 m3u8（探测实测要多花约 2 秒），接口给的
         直链直接 parse:0，CDN 鉴权头类级保存（壳重建实例也不丢）
-- 请求层照 adult fetch 模式：总时限 6 秒、单请求 timeout(1, 2.5) 按剩余
-  收缩、stream 限流读取、30 分钟类级缓存、共享 Session（优先壳注入的
-  session 并带 proxies，与 51吃瓜一致）、全套 Chrome 头、广告标题过滤
-- 多镜像轮换：用户点击的页面前 3 个未拉黑镜像并行竞速，先返回有效页
-  的胜出并记为可用域名；失败域名按连续失败次数退避拉黑（60/180/600
-  秒）自动轮换到下一个；全挂时自动发现新镜像。后台预取只试可用域名
-  一个，不抢用户点击与封面的带宽
-- 分类预取：首页/分类返回后后台预取其余分类第 1 页与下一页（延迟
-  2 秒让封面先走、3 并发），同页请求单飞合并，点击时多为缓存命中
-- 封面：localProxy 超时 (3, 8) 与 51吃瓜一致（旧版 (1, 2.5) 在国内
-  连不上图床就全灭）；类级图片缓存（按图床路径、30 分钟）+ 单飞；
-  列表返回后后台预热前 12 张封面；pic 的 auth_key 等参数完整传递，
-  壳把参数拆成同级字段时在 localProxy 内拼回
+- 请求层照 adult fetch 顺序模式（与 51吃瓜/每日大赛同款）：总时限
+  8 秒、单请求 timeout(1, 2.5) 按剩余收缩、stream 限流读取、30 分钟
+  类级缓存、共享 Session（优先壳注入的 session 并带 proxies）、
+  全套 Chrome 头、广告标题过滤。无预取、无竞速、无封面预热线程：
+  旧版首页预取 13 个分类+竞速 3 镜像+预热 12 张封面在手机上互相
+  抢带宽/连接池，超时失败又把可用镜像退避拉黑，导致只有已缓存的
+  第一个分类能开、其余分类慢或打不开（2026-12-21 用户实测）
+- 多镜像顺序轮换：记住的可用域名排第一逐个顺序尝试，成功记为
+  可用域名；失败域名拉黑 60 秒自动轮换到下一个；全挂时自动从
+  发布页发现新镜像（每小时最多一次，总时限内完成）
+- 封面：proxy 格式与 51吃瓜完全对齐——_proxy_pic 优先壳 proxyUrl
+  {'type':'img','url':pic}，localProxy 直连图床超时 (3, 8)、解密后
+  返回 [200, ctype, bytes, {}]，失败 [404, 'text/plain', '', {}]
 - 诊断卡：镜像全挂时列表不静默空白，返回一张「连接失败，点开看
   诊断」卡片，详情里有各镜像尝试结果/耗时/拉黑状态
 
@@ -128,7 +128,7 @@ class Spider(Spider):
     # 类级状态：壳重建实例也不丢
     _cache = {}            # path -> (时间戳, 页面文本)，30 分钟
     _cache_ttl = 1800
-    _bad_hosts = {}        # 域名 -> 拉黑到期时间戳（退避 60/180/600 秒）
+    _bad_hosts = {}        # 域名 -> 拉黑到期时间戳（拉黑 60 秒）
     _host_fails = {}       # 域名 -> 连续失败次数（退避计数，成功清零）
     _good_host = ""        # 最近验证可用的域名，优先试
     _last_discover = 0
@@ -136,12 +136,7 @@ class Spider(Spider):
     _lock = threading.Lock()
     _play_headers = {}     # 最近一次播放的 CDN 鉴权头
     _play_headers_by_url = {}  # m3u8 url -> 鉴权头（壳重建实例也不丢）
-    _fetch_inflight = {}   # path -> Event，同页并发请求单飞合并
-    _img_cache = {}        # 图床路径 -> (时间戳, ctype, bytes)，30 分钟
-    _img_cache_bytes = 0
-    _img_inflight = {}     # 图床路径 -> Event，封面单飞合并
     _card_cache = {}       # vod_id -> (时间戳, 标题, 原始封面)，详情免抓页
-    _prefetch_queued = {}  # path -> 入队时间戳，预取去重
     _diag = []             # 最近尝试记录（诊断卡用），最多 30 条
     # 封面图 AES-CBC 加密（与 51吃瓜同方案，2026-12-21 实测可解出 JPEG）
     IMG_KEY = b'f5d965df75336270'
@@ -221,7 +216,8 @@ class Spider(Spider):
     # ---------- 请求（adult fetch 模式） ----------
     def _session(self):
         # 优先壳注入的 session（带壳端代理设置，与 51吃瓜一致）；
-        # 没有才用类级共享 session，连接池放大供竞速/预取/封面并发
+        # 没有才用类级共享 session（连接池与 51吃瓜一致，max_retries=0
+        # 免得默认重试把短超时成倍放大）
         sess = getattr(self, "session", None)
         if sess is not None and hasattr(sess, "get"):
             return sess
@@ -233,8 +229,8 @@ class Spider(Spider):
                     s = requests.Session()
                     try:
                         from requests.adapters import HTTPAdapter
-                        ad = HTTPAdapter(pool_connections=20,
-                                         pool_maxsize=20)
+                        ad = HTTPAdapter(pool_connections=10,
+                                         pool_maxsize=20, max_retries=0)
                         s.mount("https://", ad)
                         s.mount("http://", ad)
                     except Exception:
@@ -285,14 +281,13 @@ class Spider(Spider):
             self.headers["Referer"] = host + "/"
 
     def _mark_bad(self, host):
-        """连续失败退避拉黑 60/180/600 秒，自动轮换到下一个镜像；
-        成功一次即清零（见 _mark_good）。"""
+        """失败域名拉黑 60 秒（与每日大赛同款），顺序轮换到下一个
+        镜像；成功一次即清零（见 _mark_good）。不做长退避：可用镜像
+        一次瞬时超时不该被锁死数分钟导致后续分类全打不开。"""
         cls = type(self)
         with cls._lock:
-            fails = cls._host_fails.get(host, 0) + 1
-            cls._host_fails[host] = fails
-            cls._bad_hosts[host] = time.time() + (60, 180, 600)[
-                min(fails, 3) - 1]
+            cls._host_fails[host] = cls._host_fails.get(host, 0) + 1
+            cls._bad_hosts[host] = time.time() + 60
             if cls._good_host == host:
                 cls._good_host = ""
 
@@ -417,24 +412,20 @@ class Spider(Spider):
             self._mark_bad(cand)
         return []
 
-    def _attempt_one(self, host, path, deadline, done=None):
-        """单镜像尝试：成功记可用域名+入缓存返回文本，失败退避拉黑
-        并记录诊断，返回 None。竞速中已有胜者（done 已置位）时
-        不再改拉黑/可用状态，免得慢的落败者误伤好镜像。"""
+    def _attempt_one(self, host, path, deadline):
+        """单镜像顺序尝试：成功记可用域名+入缓存返回文本，失败
+        拉黑 60 秒并记录诊断，返回 None。"""
         cls = type(self)
         t0 = time.time()
         try:
             status, text, final = self._fetch_once(
                 host + path, deadline, referer=host + "/")
         except Exception as e:
-            if not (done is not None and done.is_set()):
-                self._mark_bad(host)
-                self._record_diag("页面", host + path.split("?")[0],
-                                  type(e).__name__, time.time() - t0)
+            self._mark_bad(host)
+            self._record_diag("页面", host + path.split("?")[0],
+                              type(e).__name__, time.time() - t0)
             return None
         if self._valid_page(status, text):
-            if done is not None and done.is_set():
-                return None
             # 镜像入口常 302 到当期随机子域：记住它，下次直连
             good = host
             if final and final != host and self._adoptable(final):
@@ -447,195 +438,49 @@ class Spider(Spider):
             self._record_diag("页面", good + path.split("?")[0],
                               "OK %d" % status, time.time() - t0)
             return text
-        if not (done is not None and done.is_set()):
-            self._mark_bad(host)
-            self._record_diag("页面", host + path.split("?")[0],
-                              "无效页 status=%s len=%d" % (status, len(text)),
-                              time.time() - t0)
+        self._mark_bad(host)
+        self._record_diag("页面", host + path.split("?")[0],
+                          "无效页 status=%s len=%d" % (status, len(text)),
+                          time.time() - t0)
         return None
 
-    def _fetch(self, path, race=True, max_hosts=0):
-        """总时限 6 秒：缓存(30分钟) -> 多镜像轮换 -> 发现新镜像。
-        race=True（用户点击）：前 3 个未拉黑镜像并行竞速，先出有效
-        页者胜，其余镜像随后顺序兜底；race=False（后台预取）：
-        只顺序试 max_hosts 个（默认 1 个可用域名），不抢带宽。
-        同页并发单飞合并（预取进行中点击直接等预取结果）。
-        全失败时返回过期缓存（有的话），否则空串，诊断见 _diag。"""
+    def _fetch(self, path):
+        """顺序 adult fetch（与 51吃瓜/每日大赛同款）：总时限 8 秒，
+        缓存(30分钟) -> 可用域名排第一逐个顺序尝试未拉黑镜像 ->
+        全挂时发现新镜像。全失败返回过期缓存（有的话），否则空串，
+        诊断见 _diag。无竞速/预取/单飞线程，用户点击独占带宽。"""
         cls = type(self)
         with cls._lock:
             hit = cls._cache.get(path)
         if hit and time.time() - hit[0] < cls._cache_ttl:
             return hit[1]
-        # 单飞：已有同页请求在飞就等它（最多等满一个总时限）
-        with cls._lock:
-            ev = cls._fetch_inflight.get(path)
-            if ev is None:
-                ev = threading.Event()
-                cls._fetch_inflight[path] = ev
-                leader = True
-            else:
-                leader = False
-        if not leader:
-            ev.wait(6.5)
-            with cls._lock:
-                hit2 = cls._cache.get(path)
-            if hit2 and time.time() - hit2[0] < cls._cache_ttl:
-                return hit2[1]
-            if hit2:
-                return hit2[1]
-            if not race:
-                return ""
-            # 等的预取失败了，用户点击自己再走一遍竞速流程
-            return self._fetch(path, race=race, max_hosts=max_hosts)
-        try:
-            deadline = time.time() + 6
-            hosts = self._ordered_hosts()
-            now = time.time()
-            # 域名全在拉黑中：先给发现新镜像一个机会，别把时限耗在坏域名上
-            if hosts and all(cls._bad_hosts.get(h, 0) > now for h in hosts):
-                if self._discover_hosts(deadline):
-                    hosts = self._ordered_hosts()
-                    now = time.time()
-            text = None
-            if race:
-                cand = [h for h in hosts
-                        if cls._bad_hosts.get(h, 0) <= now][:3]
-                rest = [h for h in hosts if h not in cand
-                        and cls._bad_hosts.get(h, 0) <= now]
-                if not cand and not rest and hosts:
-                    # 全在拉黑中且发现新镜像失败：只探冷却最早结束的
-                    # 一个，网络恢复能自愈，又不顺序重试全部坏域名
-                    rest = [min(hosts,
-                                key=lambda h: cls._bad_hosts.get(h, 0))]
-                if len(cand) > 1:
-                    text = self._race_hosts(cand, path, deadline)
-                elif cand:
-                    text = self._attempt_one(cand[0], path, deadline)
-                if text is None:
-                    for host in rest:
-                        if deadline - time.time() < 1:
-                            break
-                        text = self._attempt_one(host, path, deadline)
-                        if text is not None:
-                            break
-            else:
-                for host in hosts[:max_hosts or 1]:
-                    if deadline - time.time() < 1:
-                        break
-                    text = self._attempt_one(host, path, deadline)
-                    if text is not None:
-                        break
-            if text is None and race and deadline - time.time() >= 1.5:
-                adopted = self._discover_hosts(deadline)
-                for host in adopted:
-                    if deadline - time.time() < 1:
-                        break
-                    text = self._attempt_one(host, path, deadline)
-                    if text is not None:
-                        break
+        deadline = time.time() + 8
+        hosts = self._ordered_hosts()
+        now = time.time()
+        # 域名全在拉黑中：先给发现新镜像一个机会，别把时限耗在坏域名上
+        if hosts and all(cls._bad_hosts.get(h, 0) > now for h in hosts):
+            if self._discover_hosts(deadline):
+                hosts = self._ordered_hosts()
+                now = time.time()
+        cand = [h for h in hosts if cls._bad_hosts.get(h, 0) <= now]
+        if not cand and hosts:
+            # 全在拉黑中且发现新镜像失败：只探冷却最早结束的一个，
+            # 网络恢复能自愈，又不顺序重试全部坏域名
+            cand = [min(hosts, key=lambda h: cls._bad_hosts.get(h, 0))]
+        for host in cand:
+            if deadline - time.time() < 1:
+                break
+            text = self._attempt_one(host, path, deadline)
             if text is not None:
                 return text
-            return hit[1] if hit else ""
-        finally:
-            with cls._lock:
-                if cls._fetch_inflight.get(path) is ev:
-                    del cls._fetch_inflight[path]
-            ev.set()
-
-    def _race_hosts(self, cand, path, deadline):
-        """多镜像并行竞速：先返回有效页者胜并置 done，落败线程
-        自行收尾不再改状态。全败返回 None。"""
-        done = threading.Event()
-        results = []
-        lock = threading.Lock()
-
-        def worker(host):
-            text = self._attempt_one(host, path, deadline, done=done)
-            if text is not None:
-                with lock:
-                    if not results:
-                        results.append(text)
-                done.set()
-
-        threads = [threading.Thread(target=worker, args=(h,),
-                                     daemon=True) for h in cand]
-        for t in threads:
-            t.start()
-        # 等胜者或全部结束，不超过总时限
-        while time.time() < deadline:
-            if done.wait(0.05):
-                break
-            if not any(t.is_alive() for t in threads):
-                break
-        return results[0] if results else None
-
-    # ---------- 后台预取（分类页 + 封面） ----------
-    def _prefetch(self, paths, delay=2.0):
-        """后台预取页面：去重（已缓存/10 分钟内入队过跳过）、延迟
-        启动让封面先走、3 并发、只试可用域名一个。失败不重试，
-        用户真正点击时走竞速流程。"""
-        cls = type(self)
-        now = time.time()
-        todo = []
-        with cls._lock:
-            for p in paths:
-                hit = cls._cache.get(p)
-                if hit and now - hit[0] < cls._cache_ttl:
-                    continue
-                if now - cls._prefetch_queued.get(p, 0) < 600:
-                    continue
-                cls._prefetch_queued[p] = now
-                todo.append(p)
-        if not todo:
-            return
-        sem = threading.Semaphore(3)
-
-        def run():
-            if delay > 0:
-                time.sleep(delay)
-            def one(p):
-                with sem:
-                    try:
-                        self._fetch(p, race=False, max_hosts=1)
-                    except Exception:
-                        pass
-            ts = [threading.Thread(target=one, args=(p,), daemon=True)
-                  for p in todo]
-            for t in ts:
-                t.start()
-            for t in ts:
-                t.join()
-        threading.Thread(target=run, daemon=True).start()
-
-    def _prefetch_categories(self, extra=()):
-        paths = [self._category_path(t, 1) for t, _ in _CATEGORIES]
-        self._prefetch(paths + list(extra), delay=2.0)
-
-    def _warm_pics(self, videos, limit=12):
-        """列表返回后后台预热前 limit 张封面进图片缓存（4 并发），
-        与壳端请求单飞合并，不重复下载；点进详情封面也是缓存命中。"""
-        cls = type(self)
-        urls = []
-        for v in (videos or [])[:limit]:
-            raw = ""
-            with cls._lock:
-                card = cls._card_cache.get(v.get("vod_id"))
-            if card:
-                raw = card[2]
-            if raw and self._img_key(raw) not in cls._img_cache:
-                urls.append(raw)
-        if not urls:
-            return
-        sem = threading.Semaphore(4)
-
-        def one(u):
-            with sem:
-                try:
-                    self._fetch_img(u)
-                except Exception:
-                    pass
-        for u in urls:
-            threading.Thread(target=one, args=(u,), daemon=True).start()
+        if deadline - time.time() >= 1.5:
+            for host in self._discover_hosts(deadline):
+                if deadline - time.time() < 1:
+                    break
+                text = self._attempt_one(host, path, deadline)
+                if text is not None:
+                    return text
+        return hit[1] if hit else ""
 
     # ---------- 封面代理（加密图解密） ----------
     def _fix_url(self, url):
@@ -898,7 +743,7 @@ class Spider(Spider):
                 kind, target, result, elapsed))
         if not diag:
             lines.append("· 无记录")
-        lines.append("说明：失败镜像会自动退避轮换，全挂时自动从发布页"
+        lines.append("说明：失败镜像拉黑 60 秒自动顺序轮换，全挂时自动从发布页"
                      "发现新镜像（每小时最多一次）。若持续失败，多为"
                      "当前网络拦截镜像域名，可换网络或稍后再试；"
                      "返回上一页重新进入即会重试。")
@@ -915,11 +760,7 @@ class Spider(Spider):
     # ---------- TVBox 接口 ----------
     def homeContent(self, filter):
         # filter 未用：无筛选配置，秒回分类+空列表，推荐走 homeVideoContent；
-        # 同时后台预取各分类第 1 页，点分类时多为缓存命中
-        try:
-            self._prefetch_categories()
-        except Exception:
-            pass
+        # 不预取：旧版后台预取 13 分类抢带宽并拉黑可用镜像，分类反而打不开
         return {'class': [{'type_id': t, 'type_name': n} for t, n in _CATEGORIES], 'filters': {}, 'list': []}
 
     def homeVideoContent(self):
@@ -931,8 +772,6 @@ class Spider(Spider):
         if not videos:
             # 页面抓到了但没卡片是结构变化，抓不到是镜像全挂，都给诊断卡
             return {"list": [self._diag_card()]}
-        self._warm_pics(videos)
-        self._prefetch_categories()
         return {"list": videos}
 
     def categoryContent(self, tid, pg, filter, extend):
@@ -948,13 +787,6 @@ class Spider(Spider):
             page, videos = "", []
         if not videos:
             return self._list_result([self._diag_card()], pg, page)
-        self._warm_pics(videos)
-        # 预取下一页；第 1 页再顺带预取其余分类第 1 页
-        nxt = [self._category_path(str(tid), pg + 1)]
-        if pg == 1:
-            self._prefetch_categories(extra=nxt)
-        else:
-            self._prefetch(nxt, delay=1.0)
         return self._list_result(videos, pg, page)
 
     def searchContent(self, key, quick, pg='1'):
@@ -973,15 +805,9 @@ class Spider(Spider):
         if not videos and not page:
             # 抓取失败给诊断卡；页面正常但无结果是真没搜到，保持空
             return self._list_result([self._diag_card()], pg, page)
-        self._warm_pics(videos)
-        if videos:
-            self._prefetch(["/comic/index/search?keyword=%s&page=%d"
-                            % (urllib.parse.quote(str(key)), pg + 1)],
-                           delay=1.0)
         return self._list_result(videos, pg, page)
 
-    def _playback_one(self, host, video_id, referer_path, deadline,
-                      done=None):
+    def _playback_one(self, host, video_id, referer_path, deadline):
         t0 = time.time()
         rem = deadline - time.time()
         if rem < 1:
@@ -997,17 +823,15 @@ class Spider(Spider):
             data = (rsp.json() or {}).get("data") or {}
             status = rsp.status_code
         except Exception as e:
-            if not (done is not None and done.is_set()):
-                self._record_diag("播放接口", host + "/api/videos/playback",
-                                  type(e).__name__, time.time() - t0)
+            self._record_diag("播放接口", host + "/api/videos/playback",
+                              type(e).__name__, time.time() - t0)
             return "", {}
         streams = data.get("streams") or {}
         url = streams.get("main") or streams.get("hevc") or ""
         if not url:
-            if not (done is not None and done.is_set()):
-                self._record_diag("播放接口", host + "/api/videos/playback",
-                                  "无直链 status=%s" % status,
-                                  time.time() - t0)
+            self._record_diag("播放接口", host + "/api/videos/playback",
+                              "无直链 status=%s" % status,
+                              time.time() - t0)
             return "", {}
         headers = {"User-Agent": self.headers["User-Agent"],
                    "Referer": host + "/"}
@@ -1024,55 +848,23 @@ class Spider(Spider):
                 for k in list(cls._play_headers_by_url)[:16]:
                     del cls._play_headers_by_url[k]
         self._play_headers = headers
-        if not (done is not None and done.is_set()):
-            self._mark_good(host)
-            self._record_diag("播放接口", host + "/api/videos/playback",
-                              "OK", time.time() - t0)
+        self._mark_good(host)
+        self._record_diag("播放接口", host + "/api/videos/playback",
+                          "OK", time.time() - t0)
         return url, headers
 
     def _playback(self, video_id, referer_path):
         """POST /api/videos/{id}/playback 取 m3u8 直链 + CDN 鉴权头。
-        前 2 个未拉黑镜像并行竞速先到先得，其余顺序轮换兜底；
-        总时限 6 秒。播放接口失败不拉黑域名（页面可能仍可用），
-        但记录诊断。"""
+        可用域名排第一逐个顺序尝试（无竞速线程），总时限 6 秒。
+        播放接口失败不拉黑域名（页面可能仍可用），但记录诊断。"""
         cls = type(self)
         deadline = time.time() + 6
         hosts = self._ordered_hosts()
         now = time.time()
-        cand = [h for h in hosts if cls._bad_hosts.get(h, 0) <= now][:2]
-        rest = [h for h in hosts if h not in cand
-                and (not cand or cls._bad_hosts.get(h, 0) <= now)]
-        if len(cand) > 1:
-            done = threading.Event()
-            results = []
-            lock = threading.Lock()
-
-            def worker(host):
-                url, headers = self._playback_one(
-                    host, video_id, referer_path, deadline, done=done)
-                if url:
-                    with lock:
-                        if not results:
-                            results.append((url, headers))
-                    done.set()
-
-            threads = [threading.Thread(target=worker, args=(h,),
-                                         daemon=True) for h in cand]
-            for t in threads:
-                t.start()
-            while time.time() < deadline:
-                if done.wait(0.05):
-                    break
-                if not any(t.is_alive() for t in threads):
-                    break
-            if results:
-                return results[0]
-        elif cand:
-            url, headers = self._playback_one(
-                cand[0], video_id, referer_path, deadline)
-            if url:
-                return url, headers
-        for host in rest:
+        cand = [h for h in hosts if cls._bad_hosts.get(h, 0) <= now]
+        if not cand:
+            cand = hosts[:1]
+        for host in cand:
             if deadline - time.time() < 1:
                 break
             url, headers = self._playback_one(
@@ -1182,144 +974,47 @@ class Spider(Spider):
     def getDependence(self):
         return ""
 
-    @staticmethod
-    def _img_key(url):
-        """图片缓存键：只用图床域名+路径，auth_key 每次刷新都变，
-        同一张图换签名也命中缓存。"""
-        p = urllib.parse.urlparse(str(url or ""))
-        return p.netloc + p.path
-
-    def _fetch_img(self, url):
-        """取封面并解密，返回 (ctype, bytes)；失败 (None, 诊断文本)。
-        类级缓存 30 分钟（上限 96 张/约 24MB，超了淘汰最旧）；
-        同图并发单飞合并（壳端请求与后台预热不重复下载）；
-        超时 (3, 8) 与 51吃瓜一致，快速失败重试一次。"""
-        cls = type(self)
-        key = self._img_key(url)
-        for _ in range(3):
-            with cls._lock:
-                hit = cls._img_cache.get(key)
-                if hit and time.time() - hit[0] < cls._cache_ttl:
-                    return hit[1], hit[2]
-                ev = cls._img_inflight.get(key)
-                if ev is None:
-                    ev = threading.Event()
-                    cls._img_inflight[key] = ev
-                    leader = True
-                else:
-                    leader = False
-            if leader:
-                break
-            ev.wait(12)
-        else:
-            return None, "等待同图请求超时"
-        try:
-            headers = dict(self.headers)
-            headers.update({
-                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                "Referer": self.host + "/",
-                "Sec-Fetch-Dest": "image",
-                "Sec-Fetch-Mode": "no-cors",
-                "Sec-Fetch-Site": "cross-site",
-            })
-            headers.pop("Upgrade-Insecure-Requests", None)
-            headers.pop("Sec-Fetch-User", None)
-            last = ""
-            for attempt in range(2):
-                t0 = time.time()
-                try:
-                    sess = self._session()
-                    rsp = sess.get(url, headers=headers, timeout=(3, 8),
-                                   verify=False, stream=True,
-                                   proxies=self._proxies(sess))
-                    try:
-                        status = rsp.status_code
-                        chunks, size = [], 0
-                        for chunk in rsp.iter_content(65536):
-                            if chunk:
-                                chunks.append(chunk)
-                                size += len(chunk)
-                            if size > 5000000:
-                                break
-                        content = b"".join(chunks)
-                    finally:
-                        rsp.close()
-                except Exception as e:
-                    last = type(e).__name__
-                    self._record_diag("封面", key, last, time.time() - t0)
-                    # 快速失败（连接被拒等）重试一次；慢超时不重试，
-                    # 免得壳端图片加载器等太久直接放弃
-                    if attempt == 0 and time.time() - t0 < 2:
-                        continue
-                    return None, last
-                if status != 200 or not content:
-                    last = "status=%s len=%d" % (status, len(content))
-                    self._record_diag("封面", key, last, time.time() - t0)
-                    if attempt == 0 and status >= 500:
-                        continue
-                    return None, last
-                if (content[:3] != b'\xff\xd8\xff'
-                        and content[:8] != b'\x89PNG\r\n\x1a\n'):
-                    content = self._decrypt_img(content) or b""
-                if not content:
-                    last = "解密失败"
-                    self._record_diag("封面", key, last, time.time() - t0)
-                    return None, last
-                ctype = "image/jpeg"
-                if content[:8] == b'\x89PNG\r\n\x1a\n':
-                    ctype = "image/png"
-                elif content[:4] == b'GIF8':
-                    ctype = "image/gif"
-                elif content[:4] == b'RIFF' and content[8:12] == b'WEBP':
-                    ctype = "image/webp"
-                with cls._lock:
-                    old = cls._img_cache.pop(key, None)
-                    if old:
-                        cls._img_cache_bytes -= len(old[2])
-                    cls._img_cache[key] = (time.time(), ctype, content)
-                    cls._img_cache_bytes += len(content)
-                    while (len(cls._img_cache) > 96
-                           or cls._img_cache_bytes > 24 * 1024 * 1024):
-                        k0 = next(iter(cls._img_cache))
-                        cls._img_cache_bytes -= len(
-                            cls._img_cache.pop(k0)[2])
-                return ctype, content
-            return None, last or "未知错误"
-        finally:
-            with cls._lock:
-                if cls._img_inflight.get(key) is ev:
-                    del cls._img_inflight[key]
-            ev.set()
-
     def localProxy(self, param):
+        # 与 51吃瓜完全对齐：直连图床、超时 (3, 8)、解密后
+        # [200, ctype, bytes, {}]，失败一律 [404, 'text/plain', '', {}]；
+        # 无图片缓存/单飞/重试/预热线程，壳端图片加载器自带缓存
         try:
-            param = param or {}
-            if param.get("type") != "img":
-                return [404, "text/plain", "", {}]
-            url = str(param.get("url", "") or "")
-            # 参数完整传递：壳若未编码 url，pic 自带的 auth_key 等
-            # 参数会被拆成同级字段，逐个拼回；已编码的先解码
-            if url.startswith(("http%3A", "https%3A")):
-                url = urllib.parse.unquote(url)
-            url = html.unescape(url)
-            extra = [(k, v) for k, v in param.items()
-                     if k not in ("type", "url", "siteKey", "do")
-                     and v not in (None, "")]
-            if extra and url.startswith("http"):
-                sep = "&" if "?" in url else "?"
-                url += sep + urllib.parse.urlencode(extra)
-            if not url.startswith("http"):
-                return [404, "text/plain", "bad img url", {}]
-            ctype, content = self._fetch_img(url)
-            if content is None or isinstance(content, str):
-                return [502, "text/plain",
-                        "91porn 封面获取失败：%s（%s）" % (
-                            content, self._img_key(url)), {}]
-            return [200, ctype, content,
-                    {"Cache-Control": "public, max-age=1800"}]
-        except Exception as e:
-            return [502, "text/plain",
-                    "91porn 封面代理异常：" + type(e).__name__, {}]
+            if (param or {}).get('type') != 'img':
+                return [404, 'text/plain', '', {}]
+            url = (param or {}).get('url', '')
+            if not url:
+                return [404, 'text/plain', '', {}]
+            session = self._session()
+            if session is None:
+                return [404, 'text/plain', '', {}]
+            rsp = session.get(url, headers=self.headers, timeout=(3, 8),
+                              verify=False, stream=True,
+                              proxies=self._proxies(session))
+            chunks, size = [], 0
+            for chunk in rsp.iter_content(65536):
+                if chunk:
+                    chunks.append(chunk)
+                    size += len(chunk)
+                if size > 5000000:
+                    break
+            rsp.close()
+            content = b''.join(chunks)
+            if not content:
+                return [404, 'text/plain', '', {}]
+            if content[:3] != b'\xff\xd8\xff' and content[:8] != b'\x89PNG\r\n\x1a\n':
+                content = self._decrypt_img(content) or b''
+            if not content:
+                return [404, 'text/plain', '', {}]
+            ctype = 'image/jpeg'
+            if content[:8] == b'\x89PNG\r\n\x1a\n':
+                ctype = 'image/png'
+            elif content[:4] == b'GIF8':
+                ctype = 'image/gif'
+            elif content[:4] == b'RIFF' and content[8:12] == b'WEBP':
+                ctype = 'image/webp'
+            return [200, ctype, content, {}]
+        except Exception:
+            return [404, 'text/plain', '', {}]
 
     def isVideoFormat(self, url):
         video_exts = ['.m3u8', '.mp4', '.flv', '.mkv', '.avi', '.ts', '.mpg']

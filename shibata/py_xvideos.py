@@ -69,8 +69,15 @@ class Spider(Spider):
     _B = {}          # 类级坏域名拉黑 host -> 解封时间戳（60 秒）
     _SE = None       # 类级共享 requests Session
     _IC = {}         # 类级封面缓存 url -> (ts, ctype, bytes)，1 小时，上限 200 张
+    _IB = {}         # 封面失败负缓存 url -> 解封时间戳（60 秒），防反复堵线程
+    _IH = {}         # 封面图床熔断 host -> (连续失败数, 解封时间戳)
     _DIAG = []       # 最近一次 _fetch 的镜像轮换记录（诊断卡用）
     _L = threading.Lock()
+    # 封面下载并发上限：列表一页几十张封面若全部同时走 localProxy
+    # 且图床在用户网络下慢/不通，每张堵 (3,8) 秒会占满壳的执行
+    # 线程，后续分类请求排队等不到线程——表现为只能开第一个分类。
+    # 限并发 + 快速失败 + 负缓存，分类请求不被封面拖死。
+    _IMG_SEM = threading.BoundedSemaphore(8)
 
     # tid 直接编码列表路径，分页时在末尾追加页码（站点页码从 0 开始）
     categories = [
@@ -201,14 +208,15 @@ class Spider(Spider):
         return C._SE
 
     # ---------- 基础请求 ----------
-    # 总时限 6 秒，单轮多镜像自动轮换：记住的可用域名/ext 域名
-    # 优先，其余按拉黑状态排序逐个试，6 秒内试完全部镜像，不再
-    # 两轮重试；每次尝试记入 _DIAG，全部失败时返回诊断卡而非
-    # 静默空列表。首选域名 timeout(1.5, 4)，慢但能打开的
-    # 镜像不被 2.5 秒读超时误杀后转去逐个试死域名；后续域名 (1, 2.5)。
-    # 30 分钟类级缓存；坏域名拉黑 60 秒排最后，但记住的可用域名
-    # 永远排第一，一次慢响应不把它打入冷宫拖慢后续分类。
-    def _fetch(self, url):
+    # 纯顺序 fetch（与 51吃瓜/adult 顺序版一致）：无后台线程、
+    # 无竞速、无预取。总时限 7 秒，单域名 timeout(1, 2.5)
+    # （记住的可用域名放宽到 (1.2, 3.5)，慢但能开的镜像不被
+    # 误杀），按剩余时间收缩。记住的可用域名排第一；坏域名
+    # 拉黑 60 秒直接跳过（旧版只是排最后仍逐个试，死域名
+    # 每个吃掉 1~2.5 秒，是分类慢的主因之一），全部被拉黑
+    # 时才按解封先后兜底试。30 分钟类级缓存，失败返旧缓存。
+    # 每次尝试记入 _DIAG，全部失败返回诊断卡而非静默空列表。
+    def _fetch(self, url, force=False):
         C = type(self)
         if getattr(self, "session", None) is None:
             self.session = self._get_session()
@@ -220,27 +228,33 @@ class Spider(Spider):
             path += "?" + parsed.query
         with C._L:
             hit = C._C.get(path)
-        if hit and time.time() - hit[0] < 1800:
+        if hit and not force and time.time() - hit[0] < 1800:
+            self._last_fetch_ms = 0
             return hit[1]
         hs = list(getattr(self, "hosts", None) or self._DEFAULT_HOSTS)
         now = time.time()
         good = C._G if C._G in hs else ""
-        rest = [h for h in hs if h != good]
-        rest.sort(key=lambda h: 1 if C._B.get(h, 0) > now else 0)
-        hs = ([good] if good else []) + rest
-        dl = time.time() + 6
+        ordered = ([good] if good else []) + [h for h in hs if h != good]
+        live = [h for h in ordered if C._B.get(h, 0) <= now]
+        dead = [h for h in ordered if C._B.get(h, 0) > now]
+        dead.sort(key=lambda h: C._B.get(h, 0))
+        # 拉黑域名直接跳过；只有全部拉黑时才兜底试（记住的可用
+        # 域名优先），避免唯一可达镜像被一次抖动拉黑后无路可走
+        hs = live if live else dead
+        start = time.time()
+        dl = start + 7
         diag = []
         self._diag_path = path
         for idx, host in enumerate(hs):
             rem = dl - time.time()
             if rem < 0.6:
-                diag.append("%s 未试（总时限 6 秒已到）" % host)
+                diag.append("%s 未试（总时限 7 秒已到）" % host)
                 continue
             t0 = time.time()
             try:
-                if idx == 0:
-                    _to = (min(1.5, max(0.2, rem - 0.5)),
-                           max(0.5, min(4, rem - 0.5)))
+                if host == good:
+                    _to = (min(1.2, max(0.2, rem - 0.5)),
+                           max(0.5, min(3.5, rem - 0.5)))
                 else:
                     _to = (min(1, max(0.2, rem - 0.5)),
                            max(0.5, min(2.5, rem - 0.5)))
@@ -290,20 +304,25 @@ class Spider(Spider):
                     # 被 30 分钟缓存粘住；详情页靠 setVideo 不受影响
                     if tx.count("thumb-block") >= 5 or "setVideo" in tx:
                         C._C[path] = (time.time(), tx)
+                        while len(C._C) > 120:
+                            C._C.pop(next(iter(C._C)))
                     C._DIAG = diag
                 self.host = host
                 self.headers["Referer"] = host + "/"
+                self._last_fetch_ms = time.time() - start
                 return tx
             except Exception as e:
                 diag.append("%s 失败（%.1f 秒）：%s %s"
                             % (host, time.time() - t0, type(e).__name__,
                                str(e)[:120]))
                 with C._L:
-                    # 不清 _G：记住的可用域名下次仍排第一，避免一次
-                    # 抖动后逐个试死域名；拉黑只影响其余域名排序
+                    # 坏域名拉黑 60 秒，期间直接跳过不再逐个试；
+                    # 不清 _G：记住的可用域名解封后仍排第一，且
+                    # 全部拉黑时兜底优先试它，不被死域名拖住
                     C._B[host] = time.time() + 60
         with C._L:
             C._DIAG = diag
+        self._last_fetch_ms = time.time() - start
         return hit[1] if hit else ""
 
     def _diag_text(self):
@@ -336,11 +355,12 @@ class Spider(Spider):
         return urllib.parse.urljoin(self.host + "/", url)
 
     def _proxy_pic(self, pic):
-        # 封面直链 thumb-cdn77.xvideos-cdn.com 在用户网络下不显示
-        # （镜像站封面域名试过均 404/无解析，无可用镜像封面域名），
-        # 改走 localProxy：由源带 Referer/UA 用 requests 取图，
-        # 与 51吃瓜封面同路（用户实测 51 有封面）。代理不可用时
-        # 回退直链，不比原来更差。
+        # 与 51吃瓜 _proxy_pic 完全对齐：先补全绝对地址，优先壳
+        # proxyUrl({'type':'img','url':pic})（自动带 siteKey），
+        # 其次 getProxyUrl 拼接（可能不带 '?' 不能盲目拼 '&'），
+        # 都不可用回退直链。封面直链 thumb-cdn77 在用户网络下
+        # 不显示，走 localProxy 由源带 Referer/UA 取图。
+        pic = self._abs(pic)
         if not (pic or "").startswith("http"):
             return pic or ""
         try:
@@ -364,7 +384,12 @@ class Spider(Spider):
         chunks = re.split(r'class="[^"]*thumb-block', page_html or "")
         for chunk in chunks[1:]:
             block = chunk[:6000]
-            m = re.search(r'href="(/video[0-9a-zA-Z._\-/]+)"', block)
+            # 镜像偶发不重写链接，href 可能是绝对地址或单引号；
+            # 旧版只认 href="/video..."，整页解析 0 条（实测约
+            # 每 7 次分类有 1 次），表现为分类打不开
+            m = re.search(
+                r'''href=["'](?:https?://[^"']*?)?(/video[0-9a-zA-Z._\-/]+)["']''',
+                block)
             if not m:
                 continue
             vod_id = m.group(1).lstrip("/")
@@ -383,9 +408,9 @@ class Spider(Spider):
                 title = slug.replace("_", " ").replace("-", " ").strip() or vod_id
             pic = ""
             # data-src 是 jpg 封面；data-pvv 是 preview.mp4，不能当封面
-            pm = re.search(r'data-src="([^"]+\.(?:jpg|png|webp)[^"]*)"', block) \
-                or re.search(r'data-sfwthumb="([^"]+)"', block) \
-                or re.search(r'<img[^>]+src="(https?://[^"]+\.(?:jpg|png|webp)[^"]*)"', block)
+            pm = re.search(r'''data-src=["']([^"']+\.(?:jpg|png|webp)[^"']*)["']''', block) \
+                or re.search(r'''data-sfwthumb=["']([^"']+)["']''', block) \
+                or re.search(r'''<img[^>]+src=["'](https?://[^"']+\.(?:jpg|png|webp)[^"']*)["']''', block)
             if pm:
                 pic = self._abs(pm.group(1))
             remarks = ""
@@ -408,6 +433,14 @@ class Spider(Spider):
             videos = self._parse_list(self._fetch(url))
         except Exception:
             videos = []
+        if not videos and getattr(self, "_last_fetch_ms", 99) < 3:
+            # 页面取回但解析 0 条（镜像偶发残页/未重写链接）：
+            # 顺序重试一次绕缓存，不开后台线程；首取已慢则不叠加
+            try:
+                videos = self._parse_list(self._fetch(url, force=True))
+            except Exception:
+                videos = []
+        videos = videos[:40]
         if not videos:
             # 全部镜像失败/解析为空：诊断卡代替静默空列表
             return {"list": [self._diag_card()], "page": pg,
@@ -587,42 +620,64 @@ class Spider(Spider):
 
 
     def localProxy(self, param):
-        # 封面代理：带 Referer/UA 取 thumb-cdn 图，类级缓存 1 小时
-        # （上限 200 张，超限淘汰最旧），回列表/翻页不重复下载
+        # 封面代理（格式与 51吃瓜对齐）：带 Referer/UA 取图，
+        # 成功缓存 1 小时（上限 200 张）。与 51 的区别只在防堵：
+        # 限并发 8、超时 (2,4) 快速失败、失败负缓存 60 秒、
+        # 图床连续失败 3 次熔断 30 秒——图床在用户网络下慢/不通
+        # 时封面请求秒退，不占满壳线程拖死后续分类；图床正常
+        # 时与 51 一样正常出图，熔断到期自动恢复重试。
+        C = type(self)
+        url = ""
+        acquired = False
         try:
             if (param or {}).get("type") != "img":
                 return [404, "text/plain", "", {}]
             url = (param or {}).get("url", "")
+            if isinstance(url, (list, tuple)):
+                url = url[0] if url else ""
+            url = str(url or "")
+            if url.startswith(("http%3A", "https%3A")):
+                url = urllib.parse.unquote(url)
             if not url.startswith("http"):
                 return [404, "text/plain", "", {}]
-            C = type(self)
+            now = time.time()
+            host = urllib.parse.urlparse(url).netloc
             with C._L:
                 hit = C._IC.get(url)
-            if hit and time.time() - hit[0] < 3600:
+                bad_until = C._IB.get(url, 0)
+                ih = C._IH.get(host, (0, 0))
+            if hit and now - hit[0] < 3600:
                 return [200, hit[1], hit[2], {}]
+            if bad_until > now or ih[1] > now:
+                return [404, "text/plain", "", {}]
+            if not C._IMG_SEM.acquire(timeout=3):
+                return [404, "text/plain", "", {}]
+            acquired = True
             session = self._get_session()
             if session is None:
-                return [404, "text/plain", "", {}]
+                raise IOError("requests 不可用")
             headers = {
                 "User-Agent": self.headers.get("User-Agent", ""),
                 "Referer": (C._G or self.host) + "/",
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             }
-            rsp = session.get(url, headers=headers, timeout=(3, 8),
-                              verify=False, stream=True)
+            dl = time.time() + 5
+            rsp = session.get(url, headers=headers, timeout=(2, 4),
+                              verify=False, stream=True,
+                              proxies=session.proxies or None)
             chunks, size = [], 0
             for chunk in rsp.iter_content(65536):
                 if chunk:
                     chunks.append(chunk)
                     size += len(chunk)
-                if size > 5000000:
+                if size > 5000000 or time.time() > dl:
                     break
             status = rsp.status_code
             rsp.close()
             content = b"".join(chunks)
             if status != 200 or not content:
-                return [404, "text/plain", "", {}]
+                raise IOError("HTTP %s" % status)
             if content[:3] == b"\xff\xd8\xff":
                 ctype = "image/jpeg"
             elif content[:8] == b"\x89PNG\r\n\x1a\n":
@@ -632,14 +687,26 @@ class Spider(Spider):
             elif content[:4] == b"RIFF" and content[8:12] == b"WEBP":
                 ctype = "image/webp"
             else:
-                return [404, "text/plain", "", {}]
+                raise IOError("非图片响应")
             with C._L:
                 C._IC[url] = (time.time(), ctype, content)
                 while len(C._IC) > 200:
                     C._IC.pop(next(iter(C._IC)))
+                C._IB.pop(url, None)
+                C._IH.pop(host, None)
             return [200, ctype, content, {}]
         except Exception:
+            if url.startswith("http"):
+                host = urllib.parse.urlparse(url).netloc
+                with C._L:
+                    C._IB[url] = time.time() + 60
+                    fails = C._IH.get(host, (0, 0))[0] + 1
+                    C._IH[host] = (fails,
+                                   time.time() + 30 if fails >= 3 else 0)
             return [404, "text/plain", "", {}]
+        finally:
+            if acquired:
+                C._IMG_SEM.release()
 
     def isVideoFormat(self, url):
         return bool(re.search(r"\.(m3u8|mp4)(\?|$)", str(url), re.I))

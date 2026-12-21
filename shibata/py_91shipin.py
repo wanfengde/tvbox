@@ -19,27 +19,31 @@
   搜索 /comic/index/search?keyword=&page=
 - 详情 /comic/index/detail?video_key=数字、/comic/index/avdetail?video_key=字母
 - 播放 POST /api/videos/{videoId}/playback -> data.streams.main（m3u8，
-  auth_key 在 URL 里）+ data.cdn 鉴权头；playerContent 实拉验证
-  #EXTM3U 后才 parse:0，验证不过回退 parse:1 嗅探。
+  auth_key 在 URL 里）+ data.cdn 鉴权头；playerContent 不再
+  探测 m3u8，直接 parse:0 交播放器。
 - 封面为 AES-128-CBC 加密二进制（binary/octet-stream、无图片魔数），
   前端 lazyload.js 解密：key/iv 为 16 字节 ASCII；原图 JPEG 解密
   优先（部分壳不渲染 WebP，曾致封面不显示），WebP 版仅兜底，
   经 localProxy 返回真实 JPEG；壳内无 Crypto 时纯 Python AES 兜底
-  （解密表类级缓存、只建一次）。封面 URL 带 ?auth_key= 查询串，
-  裸拼进 proxyUrl 易被壳端参数解析截断/二次编码（51吃瓜封面无
-  查询串故不受影响），故整串 base64url 编码成单参数 u 传递，
-  localProxy 解码还原，auth_key 完整无损。解密后图片类级缓存
-  30 分钟（按去查询串路径键，auth_key 轮换也命中）+ 在途请求
-  合并 + 列表解析后后台预热首屏封面，图片超时 (3, 10)。
-- 请求层：总时限 6 秒、单请求 timeout(2, 2.5)、stream 读取、
-  30 分钟类级缓存、坏域名拉黑 60 秒、类级记住可用/跳转真实域名、
-  ext 域名排第一、真浏览器请求头、广告标题过滤、真实分页解析。
-  homeContent 后后台预取主要分类第 1 页、分类页后预取下一页，
-  点分类/翻页多为缓存命中。播放不再探测 m3u8（详情已从播放
-  接口拿到带鉴权的直链，探测只加延迟），playerContent 直接
-  parse:0；详情页与播放接口并行请求。多镜像自动轮换（好域名
-  优先、失败拉黑 60 秒轮换下一个、全挂发布页发现新镜像），
-  失败不静默空列表：返回诊断卡，点开可见逐镜像尝试记录。
+  （解密表类级缓存、只建一次）。封面 URL 与 51吃瓜完全对齐：
+  proxyUrl({'type': 'img', 'url': pic}) 整串作 url 参数传递，
+  不用 u/token 等自创参数（壳只透传 type/url/siteKey，自创
+  参数会被丢弃致封面全 404）；localProxy 按 51 方式取
+  param['url']，auth_key 等查询串若被壳拆成独立参数再拼回。
+  解密后图片类级缓存 30 分钟（按去查询串路径键，auth_key
+  轮换也命中），图片超时 (3, 8) 与 51 一致。
+- 请求层（顺序 fetch，无任何后台线程）：总时限 7 秒、单请求
+  timeout(1.2, 2.2)、stream 读取、30 分钟类级缓存、坏域名
+  拉黑 60 秒、类级记住可用/跳转真实域名、ext 域名排第一、
+  真浏览器请求头、广告标题过滤、真实分页解析。不做分类预取、
+  下一页预取、封面预热、镜像竞速：后台线程在壳内抢 GIL 与
+  共享连接池，前台分类请求被拖住（表现为只有首分类能开、
+  其余慢/不开），故全部去掉，前台顺序试镜像、好域名优先。
+  播放不再探测 m3u8（详情已从播放接口拿到带鉴权的直链，
+  探测只加延迟），playerContent 直接 parse:0；详情页与播放
+  接口顺序请求。多镜像自动轮换（好域名优先、失败拉黑 60 秒
+  轮换下一个、全挂发布页发现新镜像），失败不静默空列表：
+  返回诊断卡，点开可见逐镜像尝试记录。
 
 ext 示例：字符串域名 "https://thu.taxjmxznkl.cc"（排第一；勿再填
 已过期的 core.zfkdappyks.cc，否则 ext 优先会盖过新默认顺序），或
@@ -47,7 +51,6 @@ ext 示例：字符串域名 "https://thu.taxjmxznkl.cc"（排第一；勿再填
 成人站点，仅供成年用户在当地法律允许的范围内使用。
 """
 
-import base64
 import html
 import json
 import re
@@ -154,11 +157,7 @@ class Spider(Spider):
     # 上限 240 张 / 32MB，超限淘汰最旧；auth_key 轮换仍命中
     _img_cache = OrderedDict()
     _img_cache_bytes = 0
-    _img_inflight = {}     # 缓存键 -> Event，同图并发只抓一次
     _img_fail = {}         # 缓存键 -> 失败时间戳，8 秒内不重抓防并发踩踏
-    _img_sem = threading.BoundedSemaphore(4)  # 封面并发上限，防挤爆连接池/CDN/GIL
-    _prefetching = set()   # 已排入预取队列的页面路径
-    _prefetch_active = set()  # 正在实际抓取的预取路径
     _last_diag = {}        # 最近一次用户请求抓取诊断（镜像轮换记录）
     _last_play_diag = {}   # 最近一次播放接口诊断
     _aes_tables = None     # 纯 Python AES 解密表，只建一次
@@ -238,7 +237,7 @@ class Spider(Spider):
                     sess = requests.Session()
                     try:
                         # 默认连接池 10，一屏 23 张封面并发会排队；
-                        # 放大池子（封面并发另有信号量限 4）
+                        # 放大池子（一屏封面由壳并发请求 localProxy）
                         from requests.adapters import HTTPAdapter
                         adapter = HTTPAdapter(pool_connections=16,
                                               pool_maxsize=32,
@@ -295,16 +294,16 @@ class Spider(Spider):
         return p.scheme + "://" + p.netloc if p.netloc else ""
 
     def _fetch_once(self, url, deadline, referer=""):
-        """单请求 timeout(2, 2.5)，stream 读取。连接超时 1 秒在国内
-        易误杀好域名、再逐个试其余域名反而更慢，故放宽到 2 秒
-        （总时限 6 秒不变）。返回 (状态码, 文本, 跳转后真实域名)。"""
+        """单请求 timeout(1.2, 2.2)，stream 读取：顺序试镜像时
+        坏域名要快速失败轮换下一个，单请求拖太久会吃掉总时限、
+        后面的好镜像根本试不到。返回 (状态码, 文本, 真实域名)。"""
         rem = deadline - time.time()
-        read = max(0.8, min(2.5, rem - 0.5))
+        read = max(0.8, min(2.2, rem - 0.4))
         headers = dict(self.headers)
         if referer:
             headers["Referer"] = referer
         sess = self._session()
-        rsp = sess.get(url, headers=headers, timeout=(2, read),
+        rsp = sess.get(url, headers=headers, timeout=(1.2, read),
                        verify=False, stream=True,
                        proxies=sess.proxies or None)
         try:
@@ -410,35 +409,18 @@ class Spider(Spider):
             self._mark_bad(cand)
         return []
 
-    def _fetch(self, path, diag=True):
-        """多镜像轮换，总时限 6 秒：缓存(30分钟) -> 已验证真实
-        域名直连 -> 逐镜像试（失败拉黑 60 秒、自动轮换下一个），
-        全挂且有时限余量从发布页发现新镜像再试。全失败返回过期
-        缓存（有的话），否则空串；每次尝试记入诊断，空结果时
-        由诊断卡呈现，不静默空列表。预取调用 diag=False，不
-        覆盖用户请求的诊断。"""
+    def _fetch(self, path):
+        """多镜像顺序轮换（无后台线程），总时限 7 秒：缓存
+        (30分钟) -> 已验证真实域名直连 -> 逐镜像顺序试（失败
+        拉黑 60 秒、自动轮换下一个），全挂且有时限余量从发布页
+        发现新镜像再试。全失败返回过期缓存（有的话），否则空串；
+        每次尝试记入诊断，空结果时由诊断卡呈现，不静默空列表。"""
         cls = type(self)
         with cls._lock:
             hit = cls._cache.get(path)
         if hit and time.time() - hit[0] < cls._cache_ttl:
             return hit[1]
-        if diag:
-            # 该页正在后台预取：等它落缓存（最多 3 秒），
-            # 不与预取线程重复抓同一页
-            wait_until = time.time() + 3
-            while time.time() < wait_until:
-                with cls._lock:
-                    if path not in cls._prefetch_active:
-                        break
-                    hit = cls._cache.get(path)
-                if hit and time.time() - hit[0] < cls._cache_ttl:
-                    return hit[1]
-                time.sleep(0.05)
-            with cls._lock:
-                hit = cls._cache.get(path)
-            if hit and time.time() - hit[0] < cls._cache_ttl:
-                return hit[1]
-        deadline = time.time() + 6
+        deadline = time.time() + 7
         attempts = []
 
         def attempt(hosts):
@@ -487,13 +469,12 @@ class Spider(Spider):
                             % (adopted or "无（或 1 小时内已找过）"))
             if adopted:
                 text = attempt(adopted)
-        if diag:
-            with cls._lock:
-                cls._last_diag = {
-                    "path": path, "ts": time.time(),
-                    "ok": text is not None, "attempts": attempts,
-                    "stale_cache": bool(text is None and hit),
-                }
+        with cls._lock:
+            cls._last_diag = {
+                "path": path, "ts": time.time(),
+                "ok": text is not None, "attempts": attempts,
+                "stale_cache": bool(text is None and hit),
+            }
         if text is not None:
             return text
         return hit[1] if hit else ""
@@ -560,18 +541,15 @@ class Spider(Spider):
         return url
 
     def _proxy_pic(self, pic):
+        # 与 51吃瓜完全对齐：proxyUrl({'type': 'img', 'url': pic})
+        # 整串作 url 参数。不用 u/token 等自创参数——壳只透传
+        # type/url/siteKey，自创参数被丢弃时 localProxy 拿不到
+        # 地址、封面全 404（51 正常而本源无封面的根因）。
         pic = self._fix_url(pic)
         if not (pic or '').startswith('http'):
             return pic or ''
-        # 封面 URL 带 ?auth_key= 查询串：裸拼进 proxyUrl 时，壳端
-        # 若不编码参数，auth_key 会被当成独立参数截断；若编码，
-        # 又可能二次编码。整串 base64url 编成单参数 u（字母表
-        # A-Za-z0-9-_、无填充 '='），任何解析方式下都完整无损，
-        # localProxy 解码还原。51吃瓜封面无查询串，故裸拼无碍。
-        token = base64.urlsafe_b64encode(
-            pic.encode('utf-8')).decode('ascii').rstrip('=')
         try:
-            return self.proxyUrl({'type': 'img', 'u': token})
+            return self.proxyUrl({'type': 'img', 'url': pic})
         except Exception:
             pass
         try:
@@ -580,7 +558,8 @@ class Spider(Spider):
             proxy = ''
         if proxy:
             sep = '&' if '?' in proxy else '?'
-            return proxy + sep + 'type=img&u=' + token
+            return (proxy + sep + 'type=img&url='
+                    + urllib.parse.quote(pic, safe=''))
         return pic
 
     @classmethod
@@ -722,9 +701,7 @@ class Spider(Spider):
         return ""
 
     def _fetch_img(self, url):
-        # 图片专用头（浏览器 <img> 形态）；超时 (3, 10)：此前
-        # (2, 5) 比 51吃瓜的 (3, 8) 还紧，国内连 pic CDN 慢时
-        # 连接/首包超时即整屏无封面
+        # 图片专用头（浏览器 <img> 形态）；超时 (3, 8) 与 51吃瓜一致
         headers = dict(self.headers)
         headers["Accept"] = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
         headers["Sec-Fetch-Dest"] = "image"
@@ -733,7 +710,7 @@ class Spider(Spider):
         headers.pop("Sec-Fetch-User", None)
         headers.pop("Upgrade-Insecure-Requests", None)
         sess = self._session()
-        rsp = sess.get(url, headers=headers, timeout=(3, 10),
+        rsp = sess.get(url, headers=headers, timeout=(3, 8),
                        verify=False, stream=True,
                        proxies=sess.proxies or None)
         try:
@@ -783,8 +760,9 @@ class Spider(Spider):
                 cls._img_cache_bytes -= len(evicted[2])
 
     def _get_img(self, url):
-        """取解密后封面 (类型, 字节) 或 None：类级缓存 -> 在途
-        合并（预热线程与壳图片加载器同图只抓一次）-> 实抓解密。
+        """取解密后封面 (类型, 字节) 或 None：类级缓存 -> 实抓
+        解密，顺序执行、无后台线程/信号量/在途合并（与 51吃瓜
+        localProxy 直接抓图一致，仅多一层解密后缓存）。
         原图 JPEG 优先：部分壳图片加载器不渲染 WebP，WebP 版
         （同路径 .webp、无签名）仅作原图失败时的兜底。"""
         cls = type(self)
@@ -795,96 +773,55 @@ class Spider(Spider):
         with cls._lock:
             if time.time() - cls._img_fail.get(key, 0) < 8:
                 return None
-            event = cls._img_inflight.get(key)
-            if event is None:
-                event = threading.Event()
-                cls._img_inflight[key] = event
-                leader = True
-            else:
-                leader = False
-        if not leader:
-            event.wait(15)
-            hit = self._img_cache_get(key)
-            if hit:
-                return hit
-            return self._get_img(url) if event.is_set() else None
-        try:
-            candidates = [url]
-            p = urllib.parse.urlparse(url)
-            if (p.netloc in self._WEBP_HOSTS
-                    and re.search(r"\.(?:jpe?g|png|bmp)$", p.path, re.I)):
-                candidates.append(self._WEBP_BASE + p.path + ".webp")
-            with cls._img_sem:
-                for cand in candidates:
-                    try:
-                        content = self._fetch_img(cand)
-                    except Exception:
-                        continue
-                    if not content:
-                        continue
-                    if not self._img_type(content):
-                        content = self._decrypt_img(content) or b""
-                    ctype = self._img_type(content)
-                    if content and ctype:
-                        self._img_cache_put(key, ctype, content)
-                        return ctype, content
-            with cls._lock:
-                cls._img_fail[key] = time.time()
-            return None
-        finally:
-            with cls._lock:
-                cls._img_inflight.pop(key, None)
-            event.set()
-
-    def _prefetch_covers(self, pics):
-        """列表解析后后台预热首屏封面（前 9 张，约一屏）：壳图片
-        加载器随后请求时多为缓存命中或在途合并。只预热一屏，
-        纯 Python 解密抢 GIL，预热太多会拖慢分类/详情。"""
-        todo = []
-        for pic in pics[:9]:
-            pic = self._fix_url(pic)
-            if pic.startswith("http") and not self._img_cache_get(
-                    self._img_key(pic)):
-                todo.append(pic)
-        if not todo:
-            return
-        def work():
-            threads = []
-            for pic in todo:
-                t = threading.Thread(target=self._get_img, args=(pic,),
-                                     daemon=True)
-                t.start()
-                threads.append(t)
-            for t in threads:
-                t.join()
-        threading.Thread(target=work, daemon=True).start()
+        candidates = [url]
+        p = urllib.parse.urlparse(url)
+        if (p.netloc in self._WEBP_HOSTS
+                and re.search(r"\.(?:jpe?g|png|bmp)$", p.path, re.I)):
+            candidates.append(self._WEBP_BASE + p.path + ".webp")
+        for cand in candidates:
+            try:
+                content = self._fetch_img(cand)
+            except Exception:
+                continue
+            if not content:
+                continue
+            if not self._img_type(content):
+                content = self._decrypt_img(content) or b""
+            ctype = self._img_type(content)
+            if content and ctype:
+                self._img_cache_put(key, ctype, content)
+                return ctype, content
+        with cls._lock:
+            cls._img_fail[key] = time.time()
+        return None
 
     @staticmethod
     def _proxy_param_url(param):
-        """从 localProxy 参数还原封面 URL：优先 base64url 的 u；
-        兼容旧版 url 参数（反复 unquote 解二次编码；auth_key 被
-        壳端拆成独立参数时拼回去，不让签名丢失）。"""
-        token = str(param.get("u") or "")
-        if token:
-            try:
-                token = urllib.parse.unquote(token)
-                pad = "=" * (-len(token) % 4)
-                url = base64.urlsafe_b64decode(
-                    token + pad).decode("utf-8", "ignore")
-                if url.startswith("http"):
-                    return url
-            except Exception:
-                pass
-        url = str(param.get("url") or "")
+        """按 51吃瓜方式取 param['url'] 还原封面 URL。
+        封面带 ?auth_key= 查询串：壳若未编码 url 参数，auth_key
+        会被拆成独立参数（url 只剩 ? 前部分），把 type/url/
+        siteKey/do 之外的拆参按原样拼回，不让签名丢失；
+        url 被二次编码时反复 unquote 还原。"""
+        url = str((param or {}).get("url") or "")
         for _ in range(3):
             if url.startswith(("http://", "https://")) or "%" not in url:
                 break
             url = urllib.parse.unquote(url)
-        extra = [(k, v) for k, v in param.items()
-                 if k not in ("type", "url", "u", "siteKey", "do")
+        if not url.startswith("http"):
+            return url
+        extra = [(k, v) for k, v in (param or {}).items()
+                 if k not in ("type", "url", "siteKey", "do")
                  and v not in ("", None)]
-        if url.startswith("http") and extra:
-            sep = "&" if "?" in url else "?"
+        # url 里已有的参数不重复拼
+        have = set(re.findall(r"[?&]([^=&]+)=", url))
+        extra = [(k, v) for k, v in extra if k not in have]
+        if extra:
+            if url.endswith(("?", "&")):
+                sep = ""
+            elif "?" in url:
+                sep = "&"
+            else:
+                sep = "?"
             url += sep + "&".join(
                 "%s=%s" % (k, urllib.parse.quote(str(v), safe=""))
                 for k, v in extra)
@@ -912,7 +849,7 @@ class Spider(Spider):
         """三级兜底：data-src+alt -> src+alt/title -> href+h3 文本。
         卡片：<a href="/comic/index/detail?video_key=ID"><img data-src
         alt="标题"> 时长 </a> <h3>标题</h3>"""
-        videos, seen, pics = [], set(), []
+        videos, seen = [], set()
         levels = [
             re.compile(
                 r'href="/comic/index/(detail|avdetail)\?video_key=([A-Za-z0-9]+)"'
@@ -934,7 +871,6 @@ class Spider(Spider):
                     seen.add(vod_id)
                     block = page[m.end():m.end() + 600]
                     dm = re.search(r'(\d{1,2}:\d{2}(?::\d{2})?)', block)
-                    pics.append(pic)
                     videos.append({
                         "vod_id": vod_id,
                         "vod_name": title,
@@ -944,7 +880,6 @@ class Spider(Spider):
                 except Exception:
                     continue
             if len(videos) >= 5:
-                self._prefetch_covers(pics)
                 return videos
         if not videos:
             for m in re.finditer(
@@ -959,37 +894,7 @@ class Spider(Spider):
                 seen.add(vod_id)
                 videos.append({"vod_id": vod_id, "vod_name": title,
                                "vod_pic": "", "vod_remarks": ""})
-        if pics:
-            self._prefetch_covers(pics)
         return videos
-
-    def _prefetch_paths(self, paths):
-        """后台预取页面进缓存（分类第 1 页 / 下一页）：单线程
-        顺序抓，不与用户请求抢带宽；已缓存/正在预取的跳过。"""
-        cls = type(self)
-        todo = []
-        with cls._lock:
-            for path in paths:
-                hit = cls._cache.get(path)
-                fresh = hit and time.time() - hit[0] < cls._cache_ttl
-                if not fresh and path not in cls._prefetching:
-                    cls._prefetching.add(path)
-                    todo.append(path)
-        if not todo:
-            return
-        def work():
-            for path in todo:
-                with cls._lock:
-                    cls._prefetch_active.add(path)
-                try:
-                    self._fetch(path, diag=False)
-                except Exception:
-                    pass
-                finally:
-                    with cls._lock:
-                        cls._prefetching.discard(path)
-                        cls._prefetch_active.discard(path)
-        threading.Thread(target=work, daemon=True).start()
 
     def _list_result(self, page, videos, pg, context=""):
         if not videos:
@@ -1025,24 +930,15 @@ class Spider(Spider):
                 % (urllib.parse.quote(key), pg))
 
     # ---------- TVBox 接口 ----------
-    def _prefetch_main_categories(self):
-        # 后台预取主要分类第 1 页，点分类时多为缓存命中
-        self._prefetch_paths([
-            self._category_path(tid, 1)
-            for tid in ("v:new_update", "v:now_month_hot",
-                        "v:original", "av")])
-
     def homeContent(self, filter=False):
-        # list 与 homeVideoContent 同路径，顺带预热真实域名+缓存；
+        # list 与 homeVideoContent 同路径，顺带记住真实域名+缓存；
         # 失败时 list 放诊断卡，不静默空列表
         try:
             videos = self._parse_cards(
                 self._fetch("/comic/index/video?category=play&page=1"))
         except Exception:
             videos = []
-        if videos:
-            self._prefetch_main_categories()
-        else:
+        if not videos:
             videos = [self._diag_card("首页推荐")]
         return {
             "class": [{"type_id": t, "type_name": n}
@@ -1058,7 +954,6 @@ class Spider(Spider):
         except Exception:
             videos = []
         if videos:
-            self._prefetch_main_categories()
             return {"list": videos}
         return {"list": [self._diag_card("首页推荐")]}
 
@@ -1077,10 +972,6 @@ class Spider(Spider):
             videos = self._parse_cards(page)
         except Exception:
             page, videos = "", []
-        if videos and str(tid) != "av":
-            # 后台预取下一页，翻页多为缓存命中
-            self._prefetch_paths(
-                [self._category_path(str(tid), pg + 1)])
         return self._list_result(page, videos, pg,
                                  context="分类 %s 第%d页" % (tid, pg))
 
@@ -1101,10 +992,10 @@ class Spider(Spider):
 
     def _playback(self, video_id, referer_path):
         """POST /api/videos/{id}/playback 取 m3u8 + CDN 鉴权头。
-        多镜像轮换：总时限 6 秒、timeout(2, 2.5)、真实域名优先，
-        失败自动试下一个镜像；播放接口失败不拉黑域名（页面可能
-        仍可用）。尝试记录入诊断。"""
-        deadline = time.time() + 6
+        多镜像顺序轮换：总时限 7 秒、timeout(1.2, 2.2)、真实
+        域名优先，失败自动试下一个镜像；播放接口失败不拉黑域名
+        （页面可能仍可用）。尝试记录入诊断。"""
+        deadline = time.time() + 7
         sess = self._session()
         attempts = []
         for host in self._ordered_hosts():
@@ -1118,7 +1009,7 @@ class Spider(Spider):
                     host + "/api/videos/%s/playback" % video_id,
                     json={},
                     headers=dict(self.headers, Referer=host + referer_path),
-                    timeout=(2, max(0.8, min(2.5, rem - 0.5))),
+                    timeout=(1.2, max(0.8, min(2.2, rem - 0.4))),
                     verify=False, proxies=sess.proxies or None)
                 data = (rsp.json() or {}).get("data") or {}
                 real = self._host_of(rsp.url) or host
@@ -1171,15 +1062,8 @@ class Spider(Spider):
             path = "/comic/index/detail?video_key=" + vod_id
         title, pic = vod_id, ""
         video_id = vod_id if vod_id.isdigit() else ""
-        # 数字 ID 时播放接口与详情页并行请求，不再串行等两轮
-        play_box = {}
-        play_thread = None
-        if video_id:
-            def fetch_play():
-                play_box["url"] = self._playback(video_id, path)[0]
-            play_thread = threading.Thread(target=fetch_play,
-                                           daemon=True)
-            play_thread.start()
+        # 顺序请求：先详情页（拿标题/封面/videoId），再播放接口，
+        # 不起后台线程与前台抢 GIL/连接池
         try:
             page = self._fetch(path)
         except Exception:
@@ -1208,10 +1092,7 @@ class Spider(Spider):
             if m:
                 pic = html.unescape(m.group(1))
         play_url = ""
-        if play_thread is not None:
-            play_thread.join(7)
-            url = play_box.get("url") or ""
-        elif video_id:
+        if video_id:
             url, _ = self._playback(video_id, path)
         else:
             url = ""
