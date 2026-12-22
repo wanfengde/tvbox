@@ -157,8 +157,10 @@ class Spider(Spider):
     _PAGE_CACHE_MAX = 48  # 覆盖全部类目来回切换；每页<200KB
 
     def _cacheable(self, path):
+        # 详情页一并短缓存：重复点开/返回秒回（45s，m3u8 无签名过期）
         return ('/category/' in path or '/vod/show/' in path
-                or '/vod/search' in path or path == '/')
+                or '/vod/search' in path or '/archives/' in path
+                or '/search/' in path or path == '/')
 
     def _fetch(self, path):
         self._diag = []
@@ -223,6 +225,20 @@ class Spider(Spider):
                     if over:
                         continue
                     text = b''.join(chunks).decode('utf-8', 'ignore')
+                    low = text[:4000].lower()
+                    if text and ('just a moment' in low
+                                 or 'cf-challenge' in low
+                                 or 'checkpoint' in low
+                                 or not any(k in text for k in (
+                                     'post-card', '/archives/',
+                                     'data-config', '.m3u8'))):
+                        # 验证页/无效页不缓存、不当成功：快速重试一次
+                        self._diag.append('%s 无效页' % urlparse(host).netloc)
+                        if not retried_main and host == self.hosts[0] \
+                                and time.monotonic() - attempt_start < 2:
+                            retried_main = True
+                            queue.insert(0, host)
+                        continue
                     if text:
                         type(self)._good_host = host
                         if self._cacheable(path):
@@ -425,7 +441,7 @@ class Spider(Spider):
 
     def _play_header(self):
         return json.dumps({'User-Agent': self.headers.get('User-Agent', ''),
-                           'Referer': self.host + '/'})
+                           'Referer': self._cur_host() + '/'})
 
     def playerContent(self, flag, id, vipFlags=None):
         # parse:0 直链秒出，无探测、不回抓详情页
@@ -542,8 +558,14 @@ class Spider(Spider):
     def localProxy(self, param=None):
         # 四元组 [状态, MIME, bytes, 头]；no-store 防壳缓存失败/旧图，
         # 重复出图靠后端缓存+singleflight 秒回（单线程排队不堵）
-        url = (param or {}).get('url', '') if isinstance(param, dict) else ''
-        if not url:
+        try:
+            if isinstance(param, str):
+                param = json.loads(param)
+            param = dict(param or {})
+        except Exception:
+            param = {}
+        url = str(param.get('url') or '')
+        if param.get('type') not in (None, '', 'img') or not url:
             return [404, 'text/plain', b'', {'Cache-Control': 'no-store',
                                              'Content-Length': '0'}]
         hit = self._fetch_img(url)

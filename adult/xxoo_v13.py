@@ -274,7 +274,7 @@ class Spider(Spider):
    if 'img12345.com' in url:
     cands=[url]
    else:
-    cands=[self._weserv(url),self._weserv(url,'wsrv.nl'),url]
+    cands=[url,self._weserv(url),self._weserv(url,'wsrv.nl')]
    if url.startswith('https://'):
     cands.append('http://'+url[8:])
    import requests

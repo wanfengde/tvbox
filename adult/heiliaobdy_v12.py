@@ -57,7 +57,7 @@ def _aes(data,key,iv):
 class Spider(Spider):
  _C={};_R={};_G='';_B={};_F={};_SE=None;_SI=None;_L=threading.Lock();_IS=threading.BoundedSemaphore(6)
  NAME='黑料不打烊';CP='heiliaobdyv8:';IK=b'f5d965df75336270';IV=b'97b60394abc2fbe1';DS='.html';ROOT=0;IDX=0;RF='https://hl365.com/'
- HS='b2.xageuhah.cc a1.xageuhah.cc 5npw2.jfjbljmc.cc hl365.com'.split()
+ HS='b2.hugatbft.cc a1.hugatbft.cc 5npw2.hugatbft.cc b2.xageuhah.cc a1.xageuhah.cc 5npw2.jfjbljmc.cc hl365.com'.split()
  CL=[tuple(x.split(':'))for x in'24hcg:今日看料|mrds:每日大赛|hlda:黑料大事|rgtj:热门吃瓜|mrrg:每日热瓜|fcns:反差女神|whhl:网红吃瓜|thdq:探花大全|whzj:网黄专辑|mxbg:明星吃瓜|avjs:AV解说|pmv:PMV混剪|swdj:成人短剧|youxuan:优选投放|lydt:撸友看片|hlzt:黑料杂谈|qgzq:原创投稿|wyxs:性爱技巧|gcmw:官场秘闻|mrst:禁播动漫'.split('|')]
  BL=tuple('萝莉|幼女|未成年|童颜|少女|学生|校园|偷拍|偷窥|监控|乱伦|强奸|换脸|去衣|私拍流出|私密视频流出|视频泄密|广告|推广|点击下载|下载APP|官方入口|注册送|海角|厕拍'.split('|'))
  UA='Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36'

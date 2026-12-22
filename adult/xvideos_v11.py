@@ -31,7 +31,7 @@ class Spider(Spider):
  def init(self,extend=''):
   self.hosts=list(self.HOSTS)
   self.host=self.hosts[0]
-  self.headers={'User-Agent':self.UA,'Accept':'text/html,*/*;q=0.8','Accept-Language':'zh-CN,zh;q=0.9,en;q=0.8'}
+  self.headers={'User-Agent':self.UA,'Accept':'text/html,*/*;q=0.8','Accept-Language':'zh-CN,zh;q=0.9,en;q=0.8','Accept-Encoding':'gzip'}
   self.REFERER=self.host+'/'
   try:
    if isinstance(extend,dict):

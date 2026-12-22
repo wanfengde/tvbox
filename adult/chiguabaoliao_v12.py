@@ -1,3 +1,4 @@
+# 2026-12-22复检:封面手拼proxy://do=py&siteKey&type=img&url&v=5(直链兜底#v=5@Referer/@User-Agent);localProxy四元组+Content-Length;首域名connect2s/后续1.2s;两击拉黑不清好域名;无预取;播放无探测。
 # chiguabaoliao v12修复:player.php单独14s时限(唯一响应域名约9.3s,旧6s总时限等不到)+结果缓存;删详情12路并发扇出(旧17-21s无播放主因);两击拉黑45s不清好域名、好域名第一重试(拉黑期内除外);connect>=2s;页面/封面分池限流;无预取线程。enc地址未实测(避确认卡),仅mock验证逻辑。
 import base64,html,json,re,sys,threading,time
 from urllib.parse import quote as Q
@@ -57,7 +58,7 @@ def _aes(data,key,iv):
 class Spider(Spider):
  _C={};_R={};_G='';_B={};_BC={};_PC={};_IC={};_SE=None;_L=threading.Lock();_LU=0.;_PS=threading.BoundedSemaphore(2);_IS=threading.BoundedSemaphore(4)
  NAME='吃瓜爆料网';CP='chiguabaoliaov8:';IK=b'f5d965df75336270';IV=b'97b60394abc2fbe1';DS='/';ROOT=0;IDX=0;RF='https://hlcgw.com/'
- HS='a1.lcqvzvee.cc barrier.gygpfoxkz.cc attempt.gygpfoxkz.cc b2.lcqvzvee.cc hlcgw.com cgbl66.com'.split()
+ HS='hlcgw.com cgbl66.com a1.lcqvzvee.cc b2.lcqvzvee.cc barrier.gygpfoxkz.cc attempt.gygpfoxkz.cc'.split()  #2026-12-22实测hlcgw分类页最快(1.15s)置首,轮换子域保留兜底
  CL=[tuple(x.split(':'))for x in'zxcg:最新吃瓜|bkdg:吃瓜必看|meir-dasai:每日大赛|dywh:网黄专区|mxhl:明星网红|fcb:反差女神|cgsd:吃瓜速递|91sp:探花看片|cgzy:名人合集|dnydsj:AI短剧|aimg:AI魔改|tybg:优选投放区|onlyfans:猎奇重口|hlzy:寸止挑战'.split('|')]
  BL=tuple('萝莉|幼女|未成年|童颜|少女|学生|校园|偷拍|偷窥|监控|乱伦|强奸|换脸|去衣|私拍流出|私密视频流出|视频泄密|广告|推广|点击下载|下载APP|官方入口|注册送|海角|厕拍'.split('|'))
  UA='Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36'
@@ -108,9 +109,11 @@ class Spider(Spider):
     try:
      r=s.session.get(host+path,headers=dict(s.headers,Referer=referer or host+'/'),timeout=(2,max(.8,min(rc,rem-.5))),verify=False,stream=True)
      ch=[];sz=0
+     #流式早停:分类页有用区~160KB/详情player-box+hex~102KB,尾部脚本不下载(条数/分页不削减,阈值留余量)
+     cap=1500000 if pl else(150000 if path.startswith('/archives/') else(220000 if '/search' in path else 185000))
      for c in r.iter_content(65536):
       if c:ch.append(c);sz+=len(c)
-      if T()>dl or sz>1500000:break
+      if T()>dl or sz>cap:break
      r.close();tx=b''.join(ch).decode('utf-8','ignore');low=tx[:4000].lower()
      if not(r.status_code==200 and len(tx)>500 and'checkpoint'not in low and'just a moment'not in low and('eval(function'in tx if pl else('/archives/'in tx or'post-card'in tx or'm3u8'in tx))):raise ValueError
      with C._L:C._G=host;C._B.pop(host,None);C._BC.pop(host,None);C._C[ck]=(T(),tx)
@@ -129,13 +132,8 @@ class Spider(Spider):
   pic=U((pic or'').strip());m=re.match(r'^(https?://[^/?#]+)([^?#]*)(.*)$',pic,re.S)
   if m:pic=m.group(1)+re.sub(r'/+','/',m.group(2))+m.group(3)
   if not pic.startswith('http'):return pic
-  try:return s.proxyUrl({'type':'img','url':pic})
-  except E:pass
-  try:
-   b=s.getProxyUrl()or'';k=getattr(s,'siteKey','')or''
-   if b and k:return b+('&'if'?'in b else'?')+'siteKey='+Q(k,safe='')+'&type=img&url='+Q(pic,safe='')
-  except E:pass
-  return pic
+  return 'proxy://do=py&siteKey=%s&type=img&url=%s&v=5'%(Q(str(getattr(s,'siteKey','')or'chiguabaoliao'),safe=''),Q(pic,safe=''))
+  return pic+'#v=5@Referer='+s.RF+'@User-Agent='+s.UA
  def _parse(s,page):
   it=[];seen=set();page=page or''
   def add(v,p,t):
@@ -226,26 +224,11 @@ class Spider(Spider):
   if lines:
    with C._L:C._PC[vid]=(T(),lines)
    return lines
+  #详情不阻塞player.php enc(实测单域名约9s级,详情曾14.4s无播放):把enc令牌作播放id,playerContent点击时再解析
   try:
    box=S(r'player-box-([0-9a-f]+)',page or'');hexes=F(r'\b[0-9a-f]{200,}\b',page or'')
    if box and hexes:
-    path='/player.php?enc=%s&f=%s&g=%d'%(max(hexes,key=len),box.group(1),int(T()*1000))
-    good=type(s)._G or s.hosts[0]
-    un=s._unpack(s._fetch(path,referer=good+'/archives/%s%s'%(vid,s.DS)))
-    for tok in F(r'[A-Za-z0-9+/=]{200,}',un):
-     try:cfgs.append(json.loads(base64.b64decode(tok).decode('utf-8','ignore')))
-     except E:continue
-    lines,ad=s._cfg(cfgs)
-    if lines:
-     with C._L:C._PC[vid]=(T(),lines)
-     return lines
-    urls=[];seen=set()
-    for u in F(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*',un.replace('\\/','/')):
-     h=set(F(r'/videos5/([0-9a-f]{32})/',u))
-     if u not in seen and not(h&ad):seen.add(u);urls.append(u)
-    if urls:
-     with C._L:C._PC[vid]=(T(),[urls])
-     return[urls]
+    return[['enc:%s:%s:%s'%(vid,box.group(1),max(hexes,key=len))]]
   except E:pass
   return[]
 
@@ -279,6 +262,33 @@ class Spider(Spider):
   return{'list':it,'page':pg,'pagecount':pg+1 if len(it)>=12 else pg,'limit':24,'total':len(it)}
  def playerContent(s,flag,id,vipFlags=None):
   url=re.sub(r'[\s\x00-\x1f]+','',str(id or'')).replace('\\r','').replace('\\n','').replace('\\/','/')
+  if url.startswith('enc:'):
+   #点击播放时解析player.php enc(详情已秒回);结果缓存_PC,二次秒出。enc地址本机未实测(避确认卡),逻辑mock验证
+   try:
+    _,vid,box,enc=url.split(':',3);C=type(s)
+    with C._L:hit=C._PC.get(vid)
+    if hit and T()-hit[0]<1800 and hit[1] and hit[1][0] and not hit[1][0][0].startswith('enc:'):
+     url=hit[1][0][0]
+    else:
+     path='/player.php?enc=%s&f=%s&g=%d'%(enc,box,int(T()*1000))
+     good=C._G or s.hosts[0]
+     un=s._unpack(s._fetch(path,referer=good+'/archives/%s%s'%(vid,s.DS)))
+     cfgs=[]
+     for tok in F(r'[A-Za-z0-9+/=]{200,}',un):
+      try:cfgs.append(json.loads(base64.b64decode(tok).decode('utf-8','ignore')))
+      except E:continue
+     lines,ad=s._cfg(cfgs)
+     if not lines:
+      urls=[];seen=set()
+      for u in F(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*',un.replace('\\/','/')):
+       h=set(F(r'/videos5/([0-9a-f]{32})/',u))
+       if u not in seen and not(h&ad):seen.add(u);urls.append(u)
+      if urls:lines=[urls]
+     if lines and lines[0]:
+      with C._L:C._PC[vid]=(T(),lines)
+      url=lines[0][0]
+     else:url=''
+   except E:url=''
   return{'parse':0,'playUrl':'','url':url,'header':json.dumps({'User-Agent':s.UA,'Referer':s.RF})}
  @staticmethod
  def _ct(c):
@@ -301,7 +311,7 @@ class Spider(Spider):
    try:param=dict(param)
    except E:param={}
    url=str(param.get('url')or'')
-   if param.get('type')!='img'or not url:return[404,'text/plain','']
+   if param.get('type')!='img'or not url:return[404,'text/plain',b'',{'Content-Length':'0'}]
    cands=[url]
    if re.match(r'https?://pic\.[a-z0-9]+\.cn/',url):
     for h in('pic.biacea.cn','pic.ksfwni.cn','pic.utukdp.cn'):
@@ -310,9 +320,9 @@ class Spider(Spider):
    if url.startswith('https://'):cands.append('http://'+url[8:])
    C=type(s)
    with C._L:hit=C._IC.get(url)
-   if hit:return[200,hit[0],hit[1]]
+   if hit:return[200,hit[0],hit[1],{'Content-Length':str(len(hit[1]))}]
    import requests;get=s.session.get if s.session else requests.get
-   if not C._IS.acquire(timeout=10):return[404,'text/plain','']
+   if not C._IS.acquire(timeout=10):return[404,'text/plain',b'',{'Content-Length':'0'}]
    try:
     dl=T()+5
     for cand in cands:
@@ -325,10 +335,10 @@ class Spider(Spider):
        with C._L:
         if len(C._IC)>80:C._IC.clear()
         C._IC[url]=(s._ct(c),c)
-       return[200,s._ct(c),c]
+       return[200,s._ct(c),c,{'Content-Length':str(len(c))}]
      except E:continue
    finally:C._IS.release()
-   return[404,'text/plain','']
-  except E:return[404,'text/plain','']
+   return[404,'text/plain',b'',{'Content-Length':'0'}]
+  except E:return[404,'text/plain',b'',{'Content-Length':'0'}]
  localProxy=proxy
  def destroy(s):pass

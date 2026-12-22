@@ -1,3 +1,4 @@
+# 2026-12-22复检:封面手拼proxy://do=py&siteKey&type=img&url&v=5(直链兜底#v=5@Referer/@User-Agent);localProxy四元组+Content-Length;首域名connect2s/后续1.2s;两击拉黑不清好域名;无预取;播放无探测。
 # 排查组D修复(2026-12-22): 删预取/后台线程;两击才拉黑45s;好域名钉首位并第一重试;封面proxyUrl({'type':'img','url':pic})+独立封面池(3并发限流);播放parse0无探测;页面超时收紧/最多5镜像。
 # 一起草 v11 瘦身(2026-12-21): 逻辑/镜像/封面链/过滤不变,预取只预首屏6类+20s预算 封面改直连原图+@Referer后缀,proxy仅兜底(候选直连优先)
 import base64
@@ -17,13 +18,13 @@ class Spider(Spider):
   _FAIL={}
   _FAIL_AT={}
   _PIC_SESSION=None
-  _PIC_SEM=threading.BoundedSemaphore(3)
+  _PIC_SEM=threading.BoundedSemaphore(4)
   _SESSION=None
   _LOCK=threading.Lock()
   _PREFETCHED=False
   _LAST_USER=0.0
   _BUSY=0
-  HOSTS=('https://17ca.tv','https://17c.tw')
+  HOSTS=('https://17c.tw','https://17ca.tv')  #与ext一致首位
   CLASSES=[('1','国产'),('2','日韩'),('3','欧美'),('4','伦理'),('6','另类'),('9','短剧'),('11','国产自拍'),('13','探花现场'),('15','国产av'),('16','福利姬'),('12','吃瓜黑料'),('18','成人主播'),('20','JAV自拍'),('21','中文字幕'),('19','无码中字'),('22','jav无码'),('23','AV解说'),('24','欧美大片'),('25','黑人专区'),('26','留学生'),('27','港台三级'),('28','日韩三级'),('29','欧美三级'),('51','东南亚三级'),('34','伪娘'),('32','男同GAY'),('33','女同百合'),('35','SM重口'),('45','东南亚'),('36','AI短剧'),('46','成人漫剧'),('37','明星AI魔改')]
   BLOCK=('萝莉','幼女','未成年','童颜','少女','学生','偷拍','监控','换脸','强奸','迷奸','乱伦','AI去衣','去衣','私拍流出','视频泄密')
   ANCHORS=('/v/','.m3u8')
@@ -64,7 +65,6 @@ class Spider(Spider):
       cls._FAIL[host]=cls._FAIL.get(host,0)+1
       if cls._FAIL[host]>=2:
         cls._BAD[host]=time.time()+45
-        if cls._GOOD==host: cls._GOOD=''
   def _fetch(self,path,user=True,referer_path=None):
     cls=type(self)
     if user:
@@ -97,12 +97,13 @@ class Spider(Spider):
     deadline=time.time()+(7 if user else 3.5)
     read_cap=1.8 if user else 1.1
     _try=hosts[:5]
+    if len(_try)<4: _try=_try+_try[:1]  #仅2域名:首域名抖动后在时限内重试一次,防双抖即空
     if cls._GOOD and _try and _try[0]==cls._GOOD: _try=[_try[0]]+_try
-    for host in _try:
+    for _i,host in enumerate(_try):
       remain=deadline-time.time()
       if remain<1.0: break
       try:
-        r=self.session.get(host+path,headers=dict(self.headers,Referer=host+(referer_path or '/'),Origin=host),timeout=(0.8,max(0.8,min(read_cap,remain-0.5))),verify=False)
+        r=self.session.get(host+path,headers=dict(self.headers,Referer=host+(referer_path or '/'),Origin=host),timeout=((2.0 if _i==0 else 1.2),max(0.8,min(read_cap,remain-0.5))),verify=False)
         r.encoding='utf-8'
         text=r.text or ''
         low=text[:4000].lower()
@@ -154,35 +155,35 @@ class Spider(Spider):
     return{'page':pg,'pagecount':pg+1 if items else pg,'limit':24,'total':len(items),'list':items}
   def _pic_get(self,cand):
     cls=type(self)
-    if not cls._PIC_SEM.acquire(timeout=3): raise Exception('pic busy')
+    if not cls._PIC_SEM.acquire(timeout=6): raise Exception('pic busy')
     try:
       import requests
       with cls._LOCK:
         if cls._PIC_SESSION is None:
           cls._PIC_SESSION=requests.Session()
           try:
-            ad=requests.adapters.HTTPAdapter(pool_connections=2,pool_maxsize=3,max_retries=0)
+            ad=requests.adapters.HTTPAdapter(pool_connections=4,pool_maxsize=4,max_retries=0)
             cls._PIC_SESSION.mount('http://',ad);cls._PIC_SESSION.mount('https://',ad)
           except Exception: pass
-      return cls._PIC_SESSION.get(cand,headers={'User-Agent':getattr(self,'UA',''),'Referer':getattr(self,'REFERER',''),'Accept':'image/jpeg,image/png,image/*'},timeout=(0.8,2.0),verify=False)
+      return cls._PIC_SESSION.get(cand,headers={'User-Agent':getattr(self,'UA',''),'Referer':getattr(self,'REFERER',''),'Accept':'image/jpeg,image/png,image/*'},timeout=(1.5,2.5),verify=False)
     finally: cls._PIC_SEM.release()
   def proxy(self,param):
     try:
       if isinstance(param,str): param=json.loads(param)
       param=param or{}
       url=str(param.get('url','') or '').split('@Referer=')[0]
-      if param.get('type')!='img'or not url: return[404,'text/plain','',{}]
+      if param.get('type')!='img'or not url: return[404,'text/plain',b'',{'Content-Length':'0'}]
       for cand in self._pic_candidates(url):
         try:
           r=self._pic_get(cand)
           c=r.content or b''
-          if c[:3]==b'\xff\xd8\xff': return[200,'image/jpeg',c,{}]
-          if c[:8]==b'\x89PNG\r\n\x1a\n': return[200,'image/png',c,{}]
-          if c[:4]==b'GIF8': return[200,'image/gif',c,{}]
-          if c[:4]==b'RIFF'and c[8:12]==b'WEBP': return[200,'image/webp',c,{}]
+          if c[:3]==b'\xff\xd8\xff': return[200,'image/jpeg',c,{'Content-Length':str(len(c))}]
+          if c[:8]==b'\x89PNG\r\n\x1a\n': return[200,'image/png',c,{'Content-Length':str(len(c))}]
+          if c[:4]==b'GIF8': return[200,'image/gif',c,{'Content-Length':str(len(c))}]
+          if c[:4]==b'RIFF'and c[8:12]==b'WEBP': return[200,'image/webp',c,{'Content-Length':str(len(c))}]
         except Exception: continue
-      return[404,'text/plain','',{}]
-    except Exception: return[404,'text/plain','',{}]
+      return[404,'text/plain',b'',{'Content-Length':'0'}]
+    except Exception: return[404,'text/plain',b'',{'Content-Length':'0'}]
   localProxy=proxy
   def _pic_candidates(self,url):
     out=[url]
@@ -201,8 +202,8 @@ class Spider(Spider):
     pic=html.unescape((pic or '').strip()).split('@Referer=')[0]
     if pic.startswith('//'): pic='https:'+pic
     if not pic.startswith('http') or 'do=py' in pic: return pic
-    try: return self.proxyUrl({'type':'img','url':pic})
-    except Exception: return pic
+    try: return 'proxy://do=py&siteKey=%s&type=img&url=%s&v=5'%(quote(str(getattr(self,'siteKey','')or'yiqicao'),safe=''),quote(pic,safe=''))
+    except Exception: return pic+'#v=5@Referer='+(getattr(self,'REFERER','')or self.host+'/')+'@User-Agent='+self.UA
   def _parse_list(self,page_html):
     items,seen=[],set()
     pat=re.compile(r'href="/v/(\d+)-1-1/">\s*<div class="poster[\s\S]{0,500}?'r'data-src="([^"]+)"\s+alt="([^"]*)"')

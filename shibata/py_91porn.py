@@ -3,9 +3,12 @@
 
 极简请求层（照 GitHub 成熟 py 源的单 host 写法）：
 - 单 host 优先：ext 或默认大陆 .cc 镜像为唯一主 host；本次请求失败
-  才顺序试下一个候选，下次请求仍从主 host 开始。无拉黑/冷却/负缓存/
-  好域名/熔断等跨请求状态机，无预取/竞速/后台线程/封面闸。
-- timeout=15 宽松，无总时限 deadline、无镜像预算；分类一次请求出列表，
+  才顺序试下一个候选。仅记住上次成功 host（含跳转终点）下次排
+  第一重试，全部候选保留依次 fallback；无拉黑/冷却/负缓存/熔断，
+  无预取/竞速/后台线程/封面闸。好 host 遇 502/503/429 抖动原地
+  重试一次再 fallback，超时/连接失败不重试直接切下一候选。
+- timeout=(5,15) 连接/读分离：死镜像 5 秒切走不串行烧 15 秒，
+  慢正文仍宽松；无总时限 deadline；分类一次请求出列表，
   homeContent 秒回静态分类不抓站，playerContent 直接 parse:0 不探测。
 - 不削减内容：列表全量（站内一页约 23 条，不截断）、分类全量、
   封面全量解密，不减条数、不置空封面。
@@ -123,7 +126,9 @@ class Spider(Spider):
     _WEBP_BASE = "https://new2.hfdqcn.cn"
     _WEBP_HOSTS = ("pic.hfdqcn.cn", "new.hfdqcn.cn", "image.hfdqcn.cn")
     # 类级状态仅此几项且全部有界 LRU（逐出最旧、不整清），
-    # 不记失败、不记域名状态；锁只护字典，不护网络/解密
+    # 不记失败；仅记上次成功 host 钉首位；锁只护字典，不护网络/解密
+    _good_host = None  # 页面上次成功 host/跳转终点，下次第一重试
+    _play_host = None  # 播放接口上次成功原始镜像（跳转终点 POST 会挂）
     _lock = threading.Lock()
     _sess = None           # 页面 Session（与封面分池）
     _img_sess = None       # 封面 Session
@@ -155,8 +160,8 @@ class Spider(Spider):
         except Exception:
             pass
         self._capture_proxies()
-        # 只定本次实例的 host 顺序，不读写任何类级域名状态：
-        # 壳每请求重建实例/重 init 也不会把顺序改乱
+        # 本次实例 host 顺序：默认候选全保留，好 host 在 init
+        # 末尾钉首位（见下），壳重建实例/重 init 仍第一重试
         self.hosts = list(type(self)._default_hosts)
         self.headers = dict(type(self).headers)
         self.header = self.headers
@@ -187,12 +192,19 @@ class Spider(Spider):
         if ext_hosts:
             self.hosts = ext_hosts + [h for h in self.hosts
                                       if h not in ext_hosts]
+        # 好域名钉首位：主镜像每次 302 跳转终点/上次成功镜像
+        # 第一重试，省每分类一次跳转；死时 5 秒切回 ext/候选，
+        # 成功后更新好 host。候选一个不删、不拉黑
+        self._base_hosts = list(self.hosts)  # 原始镜像，播放接口只走这些
+        good = type(self)._good_host
+        if good:
+            self.hosts = [good] + [h for h in self.hosts if h != good]
         self.host = self.hosts[0]
         self.headers["Referer"] = self.host + "/"
         if cookie:
             self.headers["Cookie"] = cookie
 
-    # ---------- 请求：单 host 优先，失败顺序试下一个，无状态 ----------
+    # ---------- 请求：单 host 优先，失败顺序试下一个 ----------
     def _make_session(self, maxsize):
         import requests
         sess = requests.Session()
@@ -267,36 +279,67 @@ class Spider(Spider):
                 or "_detail_" in text or "/comic/" in text)
 
     def _fetch(self, path):
-        """一次请求出页面：主 host 失败才试下一个候选，timeout=15，
-        无总时限；失败不记录，下次仍从主 host 开始。"""
+        """一次请求出页面：好/主 host 失败才试下一个候选，
+        timeout=(5,15) 死镜像快切；好 host 502/503/429 抖动
+        原地重试一次；成功记好 host（含跳转终点）钉首位。"""
         sess = self._page_session()
-        for host in self.hosts:
+        queue = list(self.hosts)
+        tried, retried_good = set(), False
+        while queue:
+            host = queue.pop(0)
+            if host in tried:
+                continue
+            tried.add(host)
             try:
                 with sess.get(host + path,
                               headers=dict(self.headers,
                                            Referer=host + "/"),
-                              timeout=15, verify=False,
+                              timeout=(5, 15), verify=False,
                               proxies=sess.proxies or None) as rsp:
+                    status = rsp.status_code
+                    final = rsp.url or ""
                     text = (rsp.content.decode("utf-8", "ignore")
-                            if rsp.status_code == 200 else "")
+                            if status == 200 else "")
             except Exception:
                 continue
+            if status != 200:
+                if (status in (429, 502, 503, 504)
+                        and host == self.hosts[0]
+                        and not retried_good):
+                    retried_good = True
+                    tried.discard(host)
+                    queue.insert(0, host)
+                continue
             if self._valid_page(text):
+                fp = urllib.parse.urlparse(final)
+                good = (fp.scheme + "://" + fp.netloc
+                        if fp.netloc else host)
+                type(self)._good_host = good
+                self.host = good
+                if good in self.hosts:
+                    self.hosts.remove(good)
+                self.hosts.insert(0, good)
                 return text
         return ""
 
     def _playback(self, video_id, referer_path):
         """POST /api/videos/{id}/playback 取 m3u8 + CDN 鉴权头，
-        主 host 失败顺序试下一个，timeout=15，无总时限。"""
+        好/主 host 失败顺序试下一个，timeout=(5,15) 死镜像快切。
+        只走原始镜像：页面跳转终点（如 box.*）POST 播放接口
+        实测挂满读超时，绝不拿页面好 host 打播放。"""
         sess = self._page_session()
-        for host in self.hosts:
+        base = list(getattr(self, "_base_hosts", None) or self.hosts)
+        play_good = type(self)._play_host
+        if play_good in base:
+            base = [play_good] + [h for h in base if h != play_good]
+        for host in base:
             try:
                 with sess.post(
                         host + "/api/videos/%s/playback" % video_id,
                         json={},
                         headers=dict(self.headers,
                                      Referer=host + referer_path),
-                        timeout=15, verify=False,
+                        timeout=(5, 15), verify=False,
                         proxies=sess.proxies or None) as rsp:
                     data = (json.loads(rsp.content.decode(
                         "utf-8", "ignore")) or {}).get("data") or {}
@@ -306,6 +349,7 @@ class Spider(Spider):
             url = streams.get("main") or streams.get("hevc") or ""
             if not url.startswith("http"):
                 continue
+            type(self)._play_host = host
             headers = {"User-Agent": self.headers["User-Agent"],
                        "Referer": host + "/"}
             cdn = data.get("cdn") or {}

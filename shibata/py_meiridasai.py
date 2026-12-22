@@ -23,7 +23,14 @@ _AD_RE = re.compile(r'(广告|推广|棋牌|博彩|赌场|彩票|开户|注册�
 class Spider(Spider):
     # 候选 host：真实内容镜像在前，入口/海外垫底。仅作顺序 fallback
     # 列表，每次请求从第一个（或 ext）开始试，不做任何状态记忆。
+    # 2026-12-22 实测：旧 15 镜像全 301 跳新域名（冷启动多付
+    # 0.5-1.6s 跳转链）；下列 nuuyetyb 直连 200 且解析 21 条，
+    # 排最前。旧镜像不撤下、留作轮换发现 fallback（301 跟随
+    # 后自动钉新 host）。域名会再轮换，以类级好 host 为准。
     _mirror_hosts = [
+            'https://bkua2.nuuyetyb.cc', 'https://lv3y2.nuuyetyb.cc',
+            'https://d4sk2.nuuyetyb.cc', 'https://brush.nuuyetyb.cc',
+            'https://c1dek.nuuyetyb.cc',
             'https://lv3y2.vidbwpqjp.cc', 'https://barrier.vidbwpqjp.cc',
             'https://3recl.vidbwpqjp.cc', 'https://bottle.vidbwpqjp.cc',
             'https://angry.vidbwpqjp.cc', 'https://aid.vidbwpqjp.cc',
@@ -108,6 +115,13 @@ class Spider(Spider):
         # （只返回跳转页），仍留在候选列表原位作 fallback。
         if ext and ext not in self._entry_hosts:
             self.hosts = [ext] + [h for h in self.hosts if h != ext]
+        good = type(self)._good_host
+        if good and good not in self._entry_hosts:
+            # 上次成功 host 钉首位第一重试（ext 真实域名仍在其前）
+            rest = [h for h in self.hosts if h != good]
+            self.hosts = ([self.hosts[0], good] + rest[1:]
+                          if ext and ext not in self._entry_hosts
+                          else [good] + rest)
         self.host = self.hosts[0]
         self.headers = self._make_headers(self.host)
         # 类级共享连接池：init 不重建 Session/连接池，壳反复
@@ -144,10 +158,24 @@ class Spider(Spider):
             path = p.path + (('?' + p.query) if p.query else '')
         if not path.startswith('/'):
             path = '/' + path
+        cacheable = path.startswith(('/category/', '/archives/',
+                                      '/search/'))
+        if cacheable:
+            with type(self)._page_cache_lock:
+                hit = type(self)._page_cache.get(path)
+            if hit and hit[0] > time.monotonic():
+                return hit[1]
         queue = list(self.hosts)
         tried = set()
         retried_good = False
+        # 总时限封顶：24 候选全黑洞时串行连接超时最坏 ~84s 转圈；
+        # 好 host 钉首位、直连镜像在前 5，18s 足够试完有效候选，
+        # 超限快速出诊断项不挂死（不拉黑，下次仍从好 host 试）
+        deadline = time.monotonic() + 18
         while queue:
+            remain = deadline - time.monotonic()
+            if remain < 1:
+                break
             host = queue.pop(0)
             if host in tried:
                 continue
@@ -156,7 +184,7 @@ class Spider(Spider):
                 with self.session.get(
                         host + path,
                         headers=dict(self.headers, Referer=host + '/'),
-                        timeout=(5, 15), verify=False,
+                        timeout=(min(3.5, remain), min(12, remain)), verify=False,
                         proxies=self.session.proxies or None) as rsp:
                     if rsp.status_code != 200:
                         # 好 host 遇 502/503/429 抖动原地重试一次，
@@ -181,10 +209,19 @@ class Spider(Spider):
                 fp = urlparse(final)
                 if fp.netloc:
                     self.host = fp.scheme + '://' + fp.netloc
-                    # 好域名钉首位：下次请求第一重试，不再先撞死镜像
+                    # 好域名钉首位+类级记忆：下次/换实例第一重试，
+                    # 不再先撞死镜像或重付 301 跳转链
+                    type(self)._good_host = self.host
                     if self.host in self.hosts:
                         self.hosts.remove(self.host)
                     self.hosts.insert(0, self.host)
+                if cacheable:
+                    with type(self)._page_cache_lock:
+                        type(self)._page_cache[path] = (
+                            time.monotonic() + 45, text)
+                        while len(type(self)._page_cache) > 48:
+                            type(self)._page_cache.pop(
+                                next(iter(type(self)._page_cache)), None)
                 return text
             # 入口跳转页（小页面带外链）：本请求内跟跳一次，不记状态
             if len(text) < 2000:
@@ -236,6 +273,9 @@ class Spider(Spider):
     _img_session = None
     _aes_tables = None
     _aes_backend = 'unset'
+    _good_host = None        # 类级好 host：换实例/re-init 不重付跳转/死镜像
+    _page_cache = {}         # path -> (过期时刻, html)，短 TTL 秒回
+    _page_cache_lock = threading.Lock()
 
     # 新壳（海阔/fongmi oktv5.6.0）封面形态，APK 实证：
     # vod_pic 加载走 Lm22.e（Glide 模型构建），其首行调
@@ -705,21 +745,40 @@ class Spider(Spider):
                         add(m.group(1))
             return urls
     def _related_eps(self, page):
+        # 榜单/合集关联帖作分集，全量不削减：链接尾斜杠可有可无
+        # （实测 TOP25 帖第 5 集起 href 无尾斜杠，旧正则只出 4 集）；
+        # 同帖在榜内重复出现也保留（不按 vid 去重，只去完全同名）；
+        # 集名优先锚文本《标题》，其次帖内 TOPx+标题，剥残缺标签。
         eps, seen = [], set()
         for m in re.finditer(
-                r'href="/archives/(\d+)/"[^>]*>\s*(?:👉)?\s*点我查看详情帖',
+                r'href="/archives/(\d+)/?"[^>]*>\s*(?:👉)?\s*点我查看详情帖'
+                r'\s*(?:《([^》]+)》)?',
                 page or ''):
             vid = m.group(1)
-            if vid in seen:
-                continue
-            seen.add(vid)
             before = self._clean(re.sub(
-                r'\s+', ' ', (page or '')[max(0, m.start() - 600):m.start()]))
-            tm = re.search(r'(TOP\d+)\s*(?:浏览量[:：][\d.]+[wk万]?)?\s*(.+)$',
+                r'\s+', ' ', re.sub(
+                    r'<[^>]*$', '',
+                    (page or '')[max(0, m.start() - 600):m.start()])))
+            tm = re.search(r'(TOP\d+)\s*(?:浏览量[:：][\d.]+[wk万]?)?\s*(.*)$',
                            before)
-            name = ('%s %s' % (tm.group(1), tm.group(2))
-                    if tm else '第%d集' % (len(eps) + 1))
-            name = re.sub(r'[$#]', ' ', name).strip()[:40]
+            anchor = self._clean(m.group(2) or '')
+            if anchor:
+                # 锚标题帖的 TOP 字样常是导语（如 TOP20 榜单来了），
+                # 与序号不符时用顺序集名，不冒充站内排名
+                name = ('%s %s' % (tm.group(1), anchor)
+                        if tm and int(tm.group(1)[3:]) == len(eps) + 1
+                        else '第%d集 %s' % (len(eps) + 1, anchor))
+            elif tm and tm.group(2).strip():
+                name = '%s %s' % (tm.group(1), tm.group(2).strip())
+            elif tm:
+                name = tm.group(1)
+            else:
+                name = '第%d集' % (len(eps) + 1)
+            name = re.sub(r'[$#<>]', ' ', name).strip()[:40]
+            key = (vid, name)
+            if key in seen:
+                continue
+            seen.add(key)
             eps.append('%s$archive:%s' % (name, vid))
         return eps
 
@@ -792,9 +851,21 @@ class Spider(Spider):
         header = json.dumps({'User-Agent': self.headers.get('User-Agent', ''),
                               'Referer': self.host + '/'})
         if play_id.startswith('archive:'):
-            # 榜单分集：点播时一次请求取关联帖内嵌 m3u8 直链
+            # 榜单分集：点播时一次请求取关联帖内嵌 m3u8 直链；
+            # 关联帖本身是合集（无 m3u8、只有再关联帖）时顺藤
+            # 试其前 3 个关联帖找播放源，不直接 parse:1 丢播放
             vid = play_id.split(':', 1)[1]
-            urls = self._detail_m3u8(self._fetch('/archives/%s/' % vid))
+            page = self._fetch('/archives/%s/' % vid)
+            urls = self._detail_m3u8(page)
+            if not urls:
+                for ep in self._related_eps(page)[:3]:
+                    sub = ep.rsplit('archive:', 1)[-1]
+                    if sub == vid:
+                        continue
+                    urls = self._detail_m3u8(
+                        self._fetch('/archives/%s/' % sub))
+                    if urls:
+                        break
             if urls:
                 return {'parse': 0, 'playUrl': '', 'url': urls[0],
                         'header': header}

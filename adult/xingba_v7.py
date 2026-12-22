@@ -28,7 +28,7 @@ class Spider(Spider):
   self.hosts=list(self.HOSTS)
   self.host=self.hosts[0]
   self.UA=('Mozilla/5.0 (Linux; Android 13; SM-S918B) ''AppleWebKit/537.36 (KHTML, like Gecko) ''Chrome/120.0.6099.230 Mobile Safari/537.36')
-  self.headers={'User-Agent':self.UA,'Accept':'application/json,*/*;q=0.8'}
+  self.headers={'User-Agent':self.UA,'Accept':'application/json,*/*;q=0.8','Accept-Encoding':'gzip'}
   self.REFERER=self.host+'/'
   try:
    if isinstance(extend,dict):

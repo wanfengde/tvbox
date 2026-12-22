@@ -57,7 +57,7 @@ def _aes(data,key,iv):
 class Spider(Spider):
  _C={};_R={};_G='';_B={};_F={};_SE=None;_SI=None;_L=threading.Lock();_IS=threading.BoundedSemaphore(6)
  NAME='911爆料网';CP='baoliao911v8:';IK=b'f5d965df75336270';IV=b'97b60394abc2fbe1';DS='/';ROOT=0;IDX=0;RF='https://blw66.com/'
- HS='a1.deczifry.cc blw66.com uy.wbntinmk.cc'.split()
+ HS='a1.cllarqsq.cc uy.cllarqsq.cc a1.deczifry.cc uy.wbntinmk.cc blw66.com'.split()
  CL=[tuple(x.split(':'))for x in'jrgb:今日大瓜|mrds:每日大赛|ssdbl:热点吃瓜|fljq:福利视频|crlz:网黄专辑|bgzq:反差爆料|rmgb:独家爆料|whbl:网红黑料|mxhl:明星吃瓜|kpzj:看片专辑|sgpjs:水果派解说|aidj:AI短剧|shijiebei:优先投放区|blqw:猎奇吃瓜|crfys:午夜剧场|thjx:探花经典|dmhv:动漫天堂|zksr:SM专区|slec:影视床戏|rlph:黑料排行|ntll:男男女女|mjmsjb:世界杯黑料|zqbb:世界杯宝贝'.split('|')]
  BL=tuple('萝莉|幼女|未成年|童颜|少女|学生|校园|偷拍|偷窥|监控|乱伦|强奸|换脸|去衣|私拍流出|私密视频流出|视频泄密|广告|推广|点击下载|下载APP|官方入口|注册送|海角|厕拍|免费交友'.split('|'))
  UA='Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36'

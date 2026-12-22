@@ -85,6 +85,7 @@ class Spider(Spider):
             'User-Agent': self.UA,
             'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8',
             'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'Accept-Encoding': 'gzip',
             'Referer': self.host + '/',
         }
         self.REFERER = self.host + '/'

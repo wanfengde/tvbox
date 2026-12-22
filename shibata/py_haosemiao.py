@@ -31,7 +31,9 @@ class Spider(Spider):
                ('33', '兄妹姐弟'), ('34', '父女乱伦'), ('35', '母子乱伦'),
                ('36', '岳父岳母'), ('37', '叔嫂乱伦'), ('38', '公媳乱伦'),
                ('39', '姐夫小姨'), ('40', '家庭乱伦'), ('41', '乱伦原创'),
-               ('44', '留学生'), ('47', '欧美三级'), ('49', 'SM重口'),
+               ('42', '欧美大片'), ('43', '黑人专区'), ('44', '留学生'),
+               ('45', '港台三级'), ('46', '日韩三级'), ('47', '欧美三级'),
+               ('48', '女同百合'), ('49', 'SM重口'),
                ('50', '吃瓜黑料'), ('51', 'AI短剧'), ('52', 'AI换脸'),
                ('53', 'AV解说')]
 
@@ -172,7 +174,11 @@ class Spider(Spider):
             if hit and hit[0] > time.monotonic():
                 return hit[1]
         deadline = time.monotonic() + self._FETCH_BUDGET
-        queue = list(self.hosts)
+        # 好域名永远第一重试：上次成功镜像排队首，ext/主域名在国内
+        # 被墙或抖动时不再每次请求都先烧一遍死域名才轮到可用镜像
+        good = type(self)._good_host
+        queue = ([good] if good in self.hosts else []) + \
+            [h for h in self.hosts if h != good]
         retried_main = False
         while queue:
             remain = deadline - time.monotonic()
@@ -181,15 +187,17 @@ class Spider(Spider):
                 break
             host = queue.pop(0)
             attempt_start = time.monotonic()
-            # 后面还有镜像时单 host 最多占 6s，给后备留时间
-            attempt_deadline = min(deadline, attempt_start + 6) \
+            # 后面还有镜像时单 host 最多占 5s、连接最多 2.2s，
+            # 给后备留时间；末位镜像才放宽连接至 3.5s
+            attempt_deadline = min(deadline, attempt_start + 5) \
                 if queue else deadline
+            connect_to = 2.2 if queue else 3.5
             fast_fail = False
             try:
                 with self.session.get(
                         host + path,
                         headers=dict(self.headers, Referer=host + '/'),
-                        timeout=(min(3.5, remain),
+                        timeout=(min(connect_to, remain),
                                  max(attempt_deadline
                                      - time.monotonic(), 0.5)),
                         stream=True, verify=False) as rsp:
@@ -201,7 +209,7 @@ class Spider(Spider):
                                 or rsp.status_code >= 500:
                             fast_fail = rsp.status_code >= 500
                             if fast_fail and not retried_main \
-                                    and host == self.hosts[0] \
+                                    and host == type(self)._good_host \
                                     and time.monotonic() - attempt_start < 2:
                                 retried_main = True
                                 queue.insert(0, host)
@@ -240,9 +248,9 @@ class Spider(Spider):
             except Exception as exc:
                 self._diag.append('%s %s' % (urlparse(host).netloc,
                                              type(exc).__name__))
-                if not retried_main and host == self.hosts[0] \
+                if not retried_main and host == type(self)._good_host \
                         and time.monotonic() - attempt_start < 2 \
-                        and deadline - time.monotonic() > 6:
+                        and deadline - time.monotonic() > 5:
                     retried_main = True
                     queue.insert(0, host)
                 continue

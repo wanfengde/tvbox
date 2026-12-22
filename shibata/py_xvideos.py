@@ -171,7 +171,14 @@ class Spider(Spider):
                 hit = type(self)._page_cache.get(path)
             if hit and hit[0] > time.monotonic():
                 return hit[1]
-        for host in self._ordered_hosts():
+        queue = self._ordered_hosts()
+        first_host = queue[0] if queue else ""
+        tried, retried_good = set(), False
+        while queue:
+            host = queue.pop(0)
+            if host in tried:
+                continue
+            tried.add(host)
             try:
                 headers = dict(self.headers, Referer=host + "/")
                 if host.endswith("xvideos.surf"):
@@ -194,6 +201,14 @@ class Spider(Spider):
                         if size > 2500000:
                             break
                     status = rsp.status_code
+                if (status in (429, 502, 503, 504)
+                        and host == first_host and not retried_good):
+                    # 好 host 抖动原地重试一次，不先落 surf 编码
+                    # 代理/海外 .com 烧时限；超时/连接失败不重试
+                    retried_good = True
+                    tried.discard(host)
+                    queue.insert(0, host)
+                    continue
                 text = b"".join(chunks).decode("utf-8", "ignore")
                 if host.endswith("xvideos.surf"):
                     text = base64.b64decode(

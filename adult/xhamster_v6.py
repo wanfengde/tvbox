@@ -1,3 +1,4 @@
+# 2026-12-22复检:封面手拼proxy://do=py&siteKey&type=img&url&v=5(直链兜底#v=5@Referer/@User-Agent);localProxy四元组+Content-Length;首域名connect2s/后续1.2s;两击拉黑不清好域名;无预取;播放无探测。
 # fixC: no-prefetch, two-hit-blacklist, good-host-first-retry, cover proxyUrl img + separate img pool(sem4)+cache, player no-probe
 # xhamster_v5 cover-direct: ic-vt-nss.xhcdn.com direct+@Referer (was proxy-only); proxy kept fallback. v4: v3+分类补全(题材类全收+亚洲国籍,剔除未成年/乱伦/偷拍/非自愿);封面/镜像/预取不变
 import base64,html,zlib
@@ -21,7 +22,7 @@ class Spider(Spider):
  _IMG_CACHE={}
  def getName(self):
   return 'xHamster'
- HOSTS=('https://xhamster19.com','https://xhamster.desi','https://xhamster1.desi','https://xhaccess.com','https://xhamster.com')
+ HOSTS=('https://xhaccess.com','https://xhamster19.com','https://xhamster.desi','https://xhamster.com','https://xhamster1.desi')  #国内镜像xhaccess首位(与ext一致);xhamster1.desi现回年龄门无thumb置末
  CLASSES=[('best','最佳'),('newest','最新'),('asian','亚洲'),('jav','日本'),('amateur','素人'),('milf','熟女'),('mature','成熟'),('lesbian','女同'),('anal','肛交'),('blowjob','口交'),('creampie','中出'),('big-tits','巨乳'),('latina','拉丁'),('black','黑人'),('indian','印度'),('arab','阿拉伯'),('pov','第一视角'),('hardcore','硬核'),('homemade','自拍'),('uncensored','无码'),('blonde','金发'),('brunette','棕发'),]
  _C='c-mD~+p^>+4*Vf_+K7$V&k-Qoba7iQ<>UVPNr|eSnTIN5Y(Pk<O#LSq$5$-D&Wr8vTzD8yZN^$K_E}|2b+BE{_?lZxq%XPG89kX}mGYRgmfzJ}TqZ>m%j8ae#y6Xm-=@(R^Xhe-mua<^F{zu*vsW{&dYe&?>1$^*X6=u8V?CX0Zg!rs`S1S>6-qYKn5(;eI(D=v`d2Kc+OyhR*Sw5N^>&0=w_Y!LF?_zy*pu-q+i_FEds!rpv3wTELoN1To?m;$ImCv8I)|mWKkgb6maky~bF*?QnkK|PA3G_%OsMDi*fF2Pu$N108-hCf_B-^)UJFr#3yi69+P21c42M(aerD&)aBXnc6$g2?$MP?=Mx3%p>`2KRoCzoVD>Mh*bJvgJ*dNzAe^rOEb4!G5kvecu2{M0CYmem;bn@ffD~=%}_8yXrEYGzN5|k?yc~$#KBb&yj`rdj)W~aKNOM28Dd(3i*=HE&xKjz>cGd#Af>h18IDXVqSTgU$|1XiutW1CEa4HAP`OF-nsyt%9K)RPQdd{Q;kafNAIfO8HRcWcK%Y{9eRl&}TQH~^R$kP?dhUlWZ0LYO7UMZ5zBI2wN;&~ZKhRS7j~vSnk~v3$w`ALLKc_I?NLJ0MrG<~v(!(8SokC#Jn?A6INBs)<1Lh`M^cRx#&O>i0v*+8?`~GjfomQL!{G;OzN49jliJSg<?;wc9@g>-Cs~>QwZZ#J|NWeDE?_4BxG5OxSp**y6sZ)`V0CRAT!;r17+hr}n{0>m0xd88l$Ov1_YfJDD=zgpEJk(aG&b6zC6NI7yYn0TBASI@alef4=$WB}T5Abc~>_jh;qj&$Um9jO7%wAfd4aHWB##acffJzaPLPN#TTG3eh2qx#`SJKl_fiRH%?r>;eDNW)|mfq)UTwccfmIxCmq~z}%4&{#hsJ?u_X$XD1=cngVJBB$n^P(9sbxdEjjX6uIHmYhyeqm-b!lzxbBS<llt5U_o1xS?JF==kdFZyD>5?K-9(4>MM*sNjZp7!6RY-tq614G^Z1|MpEw2oMwgJ*K!U>m!%#DftrNy&EY^KAlAL~Nc<B)a=0HMVfv4_7%3<Kk$a{FjtmhSBt8d#7EZ8iu22E)+o8OMUx_;4FJbw*QdR(b=oX;$gS}uXJc2setwrws1G=-w;cXqq^XDR)R>zRAfQ>-P>hJ(a$`^AwgG#fi5U2>q9WZcS^TWzp1!@9u1|<oTDkxhmOkGStB&^Rpg<Ruol=AAMW&{O7q+)b}@tP7I3JRxVM+5C(*3VSlkhU<CqU;HGQF{((3J1U<_L@>_3tSUZs9$N>573t^LadYsWO)cWsy<G!b|AE74IF?{K0>F|q>dhkgh6l}<f(Q50XsxxKuGasSiBM;xu9X@Oh6Q3d#3uva3NCmVon3l1SUZ%6IV<SHe_D%E$oQttw=0d^1@}xgD4`i1?4t$d@ghtlADgA$H7DEIfy`f{6L;Agx-KnAY&P*&)uMQk#|awQ9lbH6LN4A0?u;S>k24b<#Uy9SEU}bU-3uD#^-VX@LL=_%|kK|qEGC)vi!9rS{k6cNcRK$`&wW48%hcuF-L+-pyEaEy+kq8lnif7aYlLunwyEDL0bb%=_y;D`<TF>0_F49_p<Y1V9|&TdVn%Z$fb3tQfeSQIC5z(!?-#C*m3Sv*8oEtyh-C7`8L05MATz2S(!QM$Zs*grc>1%T|$?d{nRAJuJT?8DvdA{hQ|&E6bAL7DzN|q3KcMCWHYy`B8^?E6KeNp$0yB#)~SC9r2@R!VfR+iw_zHr?d8-4AV+UyTUofDq*6M+8T;EmMFauj&Ba}KLda+^ng+ea;IOc*ARN8Z?8|SZXcBtCyFd_zG*V-MP=HXhpR2<Wf!?hc1<DvjgD<fIw6Jy?2nvdT0cohJVFgleaBr09*nx0pMBEXCMrg;QNsvE_R;GVvHVA)E1i+|tj?i5v#{rW<yuu#|MZ?lEpizjk$foC$ky?>8WDVUYLkLzm0fbka@U@tF91>Efcc@h&EJ}@Q$^B^+(k@%>L_g6?5%wtx2hSI3tluPAf5()x*AeoNK8xZ_YDwMMmlWRw%i%+w1yIGC0~mt%5daq|z7;Y7vC^ZKv;?3Tbamw~#vH}1'
  CLASSES=CLASSES+[(s,' '.join(w.upper()if w in{'bbw','bbc','bwc','ssbbw','pawg','milf','gilf','bdsm','cbt','cei','joi','cfnm','cmnf','asmr','pmv','pov','vr','3d','amwf','fbb'}else w.capitalize()for w in s.split('-')))for s in zlib.decompress(base64.b85decode(_C)).decode().split(',')]
@@ -67,12 +68,12 @@ class Spider(Spider):
   hosts=([good] if good in self.hosts else [])+rest
   deadline=time.time()+(6 if user else 3.5)
   read_cap=3.0 if user else 1.8
-  for host in hosts[:8]:
+  for _i,host in enumerate(hosts[:8]):
    remain=deadline-time.time()
    if remain<1.2:
     break
    try:
-    r=self.session.get(host+path,headers=dict(self.headers,Referer=host+'/'),timeout=(1.2,max(0.8,min(read_cap,remain-0.5))),verify=False)
+    r=self.session.get(host+path,headers=dict(self.headers,Referer=host+'/'),timeout=((2.0 if _i==0 else 1.2),max(0.8,min(read_cap,remain-0.5))),verify=False)
     r.encoding='utf-8'
     if r.status_code==200 and('videoThumbProps' in r.text or 'xplayerSettings' in r.text):
      with cls._LOCK:
@@ -103,9 +104,9 @@ class Spider(Spider):
   if not pic.startswith('http')or 'do=py'in pic or '@Referer='in pic:
    return pic
   try:
-   return self.proxyUrl({'type':'img','url':pic.replace(' ','%20')})
+   return 'proxy://do=py&siteKey=%s&type=img&url=%s&v=5'%(quote(str(getattr(self,'siteKey','')or'xhamster'),safe=''),quote(pic.replace(' ','%20'),safe=''))
   except Exception:
-   return pic.replace(' ','%20')+'@Referer='+self.REFERER
+   return pic.replace(' ','%20')+'#v=5@Referer='+self.REFERER+'@User-Agent='+self.UA
  @staticmethod
  def _initials(page):
   i=(page or '').find('window.initials=')
@@ -251,38 +252,38 @@ class Spider(Spider):
    param=param or{}
    url=param.get('url','')
    if param.get('type')!='img' or not url:
-    return[404,'text/plain','',{}]
+    return[404,'text/plain',b'',{'Content-Length':'0'}]
    cls=type(self)
    with cls._LOCK:
     hit=cls._IMG_CACHE.get(url)
    if hit and time.time()-hit[0]<1800:
-    return[200,hit[1],hit[2],{}]
+    return[200,hit[1],hit[2],{'Content-Length':str(len(hit[2]))}]
    if not cls._IMG_SEM.acquire(timeout=6):
-    return[404,'text/plain','',{}]
+    return[404,'text/plain',b'',{'Content-Length':'0'}]
    try:
     return self._proxy_img(url)
    finally:
     cls._IMG_SEM.release()
   except Exception:
-   return[404,'text/plain','',{}]
+   return[404,'text/plain',b'',{'Content-Length':'0'}]
  def _proxy_img(self,url):
    cls=type(self)
    getter=self._img_session().get
    for cand in self._pic_candidates(url)[:3]:
     try:
-     r=getter(cand,headers={'User-Agent':self.UA,'Accept':'image/webp,image/jpeg,image/png,*/*;q=0.8','Referer':self.REFERER},timeout=(1.0,2.5),verify=False)
+     r=getter(cand,headers={'User-Agent':self.UA,'Accept':'image/webp,image/jpeg,image/png,*/*;q=0.8','Referer':self.REFERER},timeout=(1.5,2.5),verify=False)
     except Exception:
      continue
     c=r.content or b''
     if c[:3]==b'\xff\xd8\xff':
-     cls._IMG_CACHE[url]=(time.time(),'image/jpeg',c);return[200,'image/jpeg',c,{}]
+     cls._IMG_CACHE[url]=(time.time(),'image/jpeg',c);return[200,'image/jpeg',c,{'Content-Length':str(len(c))}]
     if c[:8]==b'\x89PNG\r\n\x1a\n':
-     cls._IMG_CACHE[url]=(time.time(),'image/png',c);return[200,'image/png',c,{}]
+     cls._IMG_CACHE[url]=(time.time(),'image/png',c);return[200,'image/png',c,{'Content-Length':str(len(c))}]
     if c[:4]==b'GIF8':
-     cls._IMG_CACHE[url]=(time.time(),'image/gif',c);return[200,'image/gif',c,{}]
+     cls._IMG_CACHE[url]=(time.time(),'image/gif',c);return[200,'image/gif',c,{'Content-Length':str(len(c))}]
     if c[:4]==b'RIFF' and c[8:12]==b'WEBP':
-     cls._IMG_CACHE[url]=(time.time(),'image/webp',c);return[200,'image/webp',c,{}]
-   return[404,'text/plain','',{}]
+     cls._IMG_CACHE[url]=(time.time(),'image/webp',c);return[200,'image/webp',c,{'Content-Length':str(len(c))}]
+   return[404,'text/plain',b'',{'Content-Length':'0'}]
  localProxy=proxy
  def isVideoFormat(self,url):
   return bool(re.search(r'\.(?:m3u8|mp4)(?:$|[?#])',urlparse(str(url)).path,re.I))

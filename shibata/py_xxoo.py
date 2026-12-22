@@ -65,7 +65,7 @@ class Spider(Spider):
                'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
                'Accept-Encoding': 'gzip, deflate',
                'Connection': 'keep-alive'}
-    _TIMEOUT = (5, 15)  # (连接, 读)：死镜像快切，慢正文宽松
+    _TIMEOUT = (3.5, 12)  # (连接, 读)：死镜像快切，慢正文宽松
     _IMG_CONCURRENCY = 3  # 封面取图+解密并发上限（排队不丢弃；代理单线程排队，不洪水抢页面）
     _IMG_TIMEOUT = (3, 8)  # 封面短超时，排队时不长时间占代理
     _cls_session = None      # 类级共享页面池，换实例不丢连接
@@ -179,7 +179,9 @@ class Spider(Spider):
         if not path.startswith('/'):
             path = '/' + path
         self._diag = ['请求 %s' % path]
-        cacheable = path.startswith(('/show/', '/xxoo', '/s/'))
+        # 详情/播放页一并短缓存：重复点开、切线路秒回
+        cacheable = path.startswith(('/show/', '/xxoo', '/s/',
+                                      '/voddetail/', '/v/', '/cn/video/'))
         if cacheable:
             with Spider._lock:
                 hit = Spider._page_cache.get(path)
@@ -187,6 +189,13 @@ class Spider(Spider):
                 self._remember_img_key(hit[1])
                 return hit[1]
         for host in self._ordered_hosts():
+            if 'xxoo360.com' in host and path.startswith(
+                    ('/show/', '/voddetail/', '/v/', '/s/')):
+                # 备用站是原站结构（/cn/video/），MacCMS 路径必 404
+                # （2026-12-22 实测）；跳过省 ~0.9s 无效等待，备用
+                # 站保留给 /cn/ 路径，不撤下
+                self._diag.append('%s 跳过 MacCMS 路径（结构不兼容）' % host)
+                continue
             try:
                 with self.session.get(
                         host + path,
@@ -633,7 +642,7 @@ class Spider(Spider):
 
     def homeVideoContent(self):
         items = self._parse_list(self._fetch('/xxoo'))
-        return {'list': items[:50] or [self._diag_item()]}  # 首页 50 条全量
+        return {'list': items or [self._diag_item()]}  # 首页全量不削减
 
     def categoryContent(self, tid, pg=1, filter=False, extend=None):
         try:
@@ -775,8 +784,10 @@ class Spider(Spider):
     def localProxy(self, param):
         self._ensure_init()
         try:
-            param = param or {}
-            ptype, url = param.get('type', ''), param.get('url', '')
+            if isinstance(param, str):
+                param = json.loads(param)
+            param = dict(param or {})
+            ptype, url = param.get('type', ''), str(param.get('url') or '')
             if ptype not in ('img', 'hls', 'ts', 'key') or not url:
                 return [404, 'text/plain', b'', {'Cache-Control': 'no-store', 'Content-Length': '0'}]
             if ptype == 'img':

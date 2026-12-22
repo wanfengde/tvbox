@@ -39,6 +39,7 @@ class Spider(Spider):
         ]
     _overseas_hosts = ['https://51cg1.com', 'https://chigua.com']
     _hosts = _mirror_hosts + _entry_hosts + _alias_hosts + _overseas_hosts
+    _good_host = None  # 上次成功 host（类级，跨 init/换实例钉首位第一重试）
     block_words = ('萝莉', '幼女', '未成年', '童颜', '少女', '学生',
                        '偷拍', '监控', '门事件', '换脸', '强奸',
                        'AI去衣', '去衣', '私拍流出', '私密视频流出', '视频泄密')
@@ -113,6 +114,15 @@ class Spider(Spider):
         # （只返回跳转页），仍留在候选列表原位作 fallback。
         if ext and ext not in self._entry_hosts:
             self.hosts = [ext] + [h for h in self.hosts if h != ext]
+        # 好域名钉首位：壳重 init/换实例也不再先撞跳转镜像；
+        # ext 显式指定真实镜像时 ext 第一、好域名第二，候选全保留
+        good = type(self)._good_host
+        if good:
+            rest = [h for h in self.hosts if h != good]
+            if ext and ext not in self._entry_hosts and ext != good:
+                self.hosts = [ext, good] + [h for h in rest if h != ext]
+            else:
+                self.hosts = [good] + rest
         self.host = self.hosts[0]
         self.headers = self._make_headers(self.host)
         # 类级共享连接池：init 不重建 Session/连接池，壳反复
@@ -149,6 +159,12 @@ class Spider(Spider):
             path = p.path + (('?' + p.query) if p.query else '')
         if not path.startswith('/'):
             path = '/' + path
+        _cacheable = path.startswith('/category/')
+        if _cacheable:
+            with type(self)._page_cache_lock:
+                _hit = type(self)._page_cache.get(path)
+            if _hit and _hit[0] > time.time():
+                return _hit[1]
         queue = list(self.hosts)
         tried = set()
         retried_good = False
@@ -186,10 +202,17 @@ class Spider(Spider):
                 fp = urlparse(final)
                 if fp.netloc:
                     self.host = fp.scheme + '://' + fp.netloc
-                    # 好域名钉首位：下次请求第一重试，不再先撞死镜像
+                    # 好域名钉首位：下次请求第一重试，不再先撞死镜像；
+                    # 类级记住，壳重 init/换实例仍第一重试
+                    type(self)._good_host = self.host
                     if self.host in self.hosts:
                         self.hosts.remove(self.host)
                     self.hosts.insert(0, self.host)
+                if _cacheable:
+                    with type(self)._page_cache_lock:
+                        type(self)._page_cache[path] = (time.time()+45, text)
+                        while len(type(self)._page_cache) > 48:
+                            type(self)._page_cache.pop(next(iter(type(self)._page_cache)), None)
                 return text
             # 入口跳转页（小页面带外链）：本请求内跟跳一次，不记状态
             if len(text) < 2000:
@@ -233,6 +256,8 @@ class Spider(Spider):
     _IMG_KEY = b'f5d965df75336270'
     _IMG_IV = b'97b60394abc2fbe1'
     _img_lock = threading.Lock()
+    _page_cache = {}  # path->(exp,html) 分类短TTL,学jar源静态/缓存秒开
+    _page_cache_lock = threading.Lock()
     _img_cache = OrderedDict()
     _img_cache_bytes = 0
     _page_session = None

@@ -57,7 +57,7 @@ def _aes(data,key,iv):
 class Spider(Spider):
  _C={};_R={};_G='';_B={};_F={};_SE=None;_SI=None;_L=threading.Lock();_IS=threading.BoundedSemaphore(6)
  NAME='黑料网';CP='heiliaowangv8:';IK=b'f5d965df75336270';IV=b'97b60394abc2fbe1';DS='/';ROOT=1;IDX=1;RF='https://heiliao.com/'
- HS='a1.jbkjahkk.cc b2.jbkjahkk.cc og4mb.jbkjahkk.cc heiliao.com'.split()
+ HS='a1.zvymbeqy.cc b2.zvymbeqy.cc og4mb.zvymbeqy.cc a1.jbkjahkk.cc b2.jbkjahkk.cc og4mb.jbkjahkk.cc heiliao.com'.split()
  CL=[tuple(x.split(':'))for x in'hlcg:最新黑料|jrrs:今日热瓜|jqrm:热门黑料|lsdg:经典黑料|whhl:网红黑料|mxcw:明星丑闻|djbl:独家爆料|fczq:反差专区|thzq:探花专区|whhj:网黄合集|yqby:有求必应|ysdj:成人短剧|ycsq:原创社区|ttsq:推特社区|shxw:社会新闻|gchl:官场爆料|qqqw:全球奇闻|hlbg:黑料爆改|syzy:深夜综艺|mrrb:日榜黑料|zbjx:周榜精选|ybrg:月榜热瓜|mrds:每日大赛|sjb:体育直播|ttzz:成人动漫|hlkt:黑料课堂'.split('|')]
  BL=tuple('萝莉|幼女|未成年|童颜|少女|学生|校园|偷拍|偷窥|监控|乱伦|强奸|换脸|去衣|私拍流出|私密视频流出|视频泄密|广告|推广|点击下载|下载APP|官方入口|注册送|海角|厕拍'.split('|'))
  UA='Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36'

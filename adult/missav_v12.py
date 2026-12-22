@@ -1,3 +1,4 @@
+# 2026-12-22复检:封面手拼proxy://do=py&siteKey&type=img&url&v=5(直链兜底#v=5@Referer/@User-Agent);localProxy四元组+Content-Length;首域名connect2s/后续1.2s;两击拉黑不清好域名;无预取;播放无探测。
 # missav v12修复:删预取线程(home秒回);两击拉黑45s不清好域名、好域名第一重试(拉黑期内除外);connect>=2s;封面走proxyUrl({'type':'img','url':pic})+localProxy,原图优先/weserv兜底/总时限4.5s/字节缓存;页面封面分池限流;播放parse:0无CDN探活(CDN未实测)。
 import base64
 import html
@@ -154,16 +155,16 @@ class Spider(Spider):
     param={}
    url=str(param.get('url')or '')
    if param.get('type')!='img' or not url:
-    return[404,'text/plain','']
+    return[404,'text/plain',b'',{'Content-Length':'0'}]
    cls=type(self)
    with cls._LOCK:
     hit=cls._IMG_CACHE.get(url)
    if hit:
-    return[200,hit[0],hit[1]]
+    return[200,hit[0],hit[1],{'Content-Length':str(len(hit[1]))}]
    import requests
    getter=self.session.get if self.session else requests.get
    if not cls._IMG_SEM.acquire(timeout=10):
-    return[404,'text/plain','']
+    return[404,'text/plain',b'',{'Content-Length':'0'}]
    try:
     deadline=time.time()+4.5
     for cand in self._pic_candidates(url):
@@ -182,14 +183,14 @@ class Spider(Spider):
        with cls._LOCK:
         if len(cls._IMG_CACHE)>80:cls._IMG_CACHE.clear()
         cls._IMG_CACHE[url]=(ct,c)
-       return[200,ct,c]
+       return[200,ct,c,{'Content-Length':str(len(c))}]
      except Exception:
       continue
    finally:
     cls._IMG_SEM.release()
-   return[404,'text/plain','']
+   return[404,'text/plain',b'',{'Content-Length':'0'}]
   except Exception:
-   return[404,'text/plain','']
+   return[404,'text/plain',b'',{'Content-Length':'0'}]
  def _pic_candidates(self,url):
   cands=[url,self._weserv(url),self._weserv(url,'wsrv.nl')]  #原图优先(旧weserv首选多一跳约3.13s),weserv仅兜底
   if url.startswith('https://'):
@@ -217,17 +218,10 @@ class Spider(Spider):
    return pic
   pic=pic.split('@Referer=')[0]
   try:
-   return self.proxyUrl({'type':'img','url':pic})
+   return 'proxy://do=py&siteKey=%s&type=img&url=%s&v=5'%(quote(str(getattr(self,'siteKey','')or'MissAV'),safe=''),quote(pic,safe=''))
   except Exception:
    pass
-  try:
-   b=self.getProxyUrl() or ''
-   k=getattr(self,'siteKey','') or ''
-   if b and k:
-    return b+('&'if '?'in b else '?')+'siteKey='+quote(k,safe='')+'&type=img&url='+quote(pic,safe='')
-  except Exception:
-   pass
-  return pic+'@Referer='+(getattr(self,'REFERER','') or self.HOSTS[0]+'/')
+  return pic+'#v=5@Referer='+(getattr(self,'REFERER','') or self.HOSTS[0]+'/')+'@User-Agent='+self.UA
  def _parse_list(self,page_html):
   items,seen=[],set()
   pat=re.compile(r'data-src="(https://[^"]+/([a-z0-9][a-z0-9\-_]*)/cover[^"]*)"' r'[^>]*alt="([^"]*)"',re.S)
