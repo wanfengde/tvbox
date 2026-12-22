@@ -3,13 +3,15 @@
 
 成熟源写法：单主 host 优先（www.xvideos3.top，ext 可覆盖排第一），
 仅失败才顺序 fallback 到下一候选（surf 编码代理、官方 .com 垫底），
-每次请求都从主 host 开始，无跨请求状态机：无拉黑/冷却/负缓存/熔断/
-预取/竞速/线程/总时限截断。timeout=15 宽松，抖动时多等换成功。
-分类一次请求；home 秒回静态分类；列表/详情流式读到够即停。
-封面全部 CDN 直链直出（vod_pic 即 thumb-cdn 原址，实测无 Referer
-亦 200 JPEG），不经本地代理、不进 Python、无封面
-会话/缓存，封面洪水与页面请求彻底隔离。列表每页 15 条（原 30
-减半），流式早停与解析同步减半，分类返回随之瘦身。
+无拉黑/冷却/负缓存/熔断/预取/竞速/线程/总时限截断；仅记住上次
+成功 host 下次排第一（全部候选仍依次试，死镜像不每分类重付连接
+等待）。timeout=(5,15) 连接/读分离：死镜像 5 秒切走，慢正文仍宽松。
+分类一次请求；home 秒回静态分类；列表每页 30 条全量不削减。
+连接复用：类级共享 Session（init/换实例不重建丢池）+ 正文读完
+（不流式早停断连），后续分类复用同一 TLS 连接，不与封面洪水抢
+握手。封面全部 CDN 直链直出（vod_pic 即 thumb-cdn 原址，实测无
+Referer 亦 200 JPEG），不经本地代理、不进 Python，封面洪水与
+页面请求彻底隔离。
 player parse:0 无探测。成人站点，仅供成年用户合法范围内使用。
 ext 示例："https://www.xvideos3.top" 或 {"host": "..."} / {"hosts": [...]}
 """
@@ -19,6 +21,7 @@ import html
 import json
 import re
 import sys
+import threading
 import urllib.parse
 
 sys.path.append('..')
@@ -40,8 +43,15 @@ class Spider(Spider):
         "Referer": "https://www.xvideos3.top/",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Accept-Encoding": "gzip, deflate",
+        "Connection": "keep-alive",
     }
-    _LIST_LIMIT = 15  # 每页条数（原 30 减半）
+    _LIST_LIMIT = 30  # 每页条数全量，不削减
+    _TIMEOUT = (5, 15)  # (连接, 读)：死镜像快切，慢正文宽松
+    # 类级共享连接池：壳换实例/重复 init 也不丢已建 TLS 连接
+    _cls_lock = threading.Lock()
+    _cls_session = None
+    _good_host = None  # 上次成功 host，下次排第一（不拉黑其余候选）
 
     categories = [
         ('最新', 'new'), ('本月最佳', 'best'), ('AI', 'c/AI-239'),
@@ -109,51 +119,62 @@ class Spider(Spider):
         self.host = self.hosts[0]
         self.header = self.headers
         self.headers["Referer"] = self.host + "/"
-        import requests
-        from requests.adapters import HTTPAdapter
-        def _sess():
-            s = requests.Session()
-            ad = HTTPAdapter(pool_connections=10, pool_maxsize=10,
-                             max_retries=0, pool_block=False)
-            s.mount("https://", ad); s.mount("http://", ad)
-            return s
-        self.session = _sess()       # 仅页面连接池；封面直出不进 Python
+        self.session = self._shared_session()  # 仅页面池；封面直出不进 Python
 
     def _ensure_init(self):
         if "hosts" not in self.__dict__:
             self.init("")
 
+    @classmethod
+    def _shared_session(cls):
+        with cls._cls_lock:
+            if cls._cls_session is None:
+                import requests
+                from requests.adapters import HTTPAdapter
+                sess = requests.Session()
+                ad = HTTPAdapter(pool_connections=10, pool_maxsize=10,
+                                 max_retries=0, pool_block=False)
+                sess.mount("https://", ad)
+                sess.mount("http://", ad)
+                cls._cls_session = sess
+            return cls._cls_session
+
+    def _ordered_hosts(self):
+        # 上次成功 host 排第一，其余保持原序全部保留依次 fallback
+        good = type(self)._good_host
+        if good and good in self.hosts:
+            return [good] + [h for h in self.hosts if h != good]
+        return list(self.hosts)
+
     def _fetch(self, path, kind='list'):
-        """单 host 优先顺序 fallback；timeout=15，无总时限/拉黑/缓存。"""
+        """单 host 优先顺序 fallback；timeout=(5,15)，正文读完复用连接。"""
         self._ensure_init()
         if not path.startswith("/"):
             p = urllib.parse.urlparse(path)
             path = p.path + (("?" + p.query) if p.query else "")
         self._diag = ["路径：" + path]
-        for host in self.hosts:
+        for host in self._ordered_hosts():
             try:
                 headers = dict(self.headers, Referer=host + "/")
                 if host.endswith("xvideos.surf"):
                     req = self.session.post(
                         host + path, json={"action": "fetch_html"},
-                        headers=headers, timeout=15, verify=False, stream=True)
+                        headers=headers, timeout=self._TIMEOUT,
+                        verify=False, stream=True)
                 else:
                     req = self.session.get(
-                        host + path, headers=headers, timeout=15,
-                        verify=False, stream=True)
-                with req as rsp:  # 响应必关闭，不占连接池
+                        host + path, headers=headers,
+                        timeout=self._TIMEOUT, verify=False, stream=True)
+                with req as rsp:
+                    # 正文读完连接才回池复用；早停断连会让下一分类
+                    # 重做 TLS 握手（抖动时即转圈）。仅超大正文才截断。
                     chunks, size = [], 0
-                    for c in rsp.iter_content(16384):
+                    for c in rsp.iter_content(65536):
                         if c:
                             chunks.append(c)
                             size += len(c)
                         if size > 2500000:
                             break
-                        if size > 30000:  # 流式早停：够解析即停，不等尾巴
-                            if kind == 'detail' and b"setVideoHLS" in b"".join(chunks[-4:]):
-                                break
-                            if kind == 'list' and b"".join(chunks).count(b"thumb-block") >= 18:
-                                break
                     status = rsp.status_code
                 text = b"".join(chunks).decode("utf-8", "ignore")
                 if host.endswith("xvideos.surf"):
@@ -168,6 +189,7 @@ class Spider(Spider):
                     raise ValueError("HTTP %s，%d 字节，无列表/播放标记"
                                      % (status, len(text)))
                 self._diag.append("%s 成功" % host)
+                type(self)._good_host = host
                 return text
             except Exception as e:
                 self._diag.append("%s 失败：%s %s"

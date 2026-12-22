@@ -3,11 +3,15 @@
 
 成熟源写法：单主 host 优先（用户给的 MacCMS 镜像
 hexi-bqal-xleq.xxxooav-108.com，ext 可覆盖排第一），仅失败才顺序
-fallback 到 xxoo360.com，每次请求都从主 host 开始，无跨请求状态机：
-无拉黑/冷却/负缓存/熔断/预取/竞速/发现镜像/总时限截断。
-timeout=15 宽松。每次响应必关闭（with）；页面与封面两个 Session
-连接池分离，封面不占页面连接；类级状态仅有界封面缓存/AES 表/key。
-分类一次请求（/show/{id}/page/N，50条/页），home 秒回静态分类；
+fallback 到 xxoo360.com，无拉黑/冷却/负缓存/熔断/预取/竞速/
+发现镜像/总时限截断；仅记住上次成功 host 下次排第一（全部候选
+仍依次试，死镜像不每分类重付连接等待）。
+timeout=(5,15) 连接/读分离：死镜像 5 秒切走，慢正文仍宽松。
+连接复用：页面/封面两个类级共享 Session（init/换实例不重建丢池、
+正文读完连接回池），封面不占页面连接；封面取图+解密限并发排队
+（全量封面不丢弃），洪水不抢页面请求的 CPU/带宽。类级状态仅
+有界封面缓存/AES 表/key/成功 host。
+分类一次请求（/show/{id}/page/N，50条/页全量不削减），home 秒回静态分类；
 详情 /voddetail/{id}/ 双线路，播放页 player_aaaa 明文 m3u8，
 player parse:0 无探测；搜索 /s/?wd=；封面直链 jpg 直出，
 仅 eracdn 加密封面走 localProxy 解密。成人站点，成年用户合法使用。
@@ -58,7 +62,14 @@ class Spider(Spider):
                'AppleWebKit/537.36 (KHTML, like Gecko) '
                'Chrome/120.0.0.0 Mobile Safari/537.36',
                'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-               'Accept-Encoding': 'gzip, deflate'}
+               'Accept-Encoding': 'gzip, deflate',
+               'Connection': 'keep-alive'}
+    _TIMEOUT = (5, 15)  # (连接, 读)：死镜像快切，慢正文宽松
+    _IMG_CONCURRENCY = 6  # 封面取图+解密并发上限（排队不丢弃）
+    _cls_session = None      # 类级共享页面池，换实例不丢连接
+    _cls_img_session = None  # 类级共享封面池，与页面池分离
+    _good_host = None        # 上次成功 host，下次排第一
+    _img_sem = None
     # 类级状态有界：封面缓存上限 100 张、AES 表按 key、key/iv 一对
     _lock = threading.Lock()
     _img_cache = {}
@@ -69,32 +80,6 @@ class Spider(Spider):
 
     def getName(self):
         return 'XXOO'
-
-    # 虚拟页映射：壳 pg 两页对应站内一页（奇数页=前半，偶数页=后半），
-    # 列表条数减半、封面并发减半；pagecount 翻倍、limit=半页条数、
-    # total 按站内全量（站内总页×站内整页条数）估算，三者同步。
-    @staticmethod
-    def _vpage(pg):
-        return (pg - 1) // 2 + 1, (pg - 1) % 2
-
-    @staticmethod
-    def _half(items, half_idx):
-        if not items:
-            return []
-        h = (len(items) + 1) // 2
-        return items[h:] if half_idx else items[:h]
-
-    @staticmethod
-    def _vmeta(pg, site_pg, half_idx, site_pc, full_len, slice_len):
-        site_pc = max(int(site_pc or site_pg), site_pg)
-        vpc = site_pc * 2
-        if half_idx == 0 and full_len > 1:
-            vpc = max(vpc, pg + 1)
-        if site_pg >= site_pc and full_len <= 1:
-            # 末页仅 1 条时没有后半页，不虚报一页空列表
-            vpc = pg if half_idx == 0 else max(pg - 1, 1)
-        return {'page': pg, 'pagecount': max(vpc, 1),
-                'limit': slice_len, 'total': site_pc * full_len}
 
     @staticmethod
     def _norm_host(value):
@@ -150,15 +135,33 @@ class Spider(Spider):
         if cookie:
             self.headers['Cookie'] = cookie
         self._diag = []
-        self.session = _make_session()       # 页面连接池
-        self.img_session = _make_session()   # 封面独立池，不占页面连接
+        self.session, self.img_session = self._shared_sessions()
 
     def _ensure_init(self):
         if 'hosts' not in self.__dict__:
             self.init('')
 
+    @classmethod
+    def _shared_sessions(cls):
+        with cls._lock:
+            if cls._cls_session is None:
+                cls._cls_session = _make_session()
+            if cls._cls_img_session is None:
+                cls._cls_img_session = _make_session()
+            if cls._img_sem is None:
+                cls._img_sem = threading.BoundedSemaphore(
+                    cls._IMG_CONCURRENCY)
+            return cls._cls_session, cls._cls_img_session
+
+    def _ordered_hosts(self):
+        # 上次成功 host 排第一，其余保持原序全部保留依次 fallback
+        good = type(self)._good_host
+        if good and good in self.hosts:
+            return [good] + [h for h in self.hosts if h != good]
+        return list(self.hosts)
+
     def _fetch(self, path):
-        """单 host 优先顺序 fallback；timeout=15，响应必关闭。"""
+        """单 host 优先顺序 fallback；timeout=(5,15)，正文读完复用连接。"""
         self._ensure_init()
         if path.startswith('http'):
             p = urlparse(path)
@@ -166,12 +169,13 @@ class Spider(Spider):
         if not path.startswith('/'):
             path = '/' + path
         self._diag = ['请求 %s' % path]
-        for host in self.hosts:
+        for host in self._ordered_hosts():
             try:
                 with self.session.get(
                         host + path,
                         headers=dict(self.headers, Referer=host + '/'),
-                        timeout=15, verify=False, stream=True) as rsp:
+                        timeout=self._TIMEOUT, verify=False,
+                        stream=True) as rsp:
                     if rsp.status_code != 200:
                         raise ValueError('HTTP %d' % rsp.status_code)
                     chunks, size = [], 0
@@ -191,6 +195,7 @@ class Spider(Spider):
                              or 'xxoo' in low)):
                     raise ValueError('无效页')
                 self._diag.append('%s 成功' % host)
+                type(self)._good_host = host
                 self._remember_img_key(text)
                 return text
             except Exception as exc:
@@ -441,8 +446,18 @@ class Spider(Spider):
         return 'image/jpeg'
 
     def _fetch_img(self, url):
-        # 同步取图解密，无闸无队列无负缓存；有界缓存 100 张
+        # 取图+解密限并发排队：50 张封面全量加载不丢弃，但洪水不与
+        # 页面请求抢 CPU(GIL 解密)/带宽；有界缓存 100 张，命中不占闸
         self._ensure_init()
+        with Spider._lock:
+            hit = Spider._img_cache.get(url)
+        if hit:
+            return hit
+        self._shared_sessions()
+        with type(self)._img_sem:
+            return self._fetch_img_inner(url)
+
+    def _fetch_img_inner(self, url):
         with Spider._lock:
             hit = Spider._img_cache.get(url)
         if hit:
@@ -454,7 +469,8 @@ class Spider(Spider):
                              'Accept': 'image/avif,image/webp,image/*,*/*;q=0.8',
                              'Referer': self.host + '/',
                              'Origin': self.host},
-                    timeout=15, verify=False, stream=True) as rsp:
+                    timeout=self._TIMEOUT, verify=False,
+                    stream=True) as rsp:
                 if rsp.status_code != 200:
                     return b'', ''
                 chunks, size = [], 0
@@ -549,32 +565,30 @@ class Spider(Spider):
 
     def homeVideoContent(self):
         items = self._parse_list(self._fetch('/xxoo'))
-        return {'list': self._half(items[:50], 0) or [self._diag_item()]}  # 首页先截50再减半
+        return {'list': items[:50] or [self._diag_item()]}  # 首页 50 条全量
 
     def categoryContent(self, tid, pg=1, filter=False, extend=None):
         try:
             pg = max(1, int(pg))
         except Exception:
             pg = 1
-        site_pg, half_idx = self._vpage(pg)
-        path = ('/show/%s/page/%d/' % (tid, site_pg)) if str(tid).isdigit() \
-            else ('/cn/%s?page=%d' % (tid, site_pg))
+        path = ('/show/%s/page/%d/' % (tid, pg)) if str(tid).isdigit() \
+            else ('/cn/%s?page=%d' % (tid, pg))
         page = self._fetch(path)
         items = self._parse_list(page)
         if not items:
             return {'list': [self._diag_item()], 'page': pg,
                     'pagecount': pg, 'limit': 1, 'total': 0}
         m = re.search(r'第\s*\d+\s*/\s*(\d+)\s*页', page or '')
-        site_pc = int(m.group(1)) if m else site_pg
+        site_pc = int(m.group(1)) if m else pg
         if str(tid).isdigit():
             pages = [int(x) for x in re.findall(
                 r'/show/%s/page/(\d+)/' % tid, page or '')]
             if pages:
                 site_pc = max(pages)
-        sliced = self._half(items, half_idx)
-        return dict({'list': sliced},
-                    **self._vmeta(pg, site_pg, half_idx, site_pc,
-                                  len(items), len(sliced)))
+        site_pc = max(site_pc, pg)
+        return {'list': items, 'page': pg, 'pagecount': site_pc,
+                'limit': len(items), 'total': site_pc * len(items)}
 
     def _detail_one(self, vid):
         if vid == '__diag__':
@@ -635,25 +649,21 @@ class Spider(Spider):
             pg = max(1, int(pg))
         except Exception:
             pg = 1
-        site_pg, half_idx = self._vpage(pg)
         path = '/s/?wd=' + quote(str(key)) + \
-            ('&page=%d' % site_pg if site_pg > 1 else '')
+            ('&page=%d' % pg if pg > 1 else '')
         page = self._fetch(path)
         items = self._parse_list(page)
         if not items:
             path = '/?q=' + quote(str(key)) + \
-                ('&page=%d' % site_pg if site_pg > 1 else '')
+                ('&page=%d' % pg if pg > 1 else '')
             page = self._fetch(path)
             items = self._parse_list(page)
         if not items:
             return {'list': [self._diag_item()], 'page': pg,
                     'pagecount': pg, 'limit': 1, 'total': 0}
-        site_pc = site_pg + 1 if ('page=%d' % (site_pg + 1)) in (page or '') \
-            else site_pg
-        sliced = self._half(items, half_idx)
-        return dict({'list': sliced},
-                    **self._vmeta(pg, site_pg, half_idx, site_pc,
-                                  len(items), len(sliced)))
+        site_pc = pg + 1 if ('page=%d' % (pg + 1)) in (page or '') else pg
+        return {'list': items, 'page': pg, 'pagecount': site_pc,
+                'limit': len(items), 'total': site_pc * len(items)}
 
     def _is_media(self, url):
         p = urlparse(str(url or ''))
@@ -710,7 +720,8 @@ class Spider(Spider):
                     url,
                     headers={'User-Agent': self.headers['User-Agent'],
                              'Referer': self.host + '/', 'Origin': self.host},
-                    timeout=15, verify=False, stream=True) as rsp:
+                    timeout=self._TIMEOUT, verify=False,
+                    stream=True) as rsp:
                 chunks, size = [], 0
                 for chunk in rsp.iter_content(65536):
                     if chunk:

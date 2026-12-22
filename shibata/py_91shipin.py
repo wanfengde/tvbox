@@ -7,16 +7,23 @@
   好域名/熔断等跨请求状态机，无预取/竞速/后台线程/封面闸。
 - timeout=15 宽松，无总时限 deadline、无镜像预算；分类一次请求出列表，
   homeContent 秒回静态分类不抓站，playerContent 直接 parse:0 不探测。
-- 每次响应必关闭（with），页面 Session 连接池 pool_block=False；
-  类级状态只有有界小 dict（卡片 150，满则清空），无无限增长。
-- 封面直出不进 Python：列表封面全在 pic.hfdqcn.cn，为 AES 密文
-  （octet-stream），明文变体逐一实测皆无（同路径 new/image 密文、
-  .webp 密文、expose.eisees.com 无 auth 返回空、缩略图参数仍密文）；
-  唯一明文是详情页 og:image 的 expose 带 auth= 签名 + 爬虫 UA，
-  列表页不下发该签名且不可推导。故列表加密封面 vod_pic 置空占位，
-  详情抓到 og 明文时直链直出（@User-Agent 后缀），绝不 localProxy
-  解密占壳线程（旧版每分类 23 张 proxy 封面洪水把分类拖慢 3-7 倍）。
-- 列表减半至 12 条/页；分类/列表/详情只留必要字段。
+- 不削减内容：列表全量（站内一页约 23 条，不截断）、分类全量、
+  封面全量解密，不减条数、不置空封面。
+- 每次响应必关闭（with），页面/封面分 Session 分连接池且
+  pool_block=False，封面并发不占页面连接、不排队等池；Session
+  双重检查加锁只建一次，连接复用（封面池 32）。
+- 封面 AES-128-CBC 加密：proxyUrl({'type': 'img', 'url': pic}) 整串
+  传递（与 51吃瓜对齐），localProxy 抓取解密，JPEG 原图优先、
+  WebP 仅兜底（部分壳不渲染 WebP）；auth_key 等查询串整串传递，
+  被壳拆成独立参数时拼回。详情 og:image 明文（expose+auth）直链
+  直出不进 Python。
+- 解密不占壳线程的优化：原生 AES 优先（壳内 javax.crypto /
+  OpenSSL ctypes / pycryptodome / cryptography，探测一次缓存并
+  向量自检），无原生才纯 Python
+  （表只建一次、struct 整包解包）；解密结果 LRU 缓存（240 张 /
+  48MB，逐出最旧不整清，命中即回并带 Cache-Control 让壳也缓存）；
+  同图并发单飞去重；锁只护字典、绝不护网络/解密；封面超时
+  (3.05, 8) 封顶单张占用，故障不拖分类（分池）。
 - 播放 POST /api/videos/{id}/playback 取 data.streams.main（m3u8）
   + data.cdn 鉴权头；详情数字 id 有卡片信息时免抓详情页直调播放接口。
 
@@ -28,8 +35,11 @@ ext 示例：字符串域名 "https://thu.taxjmxznkl.cc"，或
 import html
 import json
 import re
+import struct
 import sys
+import threading
 import urllib.parse
+from collections import OrderedDict
 
 sys.path.append('..')
 from base.spider import Spider
@@ -107,11 +117,24 @@ class Spider(Spider):
         "Referer": hosts[0] + "/",
     }
     header = headers
-    # 类级状态仅此几项且全部有界：满则清空，不记失败、不记域名状态
-    _sess = None           # 页面 Session
-    _cards = {}            # vod_id -> (标题, 原始封面)，上限 150
+    # 封面 AES-128-CBC（前端 lazyload.js，ASCII 16 字节 key/iv）
+    IMG_KEY = b"f5d965df75336270"
+    IMG_IV = b"97b60394abc2fbe1"
+    _WEBP_BASE = "https://new2.hfdqcn.cn"
+    _WEBP_HOSTS = ("pic.hfdqcn.cn", "new.hfdqcn.cn", "image.hfdqcn.cn")
+    # 类级状态仅此几项且全部有界 LRU（逐出最旧、不整清），
+    # 不记失败、不记域名状态；锁只护字典，不护网络/解密
+    _lock = threading.Lock()
+    _sess = None           # 页面 Session（与封面分池）
+    _img_sess = None       # 封面 Session
+    _img_cache = OrderedDict()  # 去查询串路径 -> (类型, 字节)
+    _img_cache_bytes = 0
+    _img_inflight = {}     # key -> Event，同图并发单飞
+    _cards = OrderedDict()  # vod_id -> (标题, 原始封面)，上限 300
     _play_headers = {}     # 最近一次播放的 CDN 鉴权头
     _play_by_url = {}      # m3u8 url -> 鉴权头，上限 16
+    _aes_tables = None     # 纯 Python AES 解密表，只建一次
+    _crypto_aes = False    # False=未探测，None=无原生 AES
 
     def getName(self):
         return "91视频"
@@ -193,9 +216,20 @@ class Spider(Spider):
     def _page_session(self):
         cls = type(self)
         if cls._sess is None:
-            cls._sess = self._make_session(4)
+            with cls._lock:
+                if cls._sess is None:
+                    cls._sess = self._make_session(4)
         return cls._sess
 
+    def _img_session(self):
+        cls = type(self)
+        if cls._img_sess is None:
+            with cls._lock:
+                if cls._img_sess is None:
+                    # 池 32 >= 一页 23 张全并发，pool_block=False
+                    # 溢出新建不排队；keep-alive 复用连接
+                    cls._img_sess = self._make_session(32)
+        return cls._img_sess
 
     @staticmethod
     def _valid_page(text):
@@ -262,7 +296,7 @@ class Spider(Spider):
             return url, headers
         return "", {}
 
-    # ---------- 封面：直出不进 Python，绝不 localProxy 解密 ----------
+    # ---------- 封面：proxy 全量解密，缓存/单飞/分池优化 ----------
     def _fix_url(self, url):
         url = html.unescape(str(url or "")).strip()
         if url.startswith("//"):
@@ -271,26 +305,409 @@ class Spider(Spider):
             return self.host + url
         return url
 
-    def _direct_pic(self, pic):
-        """明文图直链直出让壳加载；加密图床（*.hfdqcn.cn 密文、
-        expose 无 auth 返回空）无明文变体，置空占位，不让壳白抓
-        55KB 密文、更不进 Python 解密。详情 og:image 的 expose
-        带 auth= 签名时配爬虫 UA 后缀即明文 JPEG，直出。"""
+    def _proxy_pic(self, pic):
         pic = self._fix_url(pic)
         if not pic.startswith("http"):
-            return ""
+            return pic or ""
+        # 详情 og 明文（expose 带 auth= 签名 + 爬虫 UA 即 JPEG）
+        # 直链直出，不进 Python 占壳线程；加密图床走 proxy 解密
         p = urllib.parse.urlparse(pic)
-        if p.netloc.endswith("hfdqcn.cn"):
-            return ""
-        if p.netloc == "expose.eisees.com":
-            if "auth=" in p.query:
-                return pic + "@User-Agent=facebookexternalhit/1.1"
-            return ""
+        if p.netloc == "expose.eisees.com" and "auth=" in p.query:
+            return pic + "@User-Agent=facebookexternalhit/1.1"
+        try:
+            return self.proxyUrl({'type': 'img', 'url': pic})
+        except Exception:
+            pass
+        try:
+            proxy = self.getProxyUrl()
+        except Exception:
+            proxy = ""
+        if proxy:
+            sep = "&" if "?" in proxy else "?"
+            return (proxy + sep + "type=img&url="
+                    + urllib.parse.quote(pic, safe=""))
         return pic
 
+    @classmethod
+    def _aes_tables_build(cls, key):
+        if cls._aes_tables is not None:
+            return cls._aes_tables
+        with cls._lock:
+            if cls._aes_tables is not None:
+                return cls._aes_tables
+            return cls._aes_tables_build_locked(key)
+
+    @classmethod
+    def _aes_tables_build_locked(cls, key):
+        def mul(a, b):
+            r = 0
+            while b:
+                if b & 1:
+                    r ^= a
+                a = ((a << 1) ^ (0x1B if a & 0x80 else 0)) & 0xFF
+                b >>= 1
+            return r
+        def pw(a, e):
+            r = 1
+            while e:
+                if e & 1:
+                    r = mul(r, a)
+                a = mul(a, a)
+                e >>= 1
+            return r
+        sbox = []
+        for i in range(256):
+            inv = 0 if i == 0 else pw(i, 254)
+            s = inv
+            for sh in (1, 2, 3, 4):
+                s ^= ((inv << sh) | (inv >> (8 - sh))) & 0xFF
+            sbox.append((s ^ 0x63) & 0xFF)
+        inv_sbox = [0] * 256
+        for i, v in enumerate(sbox):
+            inv_sbox[v] = i
+        Td = [[], [], [], []]
+        for x in range(256):
+            v = inv_sbox[x]
+            a, b, c, d = mul(v, 14), mul(v, 9), mul(v, 13), mul(v, 11)
+            Td[0].append(a << 24 | b << 16 | c << 8 | d)
+            Td[1].append(d << 24 | a << 16 | b << 8 | c)
+            Td[2].append(c << 24 | d << 16 | a << 8 | b)
+            Td[3].append(b << 24 | c << 16 | d << 8 | a)
+        w = list(key)
+        rcon = 1
+        for i in range(4, 44):
+            t = w[(i - 1) * 4:i * 4]
+            if i % 4 == 0:
+                t = [sbox[t[1]] ^ rcon, sbox[t[2]], sbox[t[3]],
+                     sbox[t[0]]]
+                rcon = mul(rcon, 2)
+            for j in range(4):
+                w.append(w[(i - 4) * 4 + j] ^ t[j])
+        W = [int.from_bytes(bytes(w[i * 4:i * 4 + 4]), 'big')
+             for i in range(44)]
+        def im(x):
+            a, b, c, d = x >> 24 & 255, x >> 16 & 255, x >> 8 & 255, x & 255
+            return ((mul(a, 14) ^ mul(b, 11) ^ mul(c, 13) ^ mul(d, 9)) << 24
+                    | (mul(a, 9) ^ mul(b, 14) ^ mul(c, 11) ^ mul(d, 13)) << 16
+                    | (mul(a, 13) ^ mul(b, 9) ^ mul(c, 14) ^ mul(d, 11)) << 8
+                    | (mul(a, 11) ^ mul(b, 13) ^ mul(c, 9) ^ mul(d, 14)))
+        rk = ([W[40:]]
+              + [[im(x) for x in W[r * 4:r * 4 + 4]]
+                 for r in range(9, 0, -1)]
+              + [W[:4]])
+        F = [tuple(inv_sbox[x] << sh for x in range(256))
+             for sh in (24, 16, 8, 0)]
+        cls._aes_tables = (Td, rk, F)
+        return cls._aes_tables
+
+    @classmethod
+    def _aes_cbc_decrypt_pure(cls, data, key, iv):
+        Td, rk, F = cls._aes_tables_build(key)
+        T0, T1, T2, T3 = Td
+        F0, F1, F2, F3 = F
+        n = len(data) // 16 * 16
+        if not n:
+            return b""
+        words = struct.unpack(">%dI" % (n // 4), data[:n])
+        out = [0] * (n // 4)
+        p0, p1, p2, p3 = struct.unpack(">4I", iv)
+        r0, r10 = rk[0], rk[10]
+        rounds = rk[1:10]
+        for i in range(0, len(words), 4):
+            c0, c1, c2, c3 = words[i], words[i + 1], words[i + 2], words[i + 3]
+            s0 = c0 ^ r0[0]
+            s1 = c1 ^ r0[1]
+            s2 = c2 ^ r0[2]
+            s3 = c3 ^ r0[3]
+            for k in rounds:
+                s0, s1, s2, s3 = (
+                    T0[s0 >> 24] ^ T1[s3 >> 16 & 255] ^ T2[s2 >> 8 & 255]
+                    ^ T3[s1 & 255] ^ k[0],
+                    T0[s1 >> 24] ^ T1[s0 >> 16 & 255] ^ T2[s3 >> 8 & 255]
+                    ^ T3[s2 & 255] ^ k[1],
+                    T0[s2 >> 24] ^ T1[s1 >> 16 & 255] ^ T2[s0 >> 8 & 255]
+                    ^ T3[s3 & 255] ^ k[2],
+                    T0[s3 >> 24] ^ T1[s2 >> 16 & 255] ^ T2[s1 >> 8 & 255]
+                    ^ T3[s0 & 255] ^ k[3])
+            out[i] = (F0[s0 >> 24] ^ F1[s3 >> 16 & 255]
+                      ^ F2[s2 >> 8 & 255] ^ F3[s1 & 255] ^ r10[0]) ^ p0
+            out[i + 1] = (F0[s1 >> 24] ^ F1[s0 >> 16 & 255]
+                          ^ F2[s3 >> 8 & 255] ^ F3[s2 & 255] ^ r10[1]) ^ p1
+            out[i + 2] = (F0[s2 >> 24] ^ F1[s1 >> 16 & 255]
+                          ^ F2[s0 >> 8 & 255] ^ F3[s3 & 255] ^ r10[2]) ^ p2
+            out[i + 3] = (F0[s3 >> 24] ^ F1[s2 >> 16 & 255]
+                          ^ F2[s1 >> 8 & 255] ^ F3[s0 & 255] ^ r10[3]) ^ p3
+            p0, p1, p2, p3 = c0, c1, c2, c3
+        return struct.pack(">%dI" % len(out), *out)
+
+    @classmethod
+    def _native_aes(cls):
+        """探测原生 AES 一次并缓存：壳内 javax.crypto（Chaquopy
+        直调 Java，毫秒级）优先，其次 pycryptodome/cryptography；
+        全无返回 None 走纯 Python。"""
+        if cls._crypto_aes is not False:
+            return cls._crypto_aes
+        with cls._lock:
+            if cls._crypto_aes is not False:
+                return cls._crypto_aes
+            found = None
+            try:
+                from javax.crypto import Cipher as JCipher
+                from javax.crypto.spec import IvParameterSpec, SecretKeySpec
+                found = ("javax", (JCipher, SecretKeySpec, IvParameterSpec))
+            except Exception:
+                found = cls._probe_openssl()
+                for mod in (("Crypto.Cipher", "Cryptodome.Cipher")
+                            if found is None else ()):
+                    try:
+                        AES = __import__(mod, fromlist=["AES"]).AES
+                        found = ("pycryptodome", AES)
+                        break
+                    except Exception:
+                        pass
+                if found is None:
+                    try:
+                        from cryptography.hazmat.primitives.ciphers import (
+                            Cipher, algorithms, modes)
+                        found = ("cryptography", (Cipher, algorithms, modes))
+                    except Exception:
+                        found = None
+            cls._crypto_aes = found
+            return found
+
+    @classmethod
+    def _probe_openssl(cls):
+        """ctypes 调 libcrypto EVP（原生速度、释放 GIL 的 C 调用）；
+        已知向量自检通过才采用，加载不了返回 None。"""
+        try:
+            import ctypes
+            import ctypes.util
+            names = [ctypes.util.find_library("crypto"),
+                     "libcrypto.so", "libcrypto.so.3",
+                     "libcrypto.so.1.1"]
+            lib = None
+            for n in names:
+                if not n:
+                    continue
+                try:
+                    lib = ctypes.CDLL(n)
+                    break
+                except Exception:
+                    continue
+            if lib is None:
+                return None
+            lib.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+            lib.EVP_aes_128_cbc.restype = ctypes.c_void_p
+            # 向量自检：AES-128 CBC iv=0 解已知密文应得已知明文
+            out = cls._openssl_decrypt(
+                lib, bytes.fromhex("69c4e0d86a7b0430d8cdb78070b4c55a"),
+                bytes(range(16)), bytes(16))
+            if out != bytes.fromhex("00112233445566778899aabbccddeeff"):
+                return None
+            return ("openssl", lib)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _openssl_decrypt(lib, data, key, iv):
+        import ctypes
+        ctx = lib.EVP_CIPHER_CTX_new()
+        if not ctx:
+            return None
+        try:
+            if lib.EVP_DecryptInit_ex(
+                    ctypes.c_void_p(ctx),
+                    ctypes.c_void_p(lib.EVP_aes_128_cbc()), None,
+                    bytes(key), bytes(iv)) != 1:
+                return None
+            lib.EVP_CIPHER_CTX_set_padding(ctypes.c_void_p(ctx), 0)
+            buf = ctypes.create_string_buffer(len(data) + 16)
+            out_len = ctypes.c_int(0)
+            if lib.EVP_DecryptUpdate(
+                    ctypes.c_void_p(ctx), buf, ctypes.byref(out_len),
+                    bytes(data), len(data)) != 1:
+                return None
+            total = out_len.value
+            fin_len = ctypes.c_int(0)
+            if lib.EVP_DecryptFinal_ex(
+                    ctypes.c_void_p(ctx),
+                    ctypes.byref(buf, total),
+                    ctypes.byref(fin_len)) != 1:
+                return None
+            return buf.raw[:total + fin_len.value]
+        finally:
+            lib.EVP_CIPHER_CTX_free(ctypes.c_void_p(ctx))
+
+    def _decrypt_img(self, data):
+        try:
+            if not data:
+                return None
+            if self._img_type(data):
+                return data
+            data = data[:len(data) // 16 * 16]
+            if not data:
+                return None
+            dec = None
+            native = type(self)._native_aes()
+            try:
+                if native and native[0] == "javax":
+                    JCipher, SecretKeySpec, IvParameterSpec = native[1]
+                    cipher = JCipher.getInstance("AES/CBC/NoPadding")
+                    cipher.init(JCipher.DECRYPT_MODE,
+                                SecretKeySpec(self.IMG_KEY, "AES"),
+                                IvParameterSpec(self.IMG_IV))
+                    dec = bytes(cipher.doFinal(data))
+                elif native and native[0] == "openssl":
+                    dec = self._openssl_decrypt(
+                        native[1], data, self.IMG_KEY, self.IMG_IV)
+                elif native and native[0] == "pycryptodome":
+                    AES = native[1]
+                    dec = AES.new(self.IMG_KEY, AES.MODE_CBC,
+                                  self.IMG_IV).decrypt(data)
+                elif native:
+                    Cipher, algorithms, modes = native[1]
+                    d = Cipher(algorithms.AES(self.IMG_KEY),
+                               modes.CBC(self.IMG_IV)).decryptor()
+                    dec = d.update(data) + d.finalize()
+            except Exception:
+                dec = None
+            if not dec or not self._img_type(dec):
+                dec = self._aes_cbc_decrypt_pure(data, self.IMG_KEY,
+                                                 self.IMG_IV)
+            if dec[:3] == b"\xff\xd8\xff":
+                end = dec.rfind(b"\xff\xd9")
+                return dec[:end + 2] if end != -1 else dec
+            if (dec[:8] == b"\x89PNG\r\n\x1a\n" or dec[:4] == b"GIF8"
+                    or (dec[:4] == b"RIFF" and dec[8:12] == b"WEBP")):
+                pad = dec[-1]
+                return dec[:-pad] if 0 < pad <= 16 else dec
+            return None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _img_type(content):
+        if content[:3] == b"\xff\xd8\xff":
+            return "image/jpeg"
+        if content[:8] == b"\x89PNG\r\n\x1a\n":
+            return "image/png"
+        if content[:4] == b"GIF8":
+            return "image/gif"
+        if content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+            return "image/webp"
+        return ""
+
+    @staticmethod
+    def _proxy_param_url(param):
+        """取 param['url'] 还原封面 URL：auth_key 等查询串被壳拆成
+        独立参数时拼回，二次编码时 unquote 还原。"""
+        url = str((param or {}).get("url") or "")
+        for _ in range(3):
+            if url.startswith(("http://", "https://")) or "%" not in url:
+                break
+            url = urllib.parse.unquote(url)
+        if not url.startswith("http"):
+            return url
+        extra = [(k, v) for k, v in (param or {}).items()
+                 if k not in ("type", "url", "siteKey", "do")
+                 and v not in ("", None)]
+        have = set(re.findall(r"[?&]([^=&]+)=", url))
+        extra = [(k, v) for k, v in extra if k not in have]
+        if extra:
+            sep = "" if url.endswith(("?", "&")) else (
+                "&" if "?" in url else "?")
+            url += sep + "&".join(
+                "%s=%s" % (k, urllib.parse.quote(str(v), safe=""))
+                for k, v in extra)
+        return url
+
     def localProxy(self, param):
-        # 封面已直出/占位，Python 不再代理解密任何图片
-        return [404, "text/plain", "", {}]
+        try:
+            if isinstance(param, str):
+                param = dict(urllib.parse.parse_qsl(param))
+            param = param or {}
+            if param.get("type") != "img":
+                return [404, "text/plain", "", {}]
+            url = self._proxy_param_url(param)
+            if not url.startswith("http"):
+                return [404, "text/plain", "", {}]
+            cls = type(self)
+            p = urllib.parse.urlparse(url)
+            # 缓存键去查询串：auth_key 轮换仍命中同一封面
+            key = p.scheme + "://" + p.netloc + p.path
+            # 单飞：同图并发只一个线程抓+解密，其余等结果后命中
+            # 缓存（等上限 12s，超时自己抓，不死等）；锁只护字典
+            event, owner = None, False
+            for _ in range(3):
+                with cls._lock:
+                    hit = cls._img_cache.get(key)
+                    if hit:
+                        cls._img_cache.move_to_end(key)
+                        return [200, hit[0], hit[1],
+                                {"Cache-Control": "max-age=86400"}]
+                    event = cls._img_inflight.get(key)
+                    if event is None:
+                        event = threading.Event()
+                        cls._img_inflight[key] = event
+                        owner = True
+                if owner:
+                    break
+                event.wait(12)
+            try:
+                # JPEG 原图优先，WebP 版（同路径 .webp）仅原图失败兜底
+                candidates = [url]
+                if (p.netloc in self._WEBP_HOSTS
+                        and re.search(r"\.(?:jpe?g|png|bmp)$", p.path, re.I)):
+                    candidates.append(self._WEBP_BASE + p.path + ".webp")
+                headers = {
+                    "User-Agent": self.headers["User-Agent"],
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                    "Referer": self.host + "/",
+                }
+                sess = self._img_session()
+                for cand in candidates:
+                    try:
+                        with sess.get(cand, headers=headers,
+                                      timeout=(3.05, 8), verify=False,
+                                      stream=True,
+                                      proxies=sess.proxies or None) as rsp:
+                            if rsp.status_code != 200:
+                                continue
+                            chunks, size = [], 0
+                            for chunk in rsp.iter_content(65536):
+                                if chunk:
+                                    chunks.append(chunk)
+                                    size += len(chunk)
+                                if size > 4000000:
+                                    break
+                            content = b"".join(chunks)
+                    except Exception:
+                        continue
+                    if content and not self._img_type(content):
+                        content = self._decrypt_img(content) or b""
+                    ctype = self._img_type(content)
+                    if content and ctype:
+                        with cls._lock:
+                            old = cls._img_cache.pop(key, None)
+                            if old:
+                                cls._img_cache_bytes -= len(old[1])
+                            cls._img_cache[key] = (ctype, content)
+                            cls._img_cache_bytes += len(content)
+                            while (len(cls._img_cache) > 240
+                                   or cls._img_cache_bytes > 48 * 1024 * 1024):
+                                _, evicted = cls._img_cache.popitem(last=False)
+                                cls._img_cache_bytes -= len(evicted[1])
+                        return [200, ctype, content,
+                                {"Cache-Control": "max-age=86400"}]
+                return [404, "text/plain", "", {}]
+            finally:
+                if owner:
+                    with cls._lock:
+                        if cls._img_inflight.get(key) is event:
+                            del cls._img_inflight[key]
+                    event.set()
+        except Exception:
+            return [404, "text/plain", "", {}]
 
     # ---------- 列表解析 ----------
     def _parse_cards(self, page):
@@ -316,18 +733,20 @@ class Spider(Spider):
                     continue
                 seen.add(vod_id)
                 cards = type(self)._cards
-                if len(cards) >= 150:
-                    cards.clear()
-                cards[vod_id] = (title, self._fix_url(pic))
+                with type(self)._lock:
+                    if vod_id in cards:
+                        cards.move_to_end(vod_id)
+                    cards[vod_id] = (title, self._fix_url(pic))
+                    while len(cards) > 300:
+                        cards.popitem(last=False)
                 dm = re.search(r'(\d{1,2}:\d{2}(?::\d{2})?)',
                                page[m.end():m.end() + 600])
-                item = {"vod_id": vod_id, "vod_name": title,
-                        "vod_pic": self._direct_pic(pic)}
-                if dm:
-                    item["vod_remarks"] = dm.group(1)
-                videos.append(item)
-                if len(videos) >= 12:  # 列表减半：23/24 -> 12
-                    return videos
+                videos.append({
+                    "vod_id": vod_id,
+                    "vod_name": title,
+                    "vod_pic": self._proxy_pic(pic),
+                    "vod_remarks": dm.group(1) if dm else "",
+                })
             if len(videos) >= 5:
                 return videos
         if not videos:
@@ -342,9 +761,7 @@ class Spider(Spider):
                     continue
                 seen.add(vod_id)
                 videos.append({"vod_id": vod_id, "vod_name": title,
-                               "vod_pic": ""})
-                if len(videos) >= 12:
-                    break
+                               "vod_pic": "", "vod_remarks": ""})
         return videos
 
     def _diag_card(self):
@@ -353,6 +770,10 @@ class Spider(Spider):
             "vod_name": "⚠ 91视频 加载失败，点开看说明",
             "vod_pic": "",
             "vod_remarks": "网络连不上镜像",
+            "vod_content": ("本次请求主镜像与候选镜像都未返回页面。"
+                            "返回重新进入分类即会从主镜像重试；"
+                            "持续失败多为当前网络拦截镜像域名或"
+                            "镜像已更换，可换网络或更新接口 ext。"),
         }
 
     def _list_result(self, videos, pg, page=""):
@@ -364,7 +785,7 @@ class Spider(Spider):
             r'href="[^"]*(?:[?&]|&amp;)page=(\d+)', page or "")]
         if pages:
             pagecount = max(max(pages), pg)
-        limit = len(videos) or 12
+        limit = len(videos) or 23
         if not total:
             total = (pagecount - 1) * limit + len(videos) if videos else 0
         return {"list": videos, "page": pg, "pagecount": pagecount,
@@ -389,7 +810,8 @@ class Spider(Spider):
     def homeContent(self, filter=False):
         # 静态分类秒回不抓站，推荐走 homeVideoContent
         return {"class": [{"type_id": t, "type_name": n}
-                          for t, n in _CATEGORIES]}
+                          for t, n in _CATEGORIES],
+                "filters": {}, "list": []}
 
     def homeVideoContent(self):
         page = self._fetch("/comic/index/video?category=play&page=1")
@@ -404,7 +826,7 @@ class Spider(Spider):
         if str(tid) == "av" and pg > 1:
             # /comic/index/av 为聚合页无分页，翻页走各 AV 主题分类
             return {"list": [], "page": pg, "pagecount": pg - 1,
-                    "limit": 12, "total": 12}
+                    "limit": 23, "total": 23}
         page = self._fetch(self._category_path(str(tid), pg))
         videos = self._parse_cards(page)
         if not videos:
@@ -427,11 +849,6 @@ class Spider(Spider):
         if vod_id.startswith("diag"):
             card = self._diag_card()
             card.update({"vod_play_from": "",
-                         "vod_content": ("本次请求主镜像与候选镜像都未"
-                                         "返回页面。返回重新进入分类即会"
-                                         "从主镜像重试；持续失败多为当前"
-                                         "网络拦截镜像域名或镜像已更换，"
-                                         "可换网络或更新接口 ext。"),
                          "vod_play_url": "打开镜像首页$" + self.host + "/"})
             return card
         if vod_id.startswith("av:"):
@@ -448,7 +865,8 @@ class Spider(Spider):
             url, _ = self._playback(video_id, path)
             if url:
                 return {"vod_id": vod_id, "vod_name": title,
-                        "vod_pic": self._direct_pic(pic),
+                        "vod_pic": self._proxy_pic(pic) if pic else "",
+                        "vod_remarks": "", "vod_content": title,
                         "vod_play_from": "91视频",
                         "vod_play_url": "HLS$" + url}
         page = self._fetch(path)
@@ -474,23 +892,21 @@ class Spider(Spider):
             page)
         if m:
             og = html.unescape(m.group(1))
-            # og 明文（expose+auth）优先于加密 poster
+            # og 明文（expose+auth）优先于加密 poster，直链直出
             if "auth=" in og or not pic:
                 pic = og
         url, _ = self._playback(video_id, path) if video_id else ("", {})
         remarks = "" if url else "播放接口未返回直链"
-        item = {
+        return {
             "vod_id": vod_id,
             "vod_name": title,
-            "vod_pic": self._direct_pic(pic),
+            "vod_pic": self._proxy_pic(pic) if pic else "",
+            "vod_remarks": remarks,
+            "vod_content": (title + "\n" + remarks) if remarks else title,
             "vod_play_from": "91视频",
             "vod_play_url": ("HLS$" + url) if url
                             else ("播放$" + self.host + path),
         }
-        if remarks:
-            item["vod_remarks"] = remarks
-            item["vod_content"] = remarks
-        return item
 
     def detailContent(self, ids=None):
         if isinstance(ids, str):
@@ -506,9 +922,9 @@ class Spider(Spider):
                        or type(self)._play_headers
                        or {"User-Agent": self.headers["User-Agent"],
                            "Referer": self.host + "/"})
-            return {"parse": 0, "playUrl": "", "url": play_id,
+            return {"parse": 0, "jx": 0, "playUrl": "", "url": play_id,
                     "header": json.dumps(headers)}
-        return {"parse": 1, "playUrl": "", "url": play_id,
+        return {"parse": 1, "jx": 0, "playUrl": "", "url": play_id,
                 "header": json.dumps(self.headers)}
 
     def getDependence(self):

@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-# 海角社区 py 源（极简请求层）：单主 host、timeout=15、无拉黑/冷却/缓存状态机。
+# 海角社区 py 源：单主 host、整次请求总时限封顶、无拉黑/冷却。
+# 列表恢复站内一页全条数（撤销虚拟页减半），封面直出。
 # 每次请求都从主 host 开始，仅连接类异常才顺序试后备；下次请求仍从主 host 开始。
 # 封面直出（大图交给壳的图片库流式加载/降采样/缓存），不走 localProxy 转发积压。
 import html
 import json
 import re
 import sys
+import threading
+import time
 from urllib.parse import quote, urlparse
 
 sys.path.append('..')
@@ -36,37 +39,15 @@ class Spider(Spider):
         self.host = self.hosts[0]
         self.headers = self._make_headers(self.host)
         self.session = None
+        self.img_session = None  # 封面与页面分池，封面洪水堵不住分类
         self._diag = []
-        self._img_cache = {}  # 仅 localProxy 兼容用，有界（见 localProxy）
+        self._img_cache = {}
+        self._img_cache_bytes = 0
+        self._page_cache = {}  # path -> (过期时刻, html)，仅成功页、短 TTL
+        self._cache_lock = threading.Lock()
 
     def getName(self):
         return '海角社区'
-
-    # 虚拟页映射：壳 pg 两页对应站内一页（奇数页=前半，偶数页=后半），
-    # 列表条数减半、封面并发减半；pagecount 翻倍、limit=半页条数、
-    # total 按站内全量（站内总页×站内整页条数）估算，三者同步。
-    @staticmethod
-    def _vpage(pg):
-        return (pg - 1) // 2 + 1, (pg - 1) % 2
-
-    @staticmethod
-    def _half(items, half_idx):
-        if not items:
-            return []
-        h = (len(items) + 1) // 2
-        return items[h:] if half_idx else items[:h]
-
-    @staticmethod
-    def _vmeta(pg, site_pg, half_idx, site_pc, full_len, slice_len):
-        site_pc = max(int(site_pc or site_pg), site_pg)
-        vpc = site_pc * 2
-        if half_idx == 0 and full_len > 1:
-            vpc = max(vpc, pg + 1)
-        if site_pg >= site_pc and full_len <= 1:
-            # 末页仅 1 条时没有后半页，不虚报一页空列表
-            vpc = pg if half_idx == 0 else max(pg - 1, 1)
-        return {'page': pg, 'pagecount': max(vpc, 1),
-                'limit': slice_len, 'total': site_pc * full_len}
 
     @staticmethod
     def _make_headers(host):
@@ -76,6 +57,7 @@ class Spider(Spider):
             'Referer': host + '/',
             'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'Accept-Encoding': 'gzip, deflate',
         }
 
     @staticmethod
@@ -110,6 +92,15 @@ class Spider(Spider):
         self.headers = self._make_headers(self.host)
         self._diag = []
         self._img_cache = {}
+        self._img_cache_bytes = 0
+        self._page_cache = {}
+        for _sess in (self.session, self.img_session):
+            if _sess is not None:
+                try:
+                    _sess.close()
+                except Exception:
+                    pass
+        self.img_session = None
         if self.session is not None:
             try:
                 self.session.close()
@@ -127,8 +118,15 @@ class Spider(Spider):
             session.mount('https://', adapter)
             session.mount('http://', adapter)
             self.session = session
+            img = requests.Session()
+            img_adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8,
+                                      max_retries=0, pool_block=False)
+            img.mount('https://', img_adapter)
+            img.mount('http://', img_adapter)
+            self.img_session = img
         except Exception:
             self.session = None
+            self.img_session = None
 
     def isVideoFormat(self, url):
         return bool(re.search(r'\.(m3u8|mp4)(\?|$)', url or ''))
@@ -143,36 +141,110 @@ class Spider(Spider):
         return None
 
     def destroy(self):
-        if self.session is not None:
-            try:
-                self.session.close()
-            except Exception:
-                pass
-            self.session = None
+        for _sess in (self.session, self.img_session):
+            if _sess is not None:
+                try:
+                    _sess.close()
+                except Exception:
+                    pass
+        self.session = None
+        self.img_session = None
+
+    # 总时限封顶：旧 timeout=15 是连接/读取分段计，串行镜像最坏
+    # 4x(15+15)=120s、慢滴漏更久，就是转圈真因之一。现整次请求
+    # 10s 封顶（连接<=3.5s），快速失败才试后备，主 host 快速
+    # 5xx/连接错先原地重试一次（好域名第一重试），不拉黑不冷却。
+    _FETCH_BUDGET = 10.0
+    _PAGE_CACHE_TTL = 45.0
+    _PAGE_CACHE_MAX = 48  # 覆盖全部类目来回切换；每页<200KB
+
+    def _cacheable(self, path):
+        return ('/category/' in path or '/vod/show/' in path
+                or '/vod/search' in path or path == '/')
 
     def _fetch(self, path):
-        """一次请求：主 host 优先，仅连接类异常顺序 fallback。
-        无总时限、无拉黑/冷却/负缓存、无跨请求状态；响应必关闭。"""
         self._diag = []
         if self.session is None:
             self._diag = ['requests 不可用']
             return ''
-        for host in self.hosts:
+        if self._cacheable(path):
+            with self._cache_lock:
+                hit = self._page_cache.get(path)
+            if hit and hit[0] > time.monotonic():
+                return hit[1]
+        deadline = time.monotonic() + self._FETCH_BUDGET
+        queue = list(self.hosts)
+        retried_main = False
+        while queue:
+            remain = deadline - time.monotonic()
+            if remain <= 0.5:
+                self._diag.append('总时限 %ds 用尽' % int(self._FETCH_BUDGET))
+                break
+            host = queue.pop(0)
+            attempt_start = time.monotonic()
+            # 后面还有镜像时单 host 最多占 6s，给后备留时间
+            attempt_deadline = min(deadline, attempt_start + 6) \
+                if queue else deadline
+            fast_fail = False
             try:
-                with self.session.get(host + path,
-                                      headers=dict(self.headers, Referer=host + '/'),
-                                      timeout=15, verify=False) as rsp:
+                with self.session.get(
+                        host + path,
+                        headers=dict(self.headers, Referer=host + '/'),
+                        timeout=(min(3.5, remain),
+                                 max(attempt_deadline
+                                     - time.monotonic(), 0.5)),
+                        stream=True, verify=False) as rsp:
                     if rsp.status_code != 200:
                         self._diag.append('%s HTTP %d'
-                                          % (urlparse(host).netloc, rsp.status_code))
-                        if rsp.status_code in (403, 429) or rsp.status_code >= 500:
-                            continue  # 502 等不短路，继续试后续 host
+                                          % (urlparse(host).netloc,
+                                             rsp.status_code))
+                        if rsp.status_code in (403, 429) \
+                                or rsp.status_code >= 500:
+                            fast_fail = rsp.status_code >= 500
+                            if fast_fail and not retried_main \
+                                    and host == self.hosts[0] \
+                                    and time.monotonic() - attempt_start < 2:
+                                retried_main = True
+                                queue.insert(0, host)
+                            continue
                         return ''
-                    rsp.encoding = 'utf-8'
-                    return rsp.text or ''
+                    chunks, size, over = [], 0, False
+                    for chunk in rsp.iter_content(65536):
+                        if not chunk:
+                            continue
+                        chunks.append(chunk)
+                        size += len(chunk)
+                        if size > 3 * 1024 * 1024:
+                            over = True
+                            break
+                        if time.monotonic() > attempt_deadline:
+                            over = True
+                            self._diag.append('%s 读取超时'
+                                              % urlparse(host).netloc)
+                            break
+                    if over:
+                        continue
+                    text = b''.join(chunks).decode('utf-8', 'ignore')
+                    if text:
+                        if self._cacheable(path):
+                            with self._cache_lock:
+                                self._page_cache[path] = (
+                                    time.monotonic()
+                                    + self._PAGE_CACHE_TTL, text)
+                                while len(self._page_cache) \
+                                        > self._PAGE_CACHE_MAX:
+                                    self._page_cache.pop(
+                                        next(iter(self._page_cache)), None)
+                        return text
+                    self._diag.append('%s 空响应' % urlparse(host).netloc)
             except Exception as exc:
                 self._diag.append('%s %s' % (urlparse(host).netloc,
                                              type(exc).__name__))
+                if not retried_main and host == self.hosts[0] \
+                        and time.monotonic() - attempt_start < 2 \
+                        and deadline - time.monotonic() > 6:
+                    retried_main = True
+                    queue.insert(0, host)
                 continue
         return ''
 
@@ -249,23 +321,22 @@ class Spider(Spider):
 
     def homeVideoContent(self):
         items = self._parse_list(self._fetch('/category/newUpdate/'))
-        return {'list': self._half(items, 0) or [self._diag_item()]}
+        return {'list': items or [self._diag_item()]}
 
     def categoryContent(self, tid, pg=1, filter=False, extend=None):
         pg = max(1, int(pg or 1))
-        site_pg, half_idx = self._vpage(pg)
-        page = self._fetch('/category/%s/' % tid if site_pg == 1
-                           else '/category/%s/%s/' % (tid, site_pg))
+        page = self._fetch('/category/%s/' % tid if pg == 1
+                           else '/category/%s/%s/' % (tid, pg))
         items = self._parse_list(page)
-        pages = [int(x) for x in re.findall(r'/category/%s/(\d+)/' % re.escape(str(tid)), page)]
-        site_pc = max(pages) if pages else site_pg
+        pages = [int(x) for x in re.findall(
+            r'/category/%s/(\d+)/' % re.escape(str(tid)), page)]
+        site_pc = max(pages) if pages else pg
         if not items:
             return {'list': [self._diag_item()], 'page': pg,
                     'pagecount': pg, 'limit': 1, 'total': 1}
-        sliced = self._half(items, half_idx)
-        return dict({'list': sliced},
-                    **self._vmeta(pg, site_pg, half_idx, site_pc,
-                                  len(items), len(sliced)))
+        return {'list': items, 'page': pg,
+                'pagecount': max(site_pc, pg), 'limit': len(items),
+                'total': max(site_pc, pg) * len(items)}
 
     def _detail_m3u8(self, page):
         urls, seen = [], set()
@@ -311,19 +382,16 @@ class Spider(Spider):
 
     def searchContent(self, key, quick=False, pg='1'):
         pg = max(1, int(pg or 1))
-        site_pg, half_idx = self._vpage(pg)
-        page = self._fetch('/search/%s/%s/' % (quote(str(key)), site_pg))
+        page = self._fetch('/search/%s/%s/' % (quote(str(key)), pg))
         items = self._parse_list(page)
         if not items:
             return {'list': [self._diag_item()], 'page': pg,
                     'pagecount': pg, 'limit': 1, 'total': 1}
-        pages = [int(x) for x in re.findall(r'/search/[^"\']*/(\d+)/', page)]
-        site_pc = max(pages) if pages else \
-            (site_pg + 1 if len(items) >= 12 else site_pg)
-        sliced = self._half(items, half_idx)
-        return dict({'list': sliced},
-                    **self._vmeta(pg, site_pg, half_idx, site_pc,
-                                  len(items), len(sliced)))
+        pages = [int(x) for x in re.findall(r"/search/[^\"']*/(\d+)/", page)]
+        site_pc = max(pages) if pages else (pg + 1 if len(items) >= 15 else pg)
+        return {'list': items, 'page': pg,
+                'pagecount': max(site_pc, pg), 'limit': len(items),
+                'total': max(site_pc, pg) * len(items)}
 
     def _play_header(self):
         return json.dumps({'User-Agent': self.headers.get('User-Agent', ''),
@@ -340,26 +408,46 @@ class Spider(Spider):
                 'header': self._play_header()}
 
     def localProxy(self, param=None):
-        # 封面已直出，此处仅兼容旧缓存的 proxy 地址：同步转发、无闸无队列，
-        # 简单有界缓存（40 张），响应必关闭，不占页面请求（pool_block=False）
+        # 封面直出，此处仅兼容旧缓存 proxy 地址：独立 img_session 分池，
+        # 短超时，缓存按字节有界（总<=8MB、单张>2MB 不缓存只返回），
+        # 旧版 40 张大图缓存可达约 200MB 是内存/转圈隐患。
         url = (param or {}).get('url', '') if isinstance(param, dict) else ''
-        if not url or self.session is None:
+        sess = self.img_session or self.session
+        if not url or sess is None:
             return [404, 'text/plain', b'', {}]
-        hit = self._img_cache.get(url)
+        with self._cache_lock:
+            hit = self._img_cache.get(url)
         if hit:
             return [200, hit[0], hit[1], {}]
         try:
-            with self.session.get(url, headers=self.headers,
-                                  timeout=15, verify=False) as rsp:
+            with sess.get(url, headers=self.headers,
+                          timeout=(3, 6), stream=True,
+                          verify=False) as rsp:
                 if rsp.status_code != 200:
                     return [rsp.status_code, 'text/plain', b'', {}]
-                content = rsp.content
+                chunks, size = [], 0
+                for chunk in rsp.iter_content(65536):
+                    if chunk:
+                        chunks.append(chunk)
+                        size += len(chunk)
+                        if size > 10 * 1024 * 1024:
+                            return [404, 'text/plain', b'', {}]
+                content = b''.join(chunks)
                 ctype = rsp.headers.get('Content-Type') or 'image/jpeg'
             if not content:
                 return [404, 'text/plain', b'', {}]
-            self._img_cache[url] = (ctype, content)
-            while len(self._img_cache) > 40:
-                self._img_cache.pop(next(iter(self._img_cache)), None)
+            if len(content) <= 2 * 1024 * 1024:
+                with self._cache_lock:
+                    old = self._img_cache.pop(url, None)
+                    if old:
+                        self._img_cache_bytes -= len(old[1])
+                    self._img_cache[url] = (ctype, content)
+                    self._img_cache_bytes += len(content)
+                    while self._img_cache_bytes > 8 * 1024 * 1024 \
+                            and self._img_cache:
+                        _k, _v = next(iter(self._img_cache.items()))
+                        del self._img_cache[_k]
+                        self._img_cache_bytes -= len(_v[1])
             return [200, ctype, content, {}]
         except Exception:
             return [404, 'text/plain', b'', {}]
