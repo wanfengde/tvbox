@@ -3,7 +3,7 @@
 # 列表恢复站内一页全条数（撤销虚拟页减半），封面直出。
 # 无拉黑/冷却/负缓存/熔断/预取/竞速/线程。每次请求都从主 host 开始，
 # 仅连接类异常才顺序试后备镜像；下次请求仍从主 host 开始。
-# 封面直出（实测无 Referer 亦 200），不走 localProxy 转发积压。
+# 普通 jpg 封面直出；webp.hahacdn.com 不可达改 localProxy 兜底。
 import html
 import json
 import re
@@ -35,6 +35,19 @@ class Spider(Spider):
                ('50', '吃瓜黑料'), ('51', 'AI短剧'), ('52', 'AI换脸'),
                ('53', 'AV解说')]
 
+    _cls_lock = threading.Lock()
+    _cls_img_cache = {}       # url -> (ctype, bytes)，缩图后有界
+    _cls_img_inflight = {}    # url -> Event，singleflight
+    _cls_img_fail = {}        # url -> 过期时刻，失败负缓存防反复占队列
+    _cls_page_cache = {}      # path -> (过期时刻, html)，短 TTL
+    _cls_session = None
+    _cls_img_session = None
+    _good_host = None         # 上次成功 host，Referer 跟随
+
+    def _cur_host(self):
+        good = type(self)._good_host
+        return good if good in getattr(self, 'hosts', []) else self.host
+
     def __init__(self):
         try:
             super().__init__()
@@ -46,10 +59,12 @@ class Spider(Spider):
         self.session = None
         self.img_session = None  # 封面与页面分池，封面洪水堵不住分类
         self._diag = []
-        self._img_cache = {}
-        self._img_cache_bytes = 0
-        self._page_cache = {}  # path -> (过期时刻, html)，仅成功页、短 TTL
-        self._cache_lock = threading.Lock()
+        # 类级共享缓存/锁：壳换实例/re-init 不丢封面与页面缓存
+        self._img_cache = type(self)._cls_img_cache
+        self._img_inflight = type(self)._cls_img_inflight
+        self._img_fail = type(self)._cls_img_fail
+        self._page_cache = type(self)._cls_page_cache
+        self._cache_lock = type(self)._cls_lock
 
     def getName(self):
         return '好色猫'
@@ -92,22 +107,10 @@ class Spider(Spider):
         self.host = self.hosts[0]
         self.headers = self._make_headers(self.host)
         self._diag = []
-        self._img_cache = {}
-        self._img_cache_bytes = 0
-        self._page_cache = {}
-        for _sess in (self.session, self.img_session):
-            if _sess is not None:
-                try:
-                    _sess.close()
-                except Exception:
-                    pass
-        self.img_session = None
-        if self.session is not None:
-            try:
-                self.session.close()
-            except Exception:
-                pass
-            self.session = None
+        if type(self)._cls_session is not None:
+            self.session = type(self)._cls_session
+            self.img_session = type(self)._cls_img_session
+            return
         try:
             import requests
             from requests.adapters import HTTPAdapter
@@ -119,12 +122,14 @@ class Spider(Spider):
             session.mount('https://', adapter)
             session.mount('http://', adapter)
             self.session = session
+            type(self)._cls_session = session
             img = requests.Session()
             img_adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8,
                                       max_retries=0, pool_block=False)
             img.mount('https://', img_adapter)
             img.mount('http://', img_adapter)
             self.img_session = img
+            type(self)._cls_img_session = img
         except Exception:
             self.session = None
             self.img_session = None
@@ -142,14 +147,7 @@ class Spider(Spider):
         return None
 
     def destroy(self):
-        for _sess in (self.session, self.img_session):
-            if _sess is not None:
-                try:
-                    _sess.close()
-                except Exception:
-                    pass
-        self.session = None
-        self.img_session = None
+        pass  # 类级共享连接池不随实例销毁
 
     # 总时限封顶：旧 timeout=15 是连接/读取分段计，串行镜像最坏
     # 4x(15+15)=120s、慢滴漏更久，就是转圈真因之一。现整次请求
@@ -227,6 +225,7 @@ class Spider(Spider):
                         continue
                     text = b''.join(chunks).decode('utf-8', 'ignore')
                     if text:
+                        type(self)._good_host = host
                         if self._cacheable(path):
                             with self._cache_lock:
                                 self._page_cache[path] = (
@@ -251,41 +250,49 @@ class Spider(Spider):
 
     # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
     # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
-    # 端口（写死旧端口失效）；&v=2 破壳内失败集（同串失败一次
-    # 进程内永不重试）；siteKey 为空才 fallback proxyUrl()+v，
+    # 端口（写死旧端口失效）；&v=3 破壳内失败集（同串失败一次
+    # 进程内永不重试）；proxyUrl() 优先，手拼 proxy:// 兜底，
     # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
     # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
     _PIC_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 
     def _proxy_img(self, pic):
-        site_key = getattr(self, 'siteKey', '') or ''
-        if site_key:
-            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=2'
-                    % (quote(str(site_key), safe=''),
-                       quote(pic, safe='')))
+        # proxyUrl() 优先：壳自知当前端口/siteKey，手拼 proxy:// 仅作
+        # proxyUrl 不可用时兜底；&v=3 换串破壳失败集（旧 v=2 串失败
+        # 一次进程内永不重试）。localProxy 单线程排队，handler 须
+        # 缓存命中秒回（见各源 localProxy 后端缓存+singleflight）。
         try:
             url = self.proxyUrl({'type': 'img', 'url': pic}) or ''
         except Exception:
             url = ''
         if url:
-            return url + ('&' if '?' in url else '?') + 'v=2'
+            return url + ('&' if '?' in url else '?') + 'v=3'
+        site_key = getattr(self, 'siteKey', '') or ''
+        if site_key:
+            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=3'
+                    % (quote(str(site_key), safe=''),
+                       quote(pic, safe='')))
         return pic  # 代理不可用也不置空，保留原址
 
     def _direct_pic(self, pic):
         if (not pic or not pic.startswith('http')
                 or '@Referer=' in pic or '@User-Agent=' in pic):
             return pic or ''
-        return (pic + '@Referer=' + self.host + '/'
+        return (pic + '@Referer=' + self._cur_host() + '/'
                 + '@User-Agent=' + self._PIC_UA)
 
     def _pic(self, pic):
-        # 封面直出带 Referer/UA 后缀（实测 CDN 无 Referer 亦 200，
-        # 带头防防盗链收紧；不走 localProxy 转发）
+        # webp.hahacdn.com 域名 Glide 直连不可达（失败集锁死），改走
+        # localProxy 兜底（壳内 DoH/requests 取图+缓存+singleflight）；
+        # img.omutf 等普通 jpg 直链带头直出，不占单线程代理队列
         pic = html.unescape((pic or '').strip())
         if pic.startswith('//'):
             pic = 'https:' + pic
         elif pic.startswith('/'):
-            pic = self.host + pic
+            pic = self._cur_host() + pic
+        if 'webp.hahacdn.com' in pic or re.search(
+                r'\.webp(?:[?#]|$)', pic, re.I):
+            return self._proxy_img(pic)
         return self._direct_pic(pic)
 
     def _parse_list(self, page):
@@ -392,51 +399,119 @@ class Spider(Spider):
                 'url': self.host + '/index.php/vod/play/id/%s/sid/1/nid/1.html' % play_id,
                 'header': header}
 
-    def localProxy(self, param=None):
-        # 封面直出，此处仅兼容旧缓存 proxy 地址：独立 img_session 分池，
-        # 短超时，缓存按字节有界（总<=8MB、单张>2MB 不缓存只返回），
-        # 旧版 40 张大图缓存可达约 200MB 是内存/转圈隐患。
-        url = (param or {}).get('url', '') if isinstance(param, dict) else ''
-        sess = self.img_session or self.session
-        if not url or sess is None:
-            return [404, 'text/plain', b'', {}]
-        with self._cache_lock:
-            hit = self._img_cache.get(url)
-        if hit:
-            body = bytes(hit[1])
-            return [200, hit[0], body,
-                    {'Content-Length': str(len(body))}]
+    @staticmethod
+    def _img_ctype(content):
+        # 按魔数修正 MIME：上游谎报（如 text/base64.jpg）会让 Glide 拒图
+        if content[:3] == b'\xff\xd8\xff':
+            return 'image/jpeg'
+        if content[:8] == b'\x89PNG\r\n\x1a\n':
+            return 'image/png'
+        if content[:4] == b'GIF8':
+            return 'image/gif'
+        if content[:4] == b'RIFF' and content[8:12] == b'WEBP':
+            return 'image/webp'
+        return ''
+
+    @staticmethod
+    def _shrink_img(content):
+        # 大图缩至 540 宽（draft 半解码快）；无 PIL/小图/非 JPEG 原样
+        if len(content) <= 120000 or content[:3] != b'\xff\xd8\xff':
+            return content
         try:
-            with sess.get(url, headers=self.headers,
-                          timeout=(3, 6), stream=True,
-                          verify=False) as rsp:
+            import io
+            from PIL import Image
+            img = Image.open(io.BytesIO(content))
+            if img.width <= 540:
+                return content
+            img.draft('RGB', (540, 540))
+            img = img.convert('RGB')
+            if img.width > 540:
+                img.thumbnail((540, max(1, 540 * img.height // img.width)))
+            buf = io.BytesIO()
+            img.save(buf, 'JPEG', quality=72)
+            small = buf.getvalue()
+            return small if 0 < len(small) < len(content) else content
+        except Exception:
+            return content
+
+    def _fetch_img(self, url):
+        # 后端缓存+singleflight：同图并发只上游取一次，其余等缓存；
+        # localProxy 单线程排队时重复请求命中缓存秒回、不再排队取图
+        for _ in range(2):
+            with self._cache_lock:
+                hit = self._img_cache.get(url)
+                if hit:
+                    return hit
+                if self._img_fail.get(url, 0) > time.monotonic():
+                    return None  # 负缓存内快失败，不再排队上游
+                ev = self._img_inflight.get(url)
+                if ev is None:
+                    ev = threading.Event()
+                    self._img_inflight[url] = ev
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                ev.wait(15)
+                continue
+            try:
+                result = self._fetch_img_inner(url)
+                if not result:
+                    with self._cache_lock:
+                        self._img_fail[url] = time.monotonic() + 20
+                if result:
+                    with self._cache_lock:
+                        self._img_cache[url] = result
+                        while len(self._img_cache) > 160 or sum(
+                                len(v[1]) for v in self._img_cache.values()
+                        ) > 16 * 1024 * 1024:
+                            self._img_cache.pop(
+                                next(iter(self._img_cache)), None)
+                return result
+            finally:
+                with self._cache_lock:
+                    self._img_inflight.pop(url, None)
+                ev.set()
+        with self._cache_lock:
+            return self._img_cache.get(url)
+
+    def _fetch_img_inner(self, url):
+        sess = self.img_session or self.session
+        if sess is None:
+            return None
+        try:
+            with sess.get(url, headers=dict(
+                    self.headers, Referer=self._cur_host() + '/',
+                    Accept='image/avif,image/webp,image/*,*/*;q=0.8'),
+                    timeout=(2.5, 5), stream=True, verify=False) as rsp:  # 不可达快失败不堵队列
                 if rsp.status_code != 200:
-                    return [rsp.status_code, 'text/plain', b'', {}]
+                    return None
                 chunks, size = [], 0
                 for chunk in rsp.iter_content(65536):
                     if chunk:
                         chunks.append(chunk)
                         size += len(chunk)
-                        if size > 10 * 1024 * 1024:
-                            return [404, 'text/plain', b'', {}]
-                content = b''.join(chunks)
-                ctype = rsp.headers.get('Content-Type') or 'image/jpeg'
-            if not content:
-                return [404, 'text/plain', b'', {}]
-            if len(content) <= 2 * 1024 * 1024:
-                with self._cache_lock:
-                    old = self._img_cache.pop(url, None)
-                    if old:
-                        self._img_cache_bytes -= len(old[1])
-                    self._img_cache[url] = (ctype, content)
-                    self._img_cache_bytes += len(content)
-                    while self._img_cache_bytes > 8 * 1024 * 1024 \
-                            and self._img_cache:
-                        _k, _v = next(iter(self._img_cache.items()))
-                        del self._img_cache[_k]
-                        self._img_cache_bytes -= len(_v[1])
-            content = bytes(content)
-            return [200, ctype, content,
-                    {'Content-Length': str(len(content))}]
+                    if size > 12 * 1024 * 1024:
+                        return None
+            content = self._shrink_img(b''.join(chunks))
+            ctype = self._img_ctype(content)
+            if not content or not ctype:
+                return None
+            return (ctype, bytes(content))
         except Exception:
-            return [404, 'text/plain', b'', {}]
+            return None
+
+    def localProxy(self, param=None):
+        # 四元组 [状态, MIME, bytes, 头]；no-store 防壳缓存失败/旧图，
+        # 重复出图靠后端缓存+singleflight 秒回（单线程排队不堵）
+        url = (param or {}).get('url', '') if isinstance(param, dict) else ''
+        if not url:
+            return [404, 'text/plain', b'', {'Cache-Control': 'no-store',
+                                             'Content-Length': '0'}]
+        hit = self._fetch_img(url)
+        if not hit:
+            return [404, 'text/plain', b'', {'Cache-Control': 'no-store',
+                                             'Content-Length': '0'}]
+        ctype, body = hit[0], bytes(hit[1])
+        return [200, ctype, body, {'Cache-Control': 'no-store',
+                                   'Content-Length': str(len(body))}]

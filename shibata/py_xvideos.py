@@ -22,6 +22,7 @@ import json
 import re
 import sys
 import threading
+import time
 import urllib.parse
 
 sys.path.append('..')
@@ -51,7 +52,11 @@ class Spider(Spider):
     # 类级共享连接池：壳换实例/重复 init 也不丢已建 TLS 连接
     _cls_lock = threading.Lock()
     _cls_session = None
+    _cls_img_session = None
     _good_host = None  # 上次成功 host，下次排第一（不拉黑其余候选）
+    _page_cache = {}   # path -> (过期时刻, html)，分类短 TTL
+    _img_cache = {}    # url -> (ctype, bytes)，代理兜底后端缓存
+    _img_inflight = {}  # url -> Event，singleflight
 
     categories = [
         ('最新', 'new'), ('本月最佳', 'best'), ('AI', 'c/AI-239'),
@@ -139,6 +144,10 @@ class Spider(Spider):
                 cls._cls_session = sess
             return cls._cls_session
 
+    def _cur_host(self):
+        good = type(self)._good_host
+        return good if good in getattr(self, 'hosts', []) else self.host
+
     def _ordered_hosts(self):
         # 上次成功 host 排第一，其余保持原序全部保留依次 fallback
         good = type(self)._good_host
@@ -153,6 +162,15 @@ class Spider(Spider):
             p = urllib.parse.urlparse(path)
             path = p.path + (("?" + p.query) if p.query else "")
         self._diag = ["路径：" + path]
+        # 分类/首页/搜索短 TTL 缓存（详情不缓存，HLS token 不过期）：
+        # 来回切分类秒回，不重复占连接；45s 后自动回源不 stale
+        cacheable = (path == "/" or path.startswith(
+            ("/new", "/best", "/c/", "/tags/", "/?k=")))
+        if cacheable:
+            with type(self)._cls_lock:
+                hit = type(self)._page_cache.get(path)
+            if hit and hit[0] > time.monotonic():
+                return hit[1]
         for host in self._ordered_hosts():
             try:
                 headers = dict(self.headers, Referer=host + "/")
@@ -190,6 +208,13 @@ class Spider(Spider):
                                      % (status, len(text)))
                 self._diag.append("%s 成功" % host)
                 type(self)._good_host = host
+                if cacheable:
+                    with type(self)._cls_lock:
+                        type(self)._page_cache[path] = (
+                            time.monotonic() + 45, text)
+                        while len(type(self)._page_cache) > 48:
+                            type(self)._page_cache.pop(
+                                next(iter(type(self)._page_cache)), None)
                 return text
             except Exception as e:
                 self._diag.append("%s 失败：%s %s"
@@ -208,40 +233,45 @@ class Spider(Spider):
         url = html.unescape(url.strip())
         if url.startswith("//"):
             return "https:" + url
-        return urllib.parse.urljoin(self.host + "/", url)
+        return urllib.parse.urljoin(self._cur_host() + "/", url)
 
     # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
     # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
-    # 端口（写死旧端口失效）；&v=2 破壳内失败集（同串失败一次
-    # 进程内永不重试）；siteKey 为空才 fallback proxyUrl()+v，
+    # 端口（写死旧端口失效）；&v=3 破壳内失败集（同串失败一次
+    # 进程内永不重试）；proxyUrl() 优先，手拼 proxy:// 兜底，
     # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
     # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
     _PIC_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
     def _proxy_img(self, pic):
-        site_key = getattr(self, "siteKey", "") or ""
-        if site_key:
-            return ("proxy://do=py&siteKey=%s&type=img&url=%s&v=2"
-                    % (urllib.parse.quote(str(site_key), safe=""),
-                       urllib.parse.quote(pic, safe="")))
+        # proxyUrl() 优先：壳自知当前端口/siteKey，手拼 proxy:// 仅作
+        # proxyUrl 不可用时兜底；&v=3 换串破壳失败集（旧 v=2 串失败
+        # 一次进程内永不重试）。localProxy 单线程排队，handler 须
+        # 缓存命中秒回（见各源 localProxy 后端缓存+singleflight）。
         try:
-            url = self.proxyUrl({"type": "img", "url": pic}) or ""
+            url = self.proxyUrl({'type': 'img', 'url': pic}) or ''
         except Exception:
-            url = ""
+            url = ''
         if url:
-            return url + ("&" if "?" in url else "?") + "v=2"
+            return url + ('&' if '?' in url else '?') + 'v=3'
+        site_key = getattr(self, 'siteKey', '') or ''
+        if site_key:
+            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=3'
+                    % (urllib.parse.quote(str(site_key), safe=''),
+                       urllib.parse.quote(pic, safe='')))
         return pic  # 代理不可用也不置空，保留原址
 
     def _direct_pic(self, pic):
         if (not pic or not pic.startswith("http")
                 or "@Referer=" in pic or "@User-Agent=" in pic):
             return pic or ""
-        return (pic + "@Referer=" + self.host + "/"
+        return (pic + "@Referer=" + self._cur_host() + "/"
                 + "@User-Agent=" + self._PIC_UA)
 
     def _pic(self, pic):
-        # CDN 直链带 Referer/UA 后缀直出，不进 Python
-        return self._direct_pic(pic)
+        # CDN 直链带 Referer（跟随成功 host）/UA 后缀直出，不进
+        # Python、不占单线程代理队列；THUMBNUM 占位符换 1 防 404
+        return self._direct_pic((pic or "").replace("THUMBNUM", "1"))
 
     def _parse_list(self, page_html):
         videos, seen = [], set()
@@ -382,16 +412,98 @@ class Spider(Spider):
 
     def playerContent(self, flag, id, vipFlags=None):
         self._ensure_init()
+        headers = dict(self.headers, Referer=self._cur_host() + "/")
         return {"parse": 0, "jx": 0, "url": str(id or ""),
-                "header": json.dumps(self.headers)}
+                "header": json.dumps(headers)}
 
     def getDependence(self):
         return ""
 
-    def localProxy(self, param):
-        # 封面已全部 CDN 直出，不再经 Python 转发；旧缓存代理地址直接 404，
-        # 绝不发起上游请求，封面洪水无法占用页面连接/线程。
-        return [404, "text/plain", b"", {}]
+    def localProxy(self, param=None):
+        # 封面主路 CDN 直出；代理仅兜底旧地址：后端缓存+singleflight、
+        # 魔数修正 MIME、四元组+no-store，命中秒回不堵单线程队列
+        self._ensure_init()
+        url = (param or {}).get("url", "") if isinstance(param, dict) else ""
+        if not url or not url.startswith("http"):
+            return [404, "text/plain", b"",
+                    {"Cache-Control": "no-store", "Content-Length": "0"}]
+        for _ in range(2):
+            with type(self)._cls_lock:
+                hit = type(self)._img_cache.get(url)
+                if hit:
+                    body = bytes(hit[1])
+                    return [200, hit[0], body,
+                            {"Cache-Control": "no-store",
+                             "Content-Length": str(len(body))}]
+                ev = type(self)._img_inflight.get(url)
+                if ev is None:
+                    ev = threading.Event()
+                    type(self)._img_inflight[url] = ev
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                ev.wait(12)
+                continue
+            try:
+                return self._proxy_fetch_img(url)
+            finally:
+                with type(self)._cls_lock:
+                    type(self)._img_inflight.pop(url, None)
+                ev.set()
+        return [404, "text/plain", b"",
+                {"Cache-Control": "no-store", "Content-Length": "0"}]
+
+    def _proxy_fetch_img(self, url):
+        try:
+            with type(self)._cls_lock:
+                if type(self)._cls_img_session is None:
+                    import requests
+                    from requests.adapters import HTTPAdapter
+                    sess = requests.Session()
+                    ad = HTTPAdapter(pool_connections=4, pool_maxsize=8,
+                                     max_retries=0, pool_block=False)
+                    sess.mount("https://", ad)
+                    sess.mount("http://", ad)
+                    type(self)._cls_img_session = sess
+                sess = type(self)._cls_img_session
+            with sess.get(url, headers={
+                    "User-Agent": self._PIC_UA,
+                    "Referer": self._cur_host() + "/",
+                    "Accept": "image/avif,image/webp,image/*,*/*;q=0.8"},
+                    timeout=(3, 8), stream=True, verify=False) as rsp:
+                if rsp.status_code != 200:
+                    return [404, "text/plain", b"",
+                            {"Cache-Control": "no-store",
+                             "Content-Length": "0"}]
+                chunks, size = [], 0
+                for c in rsp.iter_content(65536):
+                    if c:
+                        chunks.append(c)
+                        size += len(c)
+                    if size > 3000000:
+                        break
+            content = b"".join(chunks)
+            ctype = ("image/jpeg" if content[:3] == b"\xff\xd8\xff" else
+                     "image/png" if content[:8] == b"\x89PNG\r\n\x1a\n" else
+                     "image/webp" if content[:4] == b"RIFF"
+                     and content[8:12] == b"WEBP" else "")
+            if not content or not ctype:
+                return [404, "text/plain", b"",
+                        {"Cache-Control": "no-store", "Content-Length": "0"}]
+            with type(self)._cls_lock:
+                type(self)._img_cache[url] = (ctype, content)
+                while len(type(self)._img_cache) > 100 or sum(
+                        len(v[1]) for v in type(self)._img_cache.values()
+                ) > 8 * 1024 * 1024:
+                    type(self)._img_cache.pop(
+                        next(iter(type(self)._img_cache)), None)
+            return [200, ctype, bytes(content),
+                    {"Cache-Control": "no-store",
+                     "Content-Length": str(len(content))}]
+        except Exception:
+            return [404, "text/plain", b"",
+                    {"Cache-Control": "no-store", "Content-Length": "0"}]
 
     def isVideoFormat(self, url):
         return bool(re.search(r"\.(m3u8|mp4)(\?|$)", str(url), re.I))

@@ -24,6 +24,7 @@ import re
 import struct
 import sys
 import threading
+import time
 from urllib.parse import quote, urljoin, urlparse
 
 sys.path.append('..')
@@ -65,7 +66,8 @@ class Spider(Spider):
                'Accept-Encoding': 'gzip, deflate',
                'Connection': 'keep-alive'}
     _TIMEOUT = (5, 15)  # (连接, 读)：死镜像快切，慢正文宽松
-    _IMG_CONCURRENCY = 6  # 封面取图+解密并发上限（排队不丢弃）
+    _IMG_CONCURRENCY = 3  # 封面取图+解密并发上限（排队不丢弃；代理单线程排队，不洪水抢页面）
+    _IMG_TIMEOUT = (3, 8)  # 封面短超时，排队时不长时间占代理
     _cls_session = None      # 类级共享页面池，换实例不丢连接
     _cls_img_session = None  # 类级共享封面池，与页面池分离
     _good_host = None        # 上次成功 host，下次排第一
@@ -73,6 +75,10 @@ class Spider(Spider):
     # 类级状态有界：封面缓存上限 100 张、AES 表按 key、key/iv 一对
     _lock = threading.Lock()
     _img_cache = {}
+    _img_cache_bytes = 0
+    _img_inflight = {}   # url -> Event，eracdn singleflight
+    _img_fail = {}       # url -> 过期时刻，失败负缓存
+    _page_cache = {}     # path -> (过期时刻, html)，分类短 TTL
     _aes_tables = {}
     _img_key_iv = None
     _fallback_key_iv = ('f8156c827d7157bac470d6b620eb7211',
@@ -153,6 +159,10 @@ class Spider(Spider):
                     cls._IMG_CONCURRENCY)
             return cls._cls_session, cls._cls_img_session
 
+    def _cur_host(self):
+        good = type(self)._good_host
+        return good if good in getattr(self, 'hosts', []) else self.host
+
     def _ordered_hosts(self):
         # 上次成功 host 排第一，其余保持原序全部保留依次 fallback
         good = type(self)._good_host
@@ -169,6 +179,13 @@ class Spider(Spider):
         if not path.startswith('/'):
             path = '/' + path
         self._diag = ['请求 %s' % path]
+        cacheable = path.startswith(('/show/', '/xxoo', '/s/'))
+        if cacheable:
+            with Spider._lock:
+                hit = Spider._page_cache.get(path)
+            if hit and hit[0] > time.monotonic():
+                self._remember_img_key(hit[1])
+                return hit[1]
         for host in self._ordered_hosts():
             try:
                 with self.session.get(
@@ -197,6 +214,13 @@ class Spider(Spider):
                 self._diag.append('%s 成功' % host)
                 type(self)._good_host = host
                 self._remember_img_key(text)
+                if cacheable:
+                    with Spider._lock:
+                        Spider._page_cache[path] = (
+                            time.monotonic() + 45, text)
+                        while len(Spider._page_cache) > 48:
+                            Spider._page_cache.pop(
+                                next(iter(Spider._page_cache)), None)
                 return text
             except Exception as exc:
                 self._diag.append('%s 失败：%s %s' % (
@@ -238,36 +262,40 @@ class Spider(Spider):
         if url.startswith('//'):
             return 'https:' + url
         if url.startswith('/'):
-            return self.host + url
+            return self._cur_host() + url
         return url
 
     # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
     # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
-    # 端口（写死旧端口失效）；&v=2 破壳内失败集（同串失败一次
-    # 进程内永不重试）；siteKey 为空才 fallback proxyUrl()+v，
+    # 端口（写死旧端口失效）；&v=3 破壳内失败集（同串失败一次
+    # 进程内永不重试）；proxyUrl() 优先，手拼 proxy:// 兜底，
     # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
     # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
     _PIC_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 
     def _proxy_img(self, pic):
-        site_key = getattr(self, 'siteKey', '') or ''
-        if site_key:
-            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=2'
-                    % (quote(str(site_key), safe=''),
-                       quote(pic, safe='')))
+        # proxyUrl() 优先：壳自知当前端口/siteKey，手拼 proxy:// 仅作
+        # proxyUrl 不可用时兜底；&v=3 换串破壳失败集（旧 v=2 串失败
+        # 一次进程内永不重试）。localProxy 单线程排队，handler 须
+        # 缓存命中秒回（见各源 localProxy 后端缓存+singleflight）。
         try:
             url = self.proxyUrl({'type': 'img', 'url': pic}) or ''
         except Exception:
             url = ''
         if url:
-            return url + ('&' if '?' in url else '?') + 'v=2'
+            return url + ('&' if '?' in url else '?') + 'v=3'
+        site_key = getattr(self, 'siteKey', '') or ''
+        if site_key:
+            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=3'
+                    % (quote(str(site_key), safe=''),
+                       quote(pic, safe='')))
         return pic  # 代理不可用也不置空，保留原址
 
     def _direct_pic(self, pic):
         if (not pic or not pic.startswith('http')
                 or '@Referer=' in pic or '@User-Agent=' in pic):
             return pic or ''
-        return (pic + '@Referer=' + self.host + '/'
+        return (pic + '@Referer=' + self._cur_host() + '/'
                 + '@User-Agent=' + self._PIC_UA)
 
     def _proxy_pic(self, pic):
@@ -466,16 +494,40 @@ class Spider(Spider):
         return 'image/jpeg'
 
     def _fetch_img(self, url):
-        # 取图+解密限并发排队：50 张封面全量加载不丢弃，但洪水不与
-        # 页面请求抢 CPU(GIL 解密)/带宽；有界缓存 100 张，命中不占闸
+        # eracdn 后端缓存+singleflight：同图并发只取图+解密一次，
+        # 其余等缓存秒回；代理单线程排队时重复请求不再排队上游
         self._ensure_init()
-        with Spider._lock:
-            hit = Spider._img_cache.get(url)
-        if hit:
-            return hit
         self._shared_sessions()
-        with type(self)._img_sem:
-            return self._fetch_img_inner(url)
+        for _ in range(2):
+            with Spider._lock:
+                hit = Spider._img_cache.get(url)
+                if hit:
+                    return hit
+                if Spider._img_fail.get(url, 0) > time.monotonic():
+                    return b'', ''
+                ev = Spider._img_inflight.get(url)
+                if ev is None:
+                    ev = threading.Event()
+                    Spider._img_inflight[url] = ev
+                    leader = True
+                else:
+                    leader = False
+            if not leader:
+                ev.wait(15)
+                continue
+            try:
+                with type(self)._img_sem:
+                    result = self._fetch_img_inner(url)
+                if not result[0]:
+                    with Spider._lock:
+                        Spider._img_fail[url] = time.monotonic() + 20
+                return result
+            finally:
+                with Spider._lock:
+                    Spider._img_inflight.pop(url, None)
+                ev.set()
+        with Spider._lock:
+            return Spider._img_cache.get(url) or (b'', '')
 
     def _fetch_img_inner(self, url):
         with Spider._lock:
@@ -487,9 +539,9 @@ class Spider(Spider):
                     url,
                     headers={'User-Agent': self.headers['User-Agent'],
                              'Accept': 'image/avif,image/webp,image/*,*/*;q=0.8',
-                             'Referer': self.host + '/',
-                             'Origin': self.host},
-                    timeout=self._TIMEOUT, verify=False,
+                             'Referer': self._cur_host() + '/',
+                             'Origin': self._cur_host()},
+                    timeout=self._IMG_TIMEOUT, verify=False,
                     stream=True) as rsp:
                 if rsp.status_code != 200:
                     return b'', ''
@@ -505,9 +557,16 @@ class Spider(Spider):
                 return b'', ''
             result = (content, self._img_ctype(content))
             with Spider._lock:
+                old = Spider._img_cache.pop(url, None)
+                if old:
+                    Spider._img_cache_bytes -= len(old[0])
                 Spider._img_cache[url] = result
-                while len(Spider._img_cache) > 100:
-                    Spider._img_cache.pop(next(iter(Spider._img_cache)))
+                Spider._img_cache_bytes += len(content)
+                while len(Spider._img_cache) > 100 or \
+                        Spider._img_cache_bytes > 24 * 1024 * 1024:
+                    _k, _v = next(iter(Spider._img_cache.items()))
+                    del Spider._img_cache[_k]
+                    Spider._img_cache_bytes -= len(_v[0])
             return result
         except Exception:
             return b'', ''
@@ -696,11 +755,11 @@ class Spider(Spider):
         vid = str(id or '').strip()
         if vid == '__diag__':
             return {'parse': 1, 'playUrl': '', 'url': '', 'header': '{}'}
-        referer = self.host + '/cn/video/' + vid
+        referer = self._cur_host() + '/cn/video/' + vid
         url = vid if self._is_media(vid) else ''
         mm = re.match(r'^(\d+)-(\d+)$', vid)
         if mm and not url:
-            referer = self.host + '/v/%s-%s-1/' % mm.groups()
+            referer = self._cur_host() + '/v/%s-%s-1/' % mm.groups()
             page = self._fetch('/v/%s-%s-1/' % mm.groups())
             pm = re.search(r'player_aaaa=(\{.*?\})\s*</script>', page or '', re.S)
             if pm:
@@ -719,7 +778,7 @@ class Spider(Spider):
             url = html.unescape(m.group(1) if m and m.groups()
                                 else (m.group(0) if m else ''))
         header = json.dumps({'User-Agent': self.headers['User-Agent'],
-                             'Referer': referer, 'Origin': self.host})
+                             'Referer': referer, 'Origin': self._cur_host()})
         if url:
             return {'parse': 0, 'playUrl': '', 'url': url, 'header': header}
         return {'parse': 1, 'playUrl': '', 'url': referer, 'header': header}
@@ -736,8 +795,9 @@ class Spider(Spider):
                 if not content:
                     return [404, 'text/plain', b'', {}]
                 content = bytes(content)
+                # no-store：防壳缓存旧图/失败，重图靠后端缓存秒回
                 return [200, ctype, content,
-                        {'Cache-Control': 'max-age=86400',
+                        {'Cache-Control': 'no-store',
                          'Content-Length': str(len(content))}]
             with self.img_session.get(
                     url,

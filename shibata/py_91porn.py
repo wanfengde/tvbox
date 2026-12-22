@@ -15,8 +15,8 @@
 - 封面 AES-128-CBC 加密：proxyUrl({'type': 'img', 'url': pic}) 整串
   传递（与 51吃瓜对齐），localProxy 抓取解密，JPEG 原图优先、
   WebP 仅兜底（部分壳不渲染 WebP）；auth_key 等查询串整串传递，
-  被壳拆成独立参数时拼回。详情 og:image 明文（expose+auth）直链
-  直出不进 Python。
+  被壳拆成独立参数时拼回。详情 og:image 明文（expose+auth）亦走 proxy，
+  localProxy 用爬虫 UA 取图。
 - 解密不占壳线程的优化：原生 AES 优先（壳内 javax.crypto /
   OpenSSL ctypes / pycryptodome / cryptography，探测一次缓存并
   向量自检），无原生才纯 Python
@@ -133,6 +133,7 @@ class Spider(Spider):
     _play_by_url = {}      # m3u8 url -> 鉴权头，上限 16
     _aes_tables = None     # 纯 Python AES 解密表，只建一次
     _crypto_aes = False    # False=未探测，None=无原生 AES
+    _proxies = None        # 壳注入的代理，类级共享 session 共用
 
     def getName(self):
         return "91porn"
@@ -152,6 +153,7 @@ class Spider(Spider):
             super().init(extend)
         except Exception:
             pass
+        self._capture_proxies()
         # 只定本次实例的 host 顺序，不读写任何类级域名状态：
         # 壳每请求重建实例/重 init 也不会把顺序改乱
         self.hosts = list(type(self)._default_hosts)
@@ -203,12 +205,36 @@ class Spider(Spider):
             sess.mount("http://", adapter)
         except Exception:
             pass
-        shell = getattr(self, "session", None)
-        try:
-            if shell is not None and getattr(shell, "proxies", None):
-                sess.proxies = dict(shell.proxies)
-        except Exception:
-            pass
+        proxies = self._capture_proxies()
+        if proxies:
+            try:
+                sess.proxies = dict(proxies)
+            except Exception:
+                pass
+        return sess
+
+    def _capture_proxies(self):
+        # 壳注入的 proxies/session.proxies，类级共享 session 共用；
+        # init 不重建连接池，仅同步代理到已有池
+        for cand in (getattr(self, "proxies", None),
+                     getattr(getattr(self, "session", None),
+                             "proxies", None)):
+            if cand:
+                try:
+                    type(self)._proxies = dict(cand)
+                except Exception:
+                    pass
+                break
+        return type(self)._proxies
+
+    def _sync_proxies(self, sess):
+        proxies = self._capture_proxies()
+        if sess is not None and proxies:
+            try:
+                if sess.proxies != proxies:
+                    sess.proxies = dict(proxies)
+            except Exception:
+                pass
         return sess
 
     def _page_session(self):
@@ -217,7 +243,7 @@ class Spider(Spider):
             with cls._lock:
                 if cls._sess is None:
                     cls._sess = self._make_session(4)
-        return cls._sess
+        return self._sync_proxies(cls._sess)
 
     def _img_session(self):
         cls = type(self)
@@ -227,7 +253,7 @@ class Spider(Spider):
                     # 池 32 >= 一页 23 张全并发，pool_block=False
                     # 溢出新建不排队；keep-alive 复用连接
                     cls._img_sess = self._make_session(32)
-        return cls._img_sess
+        return self._sync_proxies(cls._img_sess)
 
     @staticmethod
     def _valid_page(text):
@@ -304,26 +330,33 @@ class Spider(Spider):
         return url
 
     # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
-    # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
-    # 端口（写死旧端口失效）；&v=2 破壳内失败集（同串失败一次
-    # 进程内永不重试）；siteKey 为空才 fallback proxyUrl()+v，
-    # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
-    # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
+    # vod_pic 全部优先基类 self.proxyUrl({"type":"img","url":pic})
+    # 生成（siteKey/端口由壳注入最稳，手拼 proxy://do=py&siteKey
+    # 脆弱，仅 proxyUrl 不可用时兜底）；末尾追加 &v=3 破壳内
+    # 失败集（同串失败一次进程内永不重试，url 参数已编码，
+    # 追加在整串末尾不污染 url 值）。
     _PIC_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
     def _proxy_img(self, pic):
-        site_key = getattr(self, "siteKey", "") or ""
-        if site_key:
-            return ("proxy://do=py&siteKey=%s&type=img&url=%s&v=2"
-                    % (urllib.parse.quote(str(site_key), safe=""),
-                       urllib.parse.quote(pic, safe="")))
         try:
             url = self.proxyUrl({"type": "img", "url": pic}) or ""
         except Exception:
             url = ""
         if url:
-            return url + ("&" if "?" in url else "?") + "v=2"
-        return pic  # 代理不可用也不置空，保留原址
+            url = str(url)
+            if not re.search(r"[?&]v=3(?:&|$)", url):
+                # proxyUrl 多为 proxy://do=py&...&url=<编码> 无 "?"，
+                # 恒在末尾追加 &v=3（url 已编码不被污染）
+                url += ("&" if re.search(r"[?&=]", url) else "?") + "v=3"
+            return url
+        site_key = getattr(self, "siteKey", "") or ""
+        if site_key:
+            return ("proxy://do=py&siteKey=%s&type=img&url=%s&v=3"
+                    % (urllib.parse.quote(str(site_key), safe=""),
+                       urllib.parse.quote(pic, safe="")))
+        if "expose.eisees.com" in pic:
+            return pic + "@User-Agent=facebookexternalhit/1.1"
+        return self._direct_pic(pic)  # 代理不可用也不置空
 
     def _direct_pic(self, pic):
         if (not pic or not pic.startswith("http")
@@ -334,15 +367,13 @@ class Spider(Spider):
 
     def _proxy_pic(self, pic):
         pic = self._fix_url(pic)
+        if not pic:
+            return ""
         if not pic.startswith("http"):
-            return pic or ""
-        # 详情 og 明文（expose 带 auth= 签名 + 爬虫 UA 即 JPEG）
-        # 直链直出，不进 Python 占壳线程；加密图床走 proxy 解密
-        p = urllib.parse.urlparse(pic)
-        if p.netloc == "expose.eisees.com" and "auth=" in p.query:
-            # 详情明文图：爬虫 UA 后缀格式保留（值内无 @，壳提取后
-            # 作请求头）；不叠加 Referer，避免破坏已实测的取图方式
-            return pic + "@User-Agent=facebookexternalhit/1.1"
+            pic = self.host + "/" + pic.lstrip("/")
+        # 不分流：加密图/详情 og 明文（expose+auth）全走 proxy，
+        # localProxy 内 expose 用爬虫 UA 取明文、密文解密，
+        # 避免直链漏放进壳失败集
         return self._proxy_img(pic)
 
     @classmethod
@@ -644,16 +675,18 @@ class Spider(Spider):
                 param = dict(urllib.parse.parse_qsl(param))
             param = param or {}
             if param.get("type") != "img":
-                return [404, "text/plain", b"", {}]
+                return [404, "text/plain", b"",
+                            {"Cache-Control": "no-store"}]
             url = self._proxy_param_url(param)
             if not url.startswith("http"):
-                return [404, "text/plain", b"", {}]
+                return [404, "text/plain", b"",
+                            {"Cache-Control": "no-store"}]
             cls = type(self)
             p = urllib.parse.urlparse(url)
             # 缓存键去查询串：auth_key 轮换仍命中同一封面
             key = p.scheme + "://" + p.netloc + p.path
             # 单飞：同图并发只一个线程抓+解密，其余等结果后命中
-            # 缓存（等上限 12s，超时自己抓，不死等）；锁只护字典
+            # 缓存（排队等上限 20s 不快速失败，超时自己抓）；锁只护字典
             event, owner = None, False
             for _ in range(3):
                 with cls._lock:
@@ -671,20 +704,25 @@ class Spider(Spider):
                         owner = True
                 if owner:
                     break
-                event.wait(12)
+                event.wait(20)
             try:
                 # JPEG 原图优先，WebP 版（同路径 .webp）仅原图失败兜底
                 candidates = [url]
                 if (p.netloc in self._WEBP_HOSTS
                         and re.search(r"\.(?:jpe?g|png|bmp)$", p.path, re.I)):
                     candidates.append(self._WEBP_BASE + p.path + ".webp")
-                headers = {
-                    "User-Agent": self.headers["User-Agent"],
-                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                    "Referer": self.host + "/",
-                }
                 sess = self._img_session()
                 for cand in candidates:
+                    # expose 明文图需爬虫 UA 才回 JPEG，其余正常 UA
+                    headers = {
+                        "User-Agent": (
+                            "facebookexternalhit/1.1"
+                            if urllib.parse.urlparse(cand).netloc
+                            == "expose.eisees.com"
+                            else self.headers["User-Agent"]),
+                        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                        "Referer": self.host + "/",
+                    }
                     try:
                         with sess.get(cand, headers=headers,
                                       timeout=(3.05, 8), verify=False,
@@ -720,7 +758,8 @@ class Spider(Spider):
                         return [200, ctype, content,
                                 {"Cache-Control": "max-age=86400",
                                  "Content-Length": str(len(content))}]
-                return [404, "text/plain", b"", {}]
+                return [404, "text/plain", b"",
+                            {"Cache-Control": "no-store"}]
             finally:
                 if owner:
                     with cls._lock:
@@ -728,7 +767,8 @@ class Spider(Spider):
                             del cls._img_inflight[key]
                     event.set()
         except Exception:
-            return [404, "text/plain", b"", {}]
+            return [404, "text/plain", b"",
+                            {"Cache-Control": "no-store"}]
 
     # ---------- 列表解析 ----------
     def _parse_cards(self, page):
@@ -909,7 +949,7 @@ class Spider(Spider):
             page)
         if m:
             og = html.unescape(m.group(1))
-            # og 明文（expose+auth）优先于加密 poster，直链直出
+            # og 明文（expose+auth）优先于加密 poster，走 proxy
             if "auth=" in og or not pic:
                 pic = og
         url, _ = self._playback(video_id, path) if video_id else ("", {})
