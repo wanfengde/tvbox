@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 # 每日大赛 TVBox py 源（全量恢复版：列表不削减、封面 AES 解密恢复）
 # 列表返回站内整页全部条目（仅屏蔽词/广告过滤）；加密封面
-# proxyUrl({'type':'img','url':pic}) + localProxy 解密，优化见
-# _pic/_fetch_img。请求层：好 host 钉首位第一重试、失败顺序
+# proxyUrl({'type':'img','url':pic}) 生成串转 proxy:// 前缀
+# (端口由壳加载时改写) + localProxy 解密，优化见 _pic/_fetch_img。请求层：好 host 钉首位第一重试、失败顺序
 # fallback，页面/封面分池，无预取/竞速后台线程。
 import html
-import io
 import json
 import re
 import struct
@@ -218,20 +217,19 @@ class Spider(Spider):
     # 图床 pic.* /upload 为 AES-128-CBC 密文（key/iv 与 51吃瓜/每日
     # 大赛/同系站共用一套，真站实测解出 JPEG）。vod_pic 一律
     # proxyUrl({'type':'img','url':pic})，绝不置空丢封面；明文/social-default 亦全走 proxy。
-    # localProxy 优化：原生 AES 优先（Crypto/cryptography/javax，
-    # 后端只解析一次）→ 纯 Python T 表（类级只建一次）；封面独立
-    # Session 连接池复用、与页面池分离；16 并发信号量排队等待
-    # 30s 不快速失败（壳单线程执行器下封面排队，503 会进失败集）
-    # 冒充封面）；同图 singleflight 去重；有界 LRU 缓存 120 张/24MB；
-    # 大图 >400KB 有 PIL 时缩至 540 宽小图优先（无 PIL 原样出图）；
-    # 单图总时限内 502/503/429/连接抖动同址重试一次。
+    # localProxy 极速（壳每源单线程执行器，分类与封面同队串行，
+    # 60s 含排队超时 cancel）：无信号量/无 singleflight 等待，
+    # 短超时 (2,4)、单图总时限 6s、仅快速失败(抖动)同址重试
+    # 一次、原生 AES 优先（javax/Crypto/cryptography，后端只
+    # 解析一次）→ 纯 Python T 表；封面独立 Session 连接池与
+    # 页面池分离；有界 LRU 缓存 120 张/24MB；不缩图（本地
+    # 回环传输，Glide 自行采样，省串行队列 CPU）；失败统一
+    # 404 no-store 快速让位下一张，不写负缓存、不丢封面。
     _IMG_KEY = b'f5d965df75336270'
     _IMG_IV = b'97b60394abc2fbe1'
     _img_lock = threading.Lock()
     _img_cache = OrderedDict()
     _img_cache_bytes = 0
-    _img_inflight = {}
-    _img_sem = threading.BoundedSemaphore(16)
     _page_session = None
     _session_lock = threading.Lock()
     _proxies = None
@@ -239,12 +237,17 @@ class Spider(Spider):
     _aes_tables = None
     _aes_backend = 'unset'
 
-    # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
-    # vod_pic 全部优先基类 self.proxyUrl({'type':'img','url':pic})
-    # 生成（siteKey/端口由壳注入最稳，手拼 proxy://do=py&siteKey
-    # 脆弱，仅 proxyUrl 不可用时兜底）；末尾追加 &v=3 破壳内
-    # 失败集（同串失败一次进程内永不重试，url 参数已编码，
-    # 追加在整串末尾不污染 url 值）。
+    # 新壳（海阔/fongmi oktv5.6.0）封面形态，APK 实证：
+    # vod_pic 加载走 Lm22.e（Glide 模型构建），其首行调
+    # Lw24.j 把 proxy:// 改写为 http://127.0.0.1:<当前端口>
+    # /proxy? 再交 Glide；ImgUtil（海阔浏览器模块）不参与
+    # vod_pic 加载。故优先基类 self.proxyUrl({'type':'img',
+    # 'url':pic}) 生成串（siteKey 由壳注入最稳，空/错 siteKey
+    # 路由 500），再把烘焙的 127.0.0.1 端口前缀转回 proxy://
+    # 使端口在加载时由壳改写（不怕端口变化）；末尾 &v=4 破
+    # 壳内失败集（同串失败一次进程内钉死永不重试，url 参数已
+    # 编码，追加整串末尾不污染 url 值）。proxyUrl 不可用时
+    # 才手拼 proxy:// 兜底。
     _PIC_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 
     def _proxy_img(self, pic):
@@ -253,15 +256,22 @@ class Spider(Spider):
         except Exception:
             url = ''
         if url:
-            url = str(url)
-            if not re.search(r'[?&]v=3(?:&|$)', url):
-                # proxyUrl 多为 proxy://do=py&...&url=<编码> 无 '?'，
-                # 恒在末尾追加 &v=3（url 已编码不被污染）
-                url += ('&' if re.search(r'[?&=]', url) else '?') + 'v=3'
+            url = str(url).strip()
+            # 烘焙端口 http://127.0.0.1:<port>/proxy?... 转
+            # proxy://...，加载时 Lw24.j 以当前端口改写回来
+            m = re.match(r'https?://127\.0\.0\.1:\d+/proxy\?(.+)$',
+                         url)
+            if m:
+                url = 'proxy://' + m.group(1)
+            if re.search(r'(?:^|[?&])v=\d+(?:&|$)', url):
+                url = re.sub(r'((?:^|[?&])v=)\d+', r'\g<1>4', url,
+                             count=1)
+            else:
+                url += ('&' if re.search(r'[?&=]', url) else '?') + 'v=4'
             return url
         site_key = getattr(self, 'siteKey', '') or ''
         if site_key:
-            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=3'
+            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=4'
                     % (quote(str(site_key), safe=''),
                        quote(pic, safe='')))
         return self._direct_pic(pic)  # 代理不可用也不置空
@@ -270,7 +280,8 @@ class Spider(Spider):
         if (not pic or not pic.startswith('http')
                 or '@Referer=' in pic or '@User-Agent=' in pic):
             return pic or ''
-        return (pic + '@Referer=' + self.host + '/'
+        # #v=4 只改串破失败集，fragment 不发往图床
+        return (pic + '#v=4@Referer=' + self.host + '/'
                 + '@User-Agent=' + self._PIC_UA)
 
     def _pic(self, pic):
@@ -349,19 +360,33 @@ class Spider(Spider):
 
     @classmethod
     def _aes_native(cls):
-        # 原生 AES 后端只解析一次并缓存 callable；全无返回 None 走纯 Python
+        # 原生 AES 后端只解析一次并缓存 callable；壳内 javax
+        # (Java 原生) 优先，其次 Crypto/cryptography，全无才
+        # 走纯 Python T 表
         with cls._img_lock:
             if cls._aes_backend != 'unset':
                 return cls._aes_backend
         backend = None
-        for mod in ('Crypto.Cipher', 'Cryptodome.Cipher'):
-            try:
-                AES = __import__(mod, fromlist=['AES']).AES
-                backend = lambda d, AES=AES: AES.new(
-                    cls._IMG_KEY, AES.MODE_CBC, cls._IMG_IV).decrypt(d)
-                break
-            except Exception:
-                pass
+        try:
+            from javax.crypto import Cipher as JCipher
+            from javax.crypto.spec import IvParameterSpec, SecretKeySpec
+            def backend(d):
+                cipher = JCipher.getInstance('AES/CBC/NoPadding')
+                cipher.init(JCipher.DECRYPT_MODE,
+                            SecretKeySpec(cls._IMG_KEY, 'AES'),
+                            IvParameterSpec(cls._IMG_IV))
+                return bytes(cipher.doFinal(d))
+        except Exception:
+            backend = None
+        if backend is None:
+            for mod in ('Crypto.Cipher', 'Cryptodome.Cipher'):
+                try:
+                    AES = __import__(mod, fromlist=['AES']).AES
+                    backend = lambda d, AES=AES: AES.new(
+                        cls._IMG_KEY, AES.MODE_CBC, cls._IMG_IV).decrypt(d)
+                    break
+                except Exception:
+                    pass
         if backend is None:
             try:
                 from cryptography.hazmat.primitives.ciphers import (
@@ -370,18 +395,6 @@ class Spider(Spider):
                     dec = Cipher(algorithms.AES(cls._IMG_KEY),
                                  modes.CBC(cls._IMG_IV)).decryptor()
                     return dec.update(d) + dec.finalize()
-            except Exception:
-                backend = None
-        if backend is None:
-            try:
-                from javax.crypto import Cipher as JCipher
-                from javax.crypto.spec import IvParameterSpec, SecretKeySpec
-                def backend(d):
-                    cipher = JCipher.getInstance('AES/CBC/NoPadding')
-                    cipher.init(JCipher.DECRYPT_MODE,
-                                SecretKeySpec(cls._IMG_KEY, 'AES'),
-                                IvParameterSpec(cls._IMG_IV))
-                    return bytes(cipher.doFinal(d))
             except Exception:
                 backend = None
         with cls._img_lock:
@@ -501,32 +514,12 @@ class Spider(Spider):
             return 'image/webp'
         return ''
 
-    @staticmethod
-    def _shrink_img(content):
-        # 小图优先：大 JPEG 有 PIL 时缩至 540 宽，壳解码/缓存都快；
-        # 无 PIL 或已是小图原样返回，不为缩图阻塞出图
-        if len(content) <= 400000 or content[:3] != b'\xff\xd8\xff':
-            return content
-        try:
-            from PIL import Image
-            img = Image.open(io.BytesIO(content))
-            if img.width <= 540:
-                return content
-            img = img.convert('RGB')
-            img.thumbnail((540, max(1, 540 * img.height // img.width)))
-            buf = io.BytesIO()
-            img.save(buf, 'JPEG', quality=72)
-            small = buf.getvalue()
-            return small if 0 < len(small) < len(content) else content
-        except Exception:
-            return content
-
     @classmethod
     def _decrypt_img(cls, data):
         if not data:
             return b''
         if cls._img_ctype(data):
-            return cls._shrink_img(data)  # 明文图不解密
+            return data  # 明文图不解密、不缩图
         dec = b''
         backend = cls._aes_native()
         if backend is not None:
@@ -541,95 +534,75 @@ class Spider(Spider):
                 return b''
         if dec[:3] == b'\xff\xd8\xff':
             end = dec.rfind(b'\xff\xd9')
-            return cls._shrink_img(dec[:end + 2] if end != -1 else dec)
+            return dec[:end + 2] if end != -1 else dec
         if cls._img_ctype(dec):
             pad = dec[-1] if dec else 0
             return dec[:-pad] if 0 < pad <= 16 else dec
         return b''
 
     def _fetch_img(self, url):
-        """返回 (status, ctype, content)。缓存命中/singleflight 跟随
-        不占信号量；并发超限排队等信号量 30s，不快速失败 503
-        （失败串进壳失败集永不重试），不写负缓存、不丢封面。"""
+        """返回 (status, ctype, content)。壳单线程串行队列下
+        极速出图：LRU 命中直出；无信号量/singleflight 等待；
+        短超时 (2,4)、单图总时限 6s；仅快速失败（<1.5s 的
+        502/503/429/连接抖动）同址重试一次，超时不重试快速
+        让位下一张；失败统一 404、不写负缓存、不丢封面。"""
         cls = type(self)
-        for _attempt in range(3):
-            with cls._img_lock:
-                hit = cls._img_cache.get(url)
-                if hit:
-                    cls._img_cache.move_to_end(url)
-                    return 200, hit[0], hit[1]
-                event = cls._img_inflight.get(url)
-                if event is None:
-                    event = threading.Event()
-                    cls._img_inflight[url] = event
-                    break
-            event.wait(20)
-        else:
-            return 503, 'text/plain', b''
-        try:
-            if not cls._img_sem.acquire(timeout=30):
-                return 503, 'text/plain', b''
+        with cls._img_lock:
+            hit = cls._img_cache.get(url)
+            if hit:
+                cls._img_cache.move_to_end(url)
+                return 200, hit[0], hit[1]
+        session = cls._ensure_img_session()
+        if session is None:
+            return 404, 'text/plain', b''
+        start = time.time()
+        deadline = start + 6
+        for try_no in range(2):
             try:
-                session = cls._ensure_img_session()
-                if session is None:
-                    return 502, 'text/plain', b''
-                deadline = time.time() + 9
-                last_status = 502
-                for try_no in range(2):  # 抖动同址重试一次，不换图不丢图
-                    try:
-                        with session.get(
-                                url,
-                                headers={
-                                    'User-Agent': self.headers.get(
-                                        'User-Agent', ''),
-                                    'Accept': 'image/avif,image/webp,'
-                                              'image/*,*/*;q=0.8',
-                                    'Referer': self.host + '/'},
-                                timeout=(3, 6), verify=False,
-                                stream=True,
-                                proxies=session.proxies or None) as rsp:
-                            last_status = rsp.status_code
-                            if rsp.status_code != 200:
-                                if rsp.status_code in (429, 502, 503, 504) \
-                                        and try_no == 0 \
-                                        and time.time() < deadline - 1:
-                                    continue
-                                return rsp.status_code, 'text/plain', b''
-                            chunks, size = [], 0
-                            for chunk in rsp.iter_content(65536):
-                                if chunk:
-                                    chunks.append(chunk)
-                                    size += len(chunk)
-                                if size > 6000000 or time.time() > deadline:
-                                    break
-                        content = cls._decrypt_img(b''.join(chunks))
-                        if not content:
-                            return 502, 'text/plain', b''
-                        ctype = cls._img_ctype(content) or 'image/jpeg'
-                        with cls._img_lock:
-                            old = cls._img_cache.pop(url, None)
-                            if old:
-                                cls._img_cache_bytes -= len(old[1])
-                            cls._img_cache[url] = (ctype, content)
-                            cls._img_cache_bytes += len(content)
-                            while len(cls._img_cache) > 120 or \
-                                    cls._img_cache_bytes > 24 * 1024 * 1024:
-                                _k, _v = cls._img_cache.popitem(last=False)
-                                cls._img_cache_bytes -= len(_v[1])
-                        return 200, ctype, content
-                    except Exception:
-                        last_status = 502
-                        if try_no == 0 and time.time() < deadline - 1:
+                with session.get(
+                        url,
+                        headers={
+                            'User-Agent': self.headers.get(
+                                'User-Agent', ''),
+                            'Accept': 'image/avif,image/webp,'
+                                      'image/*,*/*;q=0.8',
+                            'Referer': self.host + '/'},
+                        timeout=(2, 4), verify=False,
+                        stream=True,
+                        proxies=session.proxies or None) as rsp:
+                    if rsp.status_code != 200:
+                        if rsp.status_code in (429, 502, 503, 504) \
+                                and try_no == 0 \
+                                and time.time() - start < 1.5:
                             continue
-                        return 502, 'text/plain', b''
-                return last_status, 'text/plain', b''
-            finally:
-                cls._img_sem.release()
-        finally:
-            with cls._img_lock:
-                if cls._img_inflight.get(url) is event:
-                    del cls._img_inflight[url]
-            event.set()
+                        return 404, 'text/plain', b''
+                    chunks, size = [], 0
+                    for chunk in rsp.iter_content(65536):
+                        if chunk:
+                            chunks.append(chunk)
+                            size += len(chunk)
+                        if size > 6000000 or time.time() > deadline:
+                            break
+                content = cls._decrypt_img(b''.join(chunks))
+                if not content:
+                    return 404, 'text/plain', b''
+                ctype = cls._img_ctype(content) or 'image/jpeg'
+                with cls._img_lock:
+                    old = cls._img_cache.pop(url, None)
+                    if old:
+                        cls._img_cache_bytes -= len(old[1])
+                    cls._img_cache[url] = (ctype, content)
+                    cls._img_cache_bytes += len(content)
+                    while len(cls._img_cache) > 120 or \
+                            cls._img_cache_bytes > 24 * 1024 * 1024:
+                        _k, _v = cls._img_cache.popitem(last=False)
+                        cls._img_cache_bytes -= len(_v[1])
+                return 200, ctype, content
+            except Exception:
+                if try_no == 0 and time.time() - start < 1.5:
+                    continue
+                return 404, 'text/plain', b''
+        return 404, 'text/plain', b''
 
     @staticmethod
     def _fail_item(where=''):
@@ -855,32 +828,30 @@ class Spider(Spider):
 
     def localProxy(self, param=None):
         self._capture_proxies()
+        fail = [404, 'text/plain', b'',
+                {'Cache-Control': 'no-store', 'Content-Length': '0'}]
         try:
             if isinstance(param, str):
                 param = json.loads(param)
             param = dict(param or {})
         except Exception:
-            return [404, 'text/plain', b'',
-                    {'Cache-Control': 'no-store'}]
+            return fail
         url = str(param.get('url') or '')
-        if param.get('type') != 'img' or not url:
-            return [404, 'text/plain', b'',
-                    {'Cache-Control': 'no-store'}]
-        if not url.startswith('http') and '%' in url:
+        if param.get('type') not in (None, '', 'img') or not url:
+            return fail
+        # url 二次(乃至三次)编码还原：壳解一层后仍是
+        # https%3A%2F%2F... 时 unquote 至 http 开头；已是
+        # http 的不解，避免误伤路径/签名里合法的 %XX
+        for _ in range(3):
+            if url.startswith('http') or '%' not in url:
+                break
             url = unquote(url)
         if not url.startswith('http'):
-            return [404, 'text/plain', b'',
-                    {'Cache-Control': 'no-store'}]
+            return fail
         status, ctype, content = self._fetch_img(url)
         if status == 200 and content:
             content = bytes(content)
             return [200, ctype, content,
                     {'Cache-Control': 'max-age=86400',
                      'Content-Length': str(len(content))}]
-        if status == 503:
-            # 失败不丢封面：no-store 不让壳缓存失败占位，
-            # vod_pic 仍是 proxy 地址，重绑即重试
-            return [503, 'text/plain', b'',
-                    {'Retry-After': '1', 'Cache-Control': 'no-store'}]
-        return [status if 400 <= status < 600 else 502,
-                'text/plain', b'', {'Cache-Control': 'no-store'}]
+        return fail

@@ -22,8 +22,9 @@
   向量自检），无原生才纯 Python
   （表只建一次、struct 整包解包）；解密结果 LRU 缓存（240 张 /
   48MB，逐出最旧不整清，命中即回并带 Cache-Control 让壳也缓存）；
-  同图并发单飞去重；锁只护字典、绝不护网络/解密；封面超时
-  (3.05, 8) 封顶单张占用，故障不拖分类（分池）。
+  无单飞等待（壳单线程串行队，等待即堵队）；锁只护字典、
+  绝不护网络/解密；封面短超时 (2, 4)、单图总时限 6s 封顶
+  单张占用，故障快速 404 让位下一张（分池）。
 - 播放 POST /api/videos/{id}/playback 取 data.streams.main（m3u8）
   + data.cdn 鉴权头；详情数字 id 有卡片信息时免抓详情页直调播放接口。
 
@@ -38,6 +39,7 @@ import re
 import struct
 import sys
 import threading
+import time
 import urllib.parse
 from collections import OrderedDict
 
@@ -127,7 +129,6 @@ class Spider(Spider):
     _img_sess = None       # 封面 Session
     _img_cache = OrderedDict()  # 去查询串路径 -> (类型, 字节)
     _img_cache_bytes = 0
-    _img_inflight = {}     # key -> Event，同图并发单飞
     _cards = OrderedDict()  # vod_id -> (标题, 原始封面)，上限 300
     _play_headers = {}     # 最近一次播放的 CDN 鉴权头
     _play_by_url = {}      # m3u8 url -> 鉴权头，上限 16
@@ -329,12 +330,17 @@ class Spider(Spider):
             return self.host + url
         return url
 
-    # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
-    # vod_pic 全部优先基类 self.proxyUrl({"type":"img","url":pic})
-    # 生成（siteKey/端口由壳注入最稳，手拼 proxy://do=py&siteKey
-    # 脆弱，仅 proxyUrl 不可用时兜底）；末尾追加 &v=3 破壳内
-    # 失败集（同串失败一次进程内永不重试，url 参数已编码，
-    # 追加在整串末尾不污染 url 值）。
+    # 新壳（海阔/fongmi oktv5.6.0）封面形态，APK 实证：
+    # vod_pic 加载走 Lm22.e（Glide 模型构建，日志标签 ImgUtil），
+    # 其首行调 Lw24.j 把 proxy:// 改写为 http://127.0.0.1:
+    # <当前端口>/proxy? 再交 Glide；海阔浏览器模块的 ImgUtil
+    # 类不参与 vod_pic 加载。故优先基类 self.proxyUrl(
+    # {"type":"img","url":pic}) 生成串（siteKey 由壳注入最稳），
+    # 再把烘焙的 127.0.0.1 端口前缀转回 proxy:// 使端口在
+    # 加载时由壳改写（不怕端口变化/串被缓存）；末尾 &v=4 破
+    # 壳内失败集（同串失败一次进程内钉死永不重试，url 参数已
+    # 编码，追加整串末尾不污染 url 值）。proxyUrl 不可用时
+    # 才手拼 proxy:// 兜底。
     _PIC_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
     def _proxy_img(self, pic):
@@ -343,26 +349,34 @@ class Spider(Spider):
         except Exception:
             url = ""
         if url:
-            url = str(url)
-            if not re.search(r"[?&]v=3(?:&|$)", url):
-                # proxyUrl 多为 proxy://do=py&...&url=<编码> 无 "?"，
-                # 恒在末尾追加 &v=3（url 已编码不被污染）
-                url += ("&" if re.search(r"[?&=]", url) else "?") + "v=3"
+            url = str(url).strip()
+            # 烘焙端口 http://127.0.0.1:<port>/proxy?... 转
+            # proxy://...，加载时 Lw24.j 以当前端口改写回来
+            m = re.match(r"https?://127\.0\.0\.1:\d+/proxy\?(.+)$",
+                         url)
+            if m:
+                url = "proxy://" + m.group(1)
+            if re.search(r"(?:^|[?&])v=\d+(?:&|$)", url):
+                url = re.sub(r"((?:^|[?&])v=)\d+", r"\g<1>4", url,
+                             count=1)
+            else:
+                url += ("&" if re.search(r"[?&=]", url) else "?") + "v=4"
             return url
         site_key = getattr(self, "siteKey", "") or ""
         if site_key:
-            return ("proxy://do=py&siteKey=%s&type=img&url=%s&v=3"
+            return ("proxy://do=py&siteKey=%s&type=img&url=%s&v=4"
                     % (urllib.parse.quote(str(site_key), safe=""),
                        urllib.parse.quote(pic, safe="")))
         if "expose.eisees.com" in pic:
-            return pic + "@User-Agent=facebookexternalhit/1.1"
+            return pic + "#v=4@User-Agent=facebookexternalhit/1.1"
         return self._direct_pic(pic)  # 代理不可用也不置空
 
     def _direct_pic(self, pic):
         if (not pic or not pic.startswith("http")
                 or "@Referer=" in pic or "@User-Agent=" in pic):
             return pic or ""
-        return (pic + "@Referer=" + self.host + "/"
+        # #v=4 只改串破失败集，fragment 不发往图床
+        return (pic + "#v=4@Referer=" + self.host + "/"
                 + "@User-Agent=" + self._PIC_UA)
 
     def _proxy_pic(self, pic):
@@ -670,105 +684,96 @@ class Spider(Spider):
         return url
 
     def localProxy(self, param):
+        # 壳每源单线程串行队（分类与封面同队，60s 含排队超时）：
+        # 无单飞/信号量等待，缓存命中直出，短超时 (2,4)、单图
+        # 总时限 6s，失败统一 404 no-store 快速让位下一张，
+        # 不写负缓存、不丢封面；成功四元组 bytes + Content-Length
+        # + max-age=86400 让壳也缓存。auth_key 等被壳拆开的
+        # 查询参数由 _proxy_param_url 拼回保留。
+        fail = [404, "text/plain", b"",
+                {"Cache-Control": "no-store", "Content-Length": "0"}]
         try:
             if isinstance(param, str):
                 param = dict(urllib.parse.parse_qsl(param))
             param = param or {}
             if param.get("type") != "img":
-                return [404, "text/plain", b"",
-                            {"Cache-Control": "no-store"}]
+                return fail
             url = self._proxy_param_url(param)
             if not url.startswith("http"):
-                return [404, "text/plain", b"",
-                            {"Cache-Control": "no-store"}]
+                return fail
             cls = type(self)
             p = urllib.parse.urlparse(url)
             # 缓存键去查询串：auth_key 轮换仍命中同一封面
             key = p.scheme + "://" + p.netloc + p.path
-            # 单飞：同图并发只一个线程抓+解密，其余等结果后命中
-            # 缓存（排队等上限 20s 不快速失败，超时自己抓）；锁只护字典
-            event, owner = None, False
-            for _ in range(3):
-                with cls._lock:
-                    hit = cls._img_cache.get(key)
-                    if hit:
-                        cls._img_cache.move_to_end(key)
-                        body = bytes(hit[1])
-                        return [200, hit[0], body,
-                                {"Cache-Control": "max-age=86400",
-                                 "Content-Length": str(len(body))}]
-                    event = cls._img_inflight.get(key)
-                    if event is None:
-                        event = threading.Event()
-                        cls._img_inflight[key] = event
-                        owner = True
-                if owner:
+            with cls._lock:
+                hit = cls._img_cache.get(key)
+                if hit:
+                    cls._img_cache.move_to_end(key)
+                    body = bytes(hit[1])
+                    return [200, hit[0], body,
+                            {"Cache-Control": "max-age=86400",
+                             "Content-Length": str(len(body))}]
+            # JPEG 原图优先，WebP 版（同路径 .webp）仅原图
+            # 快速失败且总时限内有余量时兜底，超时不叠加等待
+            candidates = [url]
+            if (p.netloc in self._WEBP_HOSTS
+                    and re.search(r"\.(?:jpe?g|png|bmp)$", p.path, re.I)):
+                candidates.append(self._WEBP_BASE + p.path + ".webp")
+            sess = self._img_session()
+            deadline = time.time() + 6
+            for cand in candidates:
+                remain = deadline - time.time()
+                if remain <= 0.5:
                     break
-                event.wait(20)
-            try:
-                # JPEG 原图优先，WebP 版（同路径 .webp）仅原图失败兜底
-                candidates = [url]
-                if (p.netloc in self._WEBP_HOSTS
-                        and re.search(r"\.(?:jpe?g|png|bmp)$", p.path, re.I)):
-                    candidates.append(self._WEBP_BASE + p.path + ".webp")
-                sess = self._img_session()
-                for cand in candidates:
-                    # expose 明文图需爬虫 UA 才回 JPEG，其余正常 UA
-                    headers = {
-                        "User-Agent": (
-                            "facebookexternalhit/1.1"
-                            if urllib.parse.urlparse(cand).netloc
-                            == "expose.eisees.com"
-                            else self.headers["User-Agent"]),
-                        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                        "Referer": self.host + "/",
-                    }
-                    try:
-                        with sess.get(cand, headers=headers,
-                                      timeout=(3.05, 8), verify=False,
-                                      stream=True,
-                                      proxies=sess.proxies or None) as rsp:
-                            if rsp.status_code != 200:
-                                continue
-                            chunks, size = [], 0
-                            for chunk in rsp.iter_content(65536):
-                                if chunk:
-                                    chunks.append(chunk)
-                                    size += len(chunk)
-                                if size > 4000000:
-                                    break
-                            content = b"".join(chunks)
-                    except Exception:
-                        continue
-                    if content and not self._img_type(content):
-                        content = self._decrypt_img(content) or b""
-                    ctype = self._img_type(content)
-                    if content and ctype:
-                        with cls._lock:
-                            old = cls._img_cache.pop(key, None)
-                            if old:
-                                cls._img_cache_bytes -= len(old[1])
-                            cls._img_cache[key] = (ctype, content)
-                            cls._img_cache_bytes += len(content)
-                            while (len(cls._img_cache) > 240
-                                   or cls._img_cache_bytes > 48 * 1024 * 1024):
-                                _, evicted = cls._img_cache.popitem(last=False)
-                                cls._img_cache_bytes -= len(evicted[1])
-                        content = bytes(content)
-                        return [200, ctype, content,
-                                {"Cache-Control": "max-age=86400",
-                                 "Content-Length": str(len(content))}]
-                return [404, "text/plain", b"",
-                            {"Cache-Control": "no-store"}]
-            finally:
-                if owner:
+                # expose 明文图需爬虫 UA 才回 JPEG，其余正常 UA
+                headers = {
+                    "User-Agent": (
+                        "facebookexternalhit/1.1"
+                        if urllib.parse.urlparse(cand).netloc
+                        == "expose.eisees.com"
+                        else self.headers["User-Agent"]),
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                    "Referer": self.host + "/",
+                }
+                try:
+                    with sess.get(cand, headers=headers,
+                                  timeout=(min(2, remain),
+                                           min(4, remain)),
+                                  verify=False, stream=True,
+                                  proxies=sess.proxies or None) as rsp:
+                        if rsp.status_code != 200:
+                            continue
+                        chunks, size = [], 0
+                        for chunk in rsp.iter_content(65536):
+                            if chunk:
+                                chunks.append(chunk)
+                                size += len(chunk)
+                            if size > 4000000 or time.time() > deadline:
+                                break
+                        content = b"".join(chunks)
+                except Exception:
+                    continue
+                if content and not self._img_type(content):
+                    content = self._decrypt_img(content) or b""
+                ctype = self._img_type(content)
+                if content and ctype:
                     with cls._lock:
-                        if cls._img_inflight.get(key) is event:
-                            del cls._img_inflight[key]
-                    event.set()
+                        old = cls._img_cache.pop(key, None)
+                        if old:
+                            cls._img_cache_bytes -= len(old[1])
+                        cls._img_cache[key] = (ctype, content)
+                        cls._img_cache_bytes += len(content)
+                        while (len(cls._img_cache) > 240
+                               or cls._img_cache_bytes > 48 * 1024 * 1024):
+                            _, evicted = cls._img_cache.popitem(last=False)
+                            cls._img_cache_bytes -= len(evicted[1])
+                    content = bytes(content)
+                    return [200, ctype, content,
+                            {"Cache-Control": "max-age=86400",
+                             "Content-Length": str(len(content))}]
+            return fail
         except Exception:
-            return [404, "text/plain", b"",
-                            {"Cache-Control": "no-store"}]
+            return fail
 
     # ---------- 列表解析 ----------
     def _parse_cards(self, page):

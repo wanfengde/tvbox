@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 # 海角社区 py 源：单主 host、整次请求总时限封顶、无拉黑/冷却。
-# 列表恢复站内一页全条数（撤销虚拟页减半），封面走代理缩图。
+# 列表恢复站内一页全条数（撤销虚拟页减半），封面直链并行加载。
 # 每次请求都从主 host 开始，仅连接类异常才顺序试后备；下次请求仍从主 host 开始。
-# 封面走 localProxy 缩 540 宽+修正 MIME+缓存（大图直链约 5MB/张拖死）。
+# 封面直链+头后缀 Glide 并行（proxy 单线程串行队装不下 5MB/张）。
 import html
 import json
 import re
@@ -283,7 +283,7 @@ class Spider(Spider):
 
     # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
     # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
-    # 端口（写死旧端口失效）；&v=3 破壳内失败集（同串失败一次
+    # 端口（写死旧端口失效）；&v=4 破壳内失败集（同串失败一次
     # 进程内永不重试）；proxyUrl() 优先，手拼 proxy:// 兜底，
     # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
     # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
@@ -291,7 +291,7 @@ class Spider(Spider):
 
     def _proxy_img(self, pic):
         # proxyUrl() 优先：壳自知当前端口/siteKey，手拼 proxy:// 仅作
-        # proxyUrl 不可用时兜底；&v=3 换串破壳失败集（旧 v=2 串失败
+        # proxyUrl 不可用时兜底；&v=4 换串破壳失败集（旧 v=3 串失败
         # 一次进程内永不重试）。localProxy 单线程排队，handler 须
         # 缓存命中秒回（见各源 localProxy 后端缓存+singleflight）。
         try:
@@ -299,10 +299,10 @@ class Spider(Spider):
         except Exception:
             url = ''
         if url:
-            return url + ('&' if '?' in url else '?') + 'v=3'
+            return url + ('&' if '?' in url else '?') + 'v=4'
         site_key = getattr(self, 'siteKey', '') or ''
         if site_key:
-            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=3'
+            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=4'
                     % (quote(str(site_key), safe=''),
                        quote(pic, safe='')))
         return pic  # 代理不可用也不置空，保留原址
@@ -311,15 +311,18 @@ class Spider(Spider):
         if (not pic or not pic.startswith('http')
                 or '@Referer=' in pic or '@User-Agent=' in pic):
             return pic or ''
-        return (pic + '@Referer=' + self._cur_host() + '/'
+        sep = '&' if '?' in pic else '?'
+        return (pic + sep + 'v=4@Referer=' + self._cur_host() + '/'
                 + '@User-Agent=' + self._PIC_UA)
 
     def _pic(self, pic):
-        # 大图直链拖死：实测 5838px/约5MB 且 MIME 谎报 text/base64.jpg，
-        # 18 张直出约 90MB。改走 localProxy：缩 540 宽约 22KB、按魔数
-        # 修正 MIME、后端缓存+singleflight，条数不削减
+        # 壳 localProxy 单线程串行队 60s 含排队：原图约 5MB/张走 proxy
+        # 串行必爆队尾（队尾超时进失败集）。改直链+@Referer/@User-Agent
+        # 后缀由 Glide 并行加载；已探缩略图变体（?w/?width/imageView2/
+        # x-oss-process 等参数全被上游忽略、_540/.jpg 后缀 403），无缩略
+        # 图可用，故原图直链，条数不削减。v=4 破旧失败集。
         pic = self._fix_url(pic)
-        return self._proxy_img(pic) if pic.startswith('http') else (pic or '')
+        return self._direct_pic(pic) if pic.startswith('http') else (pic or '')
 
     def _parse_list(self, page_html):
         page_html = page_html or ''
@@ -560,5 +563,5 @@ class Spider(Spider):
             return [404, 'text/plain', b'', {'Cache-Control': 'no-store',
                                              'Content-Length': '0'}]
         ctype, body = hit[0], bytes(hit[1])
-        return [200, ctype, body, {'Cache-Control': 'no-store',
+        return [200, ctype, body, {'Cache-Control': 'public, max-age=86400',
                                    'Content-Length': str(len(body))}]

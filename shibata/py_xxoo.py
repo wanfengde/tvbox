@@ -72,7 +72,7 @@ class Spider(Spider):
     _cls_img_session = None  # 类级共享封面池，与页面池分离
     _good_host = None        # 上次成功 host，下次排第一
     _img_sem = None
-    # 类级状态有界：封面缓存上限 100 张、AES 表按 key、key/iv 一对
+    # 类级状态有界：封面缓存上限 400 张/32MB、AES 表按 key、key/iv 一对
     _lock = threading.Lock()
     _img_cache = {}
     _img_cache_bytes = 0
@@ -267,7 +267,7 @@ class Spider(Spider):
 
     # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
     # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
-    # 端口（写死旧端口失效）；&v=3 破壳内失败集（同串失败一次
+    # 端口（写死旧端口失效）；&v=4 破壳内失败集（同串失败一次
     # 进程内永不重试）；proxyUrl() 优先，手拼 proxy:// 兜底，
     # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
     # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
@@ -275,7 +275,7 @@ class Spider(Spider):
 
     def _proxy_img(self, pic):
         # proxyUrl() 优先：壳自知当前端口/siteKey，手拼 proxy:// 仅作
-        # proxyUrl 不可用时兜底；&v=3 换串破壳失败集（旧 v=2 串失败
+        # proxyUrl 不可用时兜底；&v=4 换串破壳失败集（旧 v=3 串失败
         # 一次进程内永不重试）。localProxy 单线程排队，handler 须
         # 缓存命中秒回（见各源 localProxy 后端缓存+singleflight）。
         try:
@@ -283,10 +283,10 @@ class Spider(Spider):
         except Exception:
             url = ''
         if url:
-            return url + ('&' if '?' in url else '?') + 'v=3'
+            return url + ('&' if ('?' in url or url.startswith('proxy://')) else '?') + 'v=4'
         site_key = getattr(self, 'siteKey', '') or ''
         if site_key:
-            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=3'
+            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=4'
                     % (quote(str(site_key), safe=''),
                        quote(pic, safe='')))
         return pic  # 代理不可用也不置空，保留原址
@@ -562,8 +562,8 @@ class Spider(Spider):
                     Spider._img_cache_bytes -= len(old[0])
                 Spider._img_cache[url] = result
                 Spider._img_cache_bytes += len(content)
-                while len(Spider._img_cache) > 100 or \
-                        Spider._img_cache_bytes > 24 * 1024 * 1024:
+                while len(Spider._img_cache) > 400 or \
+                        Spider._img_cache_bytes > 32 * 1024 * 1024:
                     _k, _v = next(iter(Spider._img_cache.items()))
                     del Spider._img_cache[_k]
                     Spider._img_cache_bytes -= len(_v[0])
@@ -789,15 +789,16 @@ class Spider(Spider):
             param = param or {}
             ptype, url = param.get('type', ''), param.get('url', '')
             if ptype not in ('img', 'hls', 'ts', 'key') or not url:
-                return [404, 'text/plain', b'', {}]
+                return [404, 'text/plain', b'', {'Cache-Control': 'no-store', 'Content-Length': '0'}]
             if ptype == 'img':
                 content, ctype = self._fetch_img(url)
                 if not content:
-                    return [404, 'text/plain', b'', {}]
+                    return [404, 'text/plain', b'', {'Cache-Control': 'no-store', 'Content-Length': '0'}]
                 content = bytes(content)
-                # no-store：防壳缓存旧图/失败，重图靠后端缓存秒回
+                # 成功 public,max-age=86400：壳缓存后不再进单线程
+                # 串行队；后端缓存+singleflight 兜底首取极速
                 return [200, ctype, content,
-                        {'Cache-Control': 'no-store',
+                        {'Cache-Control': 'public, max-age=86400',
                          'Content-Length': str(len(content))}]
             with self.img_session.get(
                     url,
@@ -817,7 +818,7 @@ class Spider(Spider):
                 ctype_hdr = rsp.headers.get('Content-Type',
                                             'application/octet-stream')
             if status != 200 or not content:
-                return [404, 'text/plain', b'', {}]
+                return [404, 'text/plain', b'', {'Cache-Control': 'no-store', 'Content-Length': '0'}]
             if ptype == 'hls':
                 try:
                     proxy = self.getProxyUrl()
@@ -850,7 +851,7 @@ class Spider(Spider):
             return [200, ctype_hdr, content,
                     {'Content-Length': str(len(content))}]
         except Exception:
-            return [404, 'text/plain', b'', {}]
+            return [404, 'text/plain', b'', {'Cache-Control': 'no-store', 'Content-Length': '0'}]
 
     def isVideoFormat(self, url):
         return bool(re.search(r'\.(m3u8|mp4)(\?|$)', str(url or ''), re.I))

@@ -237,7 +237,7 @@ class Spider(Spider):
 
     # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
     # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
-    # 端口（写死旧端口失效）；&v=3 破壳内失败集（同串失败一次
+    # 端口（写死旧端口失效）；&v=4 破壳内失败集（同串失败一次
     # 进程内永不重试）；proxyUrl() 优先，手拼 proxy:// 兜底，
     # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
     # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
@@ -245,7 +245,7 @@ class Spider(Spider):
 
     def _proxy_img(self, pic):
         # proxyUrl() 优先：壳自知当前端口/siteKey，手拼 proxy:// 仅作
-        # proxyUrl 不可用时兜底；&v=3 换串破壳失败集（旧 v=2 串失败
+        # proxyUrl 不可用时兜底；&v=4 换串破壳失败集（旧 v=3 串失败
         # 一次进程内永不重试）。localProxy 单线程排队，handler 须
         # 缓存命中秒回（见各源 localProxy 后端缓存+singleflight）。
         try:
@@ -253,10 +253,10 @@ class Spider(Spider):
         except Exception:
             url = ''
         if url:
-            return url + ('&' if '?' in url else '?') + 'v=3'
+            return url + ('&' if ('?' in url or url.startswith('proxy://')) else '?') + 'v=4'
         site_key = getattr(self, 'siteKey', '') or ''
         if site_key:
-            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=3'
+            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=4'
                     % (urllib.parse.quote(str(site_key), safe=''),
                        urllib.parse.quote(pic, safe='')))
         return pic  # 代理不可用也不置空，保留原址
@@ -421,7 +421,8 @@ class Spider(Spider):
 
     def localProxy(self, param=None):
         # 封面主路 CDN 直出；代理仅兜底旧地址：后端缓存+singleflight、
-        # 魔数修正 MIME、四元组+no-store，命中秒回不堵单线程队列
+        # 魔数修正 MIME、四元组，成功 public,max-age=86400 壳可缓存
+        # 不再回队，失败 no-store+Content-Length:0 头补齐
         self._ensure_init()
         url = (param or {}).get("url", "") if isinstance(param, dict) else ""
         if not url or not url.startswith("http"):
@@ -433,7 +434,7 @@ class Spider(Spider):
                 if hit:
                     body = bytes(hit[1])
                     return [200, hit[0], body,
-                            {"Cache-Control": "no-store",
+                            {"Cache-Control": "public, max-age=86400",
                              "Content-Length": str(len(body))}]
                 ev = type(self)._img_inflight.get(url)
                 if ev is None:
@@ -493,13 +494,13 @@ class Spider(Spider):
                         {"Cache-Control": "no-store", "Content-Length": "0"}]
             with type(self)._cls_lock:
                 type(self)._img_cache[url] = (ctype, content)
-                while len(type(self)._img_cache) > 100 or sum(
+                while len(type(self)._img_cache) > 300 or sum(
                         len(v[1]) for v in type(self)._img_cache.values()
-                ) > 8 * 1024 * 1024:
+                ) > 24 * 1024 * 1024:
                     type(self)._img_cache.pop(
                         next(iter(type(self)._img_cache)), None)
             return [200, ctype, bytes(content),
-                    {"Cache-Control": "no-store",
+                    {"Cache-Control": "public, max-age=86400",
                      "Content-Length": str(len(content))}]
         except Exception:
             return [404, "text/plain", b"",
