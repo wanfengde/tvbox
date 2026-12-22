@@ -881,6 +881,9 @@ class Spider(Spider):
                      'header': header}
         return {'parse': 1, 'playUrl': '', 'url': play_id, 'header': header}
 
+    def proxy(self, param=None):
+        return self.localProxy(param)
+
     def localProxy(self, param=None):
         self._capture_proxies()
         fail = [404, 'text/plain', b'',

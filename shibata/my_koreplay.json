@@ -498,6 +498,7 @@
       "name": "黄色仓库3",
       "type": 3,
       "api": "https://cdn.jsdmirror.cn/gh/wanfengde/tvbox@main/adult/hsck55_v13.py",
+      "ext": "https://111.021hsck.cc",
       "searchable": 1,
       "quickSearch": 0,
       "filterable": 0,
