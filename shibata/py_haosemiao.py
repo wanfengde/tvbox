@@ -47,6 +47,32 @@ class Spider(Spider):
     def getName(self):
         return '好色猫'
 
+    # 虚拟页映射：壳 pg 两页对应站内一页（奇数页=前半，偶数页=后半），
+    # 列表条数减半、封面并发减半；pagecount 翻倍、limit=半页条数、
+    # total 按站内全量（站内总页×站内整页条数）估算，三者同步。
+    @staticmethod
+    def _vpage(pg):
+        return (pg - 1) // 2 + 1, (pg - 1) % 2
+
+    @staticmethod
+    def _half(items, half_idx):
+        if not items:
+            return []
+        h = (len(items) + 1) // 2
+        return items[h:] if half_idx else items[:h]
+
+    @staticmethod
+    def _vmeta(pg, site_pg, half_idx, site_pc, full_len, slice_len):
+        site_pc = max(int(site_pc or site_pg), site_pg)
+        vpc = site_pc * 2
+        if half_idx == 0 and full_len > 1:
+            vpc = max(vpc, pg + 1)
+        if site_pg >= site_pc and full_len <= 1:
+            # 末页仅 1 条时没有后半页，不虚报一页空列表
+            vpc = pg if half_idx == 0 else max(pg - 1, 1)
+        return {'page': pg, 'pagecount': max(vpc, 1),
+                'limit': slice_len, 'total': site_pc * full_len}
+
     @staticmethod
     def _make_headers(host):
         return {'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36',
@@ -140,6 +166,8 @@ class Spider(Spider):
                     if rsp.status_code != 200:
                         self._diag.append('%s HTTP %d'
                                           % (urlparse(host).netloc, rsp.status_code))
+                        if rsp.status_code in (403, 429) or rsp.status_code >= 500:
+                            continue  # 502 等不短路，继续试后续 host
                         return ''
                     rsp.encoding = 'utf-8'
                     return rsp.text or ''
@@ -182,20 +210,26 @@ class Spider(Spider):
 
     def homeVideoContent(self):
         items = self._parse_list(self._fetch('/'))
-        return {'list': items or self._diag_card()}
+        return {'list': self._half(items, 0) or self._diag_card()}
 
     def categoryContent(self, tid, pg=1, filter=False, extend=None):
         try:
             pg = max(1, int(pg))
         except Exception:
             pg = 1
-        page = self._fetch('/index.php/vod/show/id/%s/page/%d.html' % (tid, pg))
+        site_pg, half_idx = self._vpage(pg)
+        page = self._fetch('/index.php/vod/show/id/%s/page/%d.html'
+                           % (tid, site_pg))
         items = self._parse_list(page)
         pages = [int(x) for x in re.findall(r'/page/(\d+)\.html', page or '')]
-        pagecount = max(pages) if pages else pg
-        return {'list': items or self._diag_card(), 'page': pg,
-                'pagecount': pagecount, 'limit': len(items) or 1,
-                'total': pagecount * max(len(items), 1)}
+        site_pc = max(pages) if pages else site_pg
+        if not items:
+            return {'list': self._diag_card(), 'page': pg,
+                    'pagecount': pg, 'limit': 1, 'total': 1}
+        sliced = self._half(items, half_idx)
+        return dict({'list': sliced},
+                    **self._vmeta(pg, site_pg, half_idx, site_pc,
+                                  len(items), len(sliced)))
 
     def _detail(self, vid):
         page = self._fetch('/index.php/vod/play/id/%s/sid/1/nid/1.html' % vid)
@@ -233,13 +267,22 @@ class Spider(Spider):
             pg = max(1, int(pg))
         except Exception:
             pg = 1
+        site_pg, half_idx = self._vpage(pg)
         path = '/index.php/vod/search/wd/%s.html' % quote(str(key))
-        if pg > 1:
-            path = '/index.php/vod/search/page/%d/wd/%s.html' % (pg, quote(str(key)))
-        items = self._parse_list(self._fetch(path))
-        return {'list': items or self._diag_card(), 'page': pg,
-                'pagecount': pg + (1 if items else 0),
-                'limit': len(items) or 1, 'total': len(items) or 1}
+        if site_pg > 1:
+            path = '/index.php/vod/search/page/%d/wd/%s.html' \
+                % (site_pg, quote(str(key)))
+        page = self._fetch(path)
+        items = self._parse_list(page)
+        if not items:
+            return {'list': self._diag_card(), 'page': pg,
+                    'pagecount': pg, 'limit': 1, 'total': 1}
+        pages = [int(x) for x in re.findall(r'/page/(\d+)', page or '')]
+        site_pc = max(pages) if pages else site_pg + 1
+        sliced = self._half(items, half_idx)
+        return dict({'list': sliced},
+                    **self._vmeta(pg, site_pg, half_idx, site_pc,
+                                  len(items), len(sliced)))
 
     def playerContent(self, flag, id, vipFlags=None):
         # parse:0 直链秒出，无探测、不回抓详情页

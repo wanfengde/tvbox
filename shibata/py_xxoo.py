@@ -70,6 +70,32 @@ class Spider(Spider):
     def getName(self):
         return 'XXOO'
 
+    # 虚拟页映射：壳 pg 两页对应站内一页（奇数页=前半，偶数页=后半），
+    # 列表条数减半、封面并发减半；pagecount 翻倍、limit=半页条数、
+    # total 按站内全量（站内总页×站内整页条数）估算，三者同步。
+    @staticmethod
+    def _vpage(pg):
+        return (pg - 1) // 2 + 1, (pg - 1) % 2
+
+    @staticmethod
+    def _half(items, half_idx):
+        if not items:
+            return []
+        h = (len(items) + 1) // 2
+        return items[h:] if half_idx else items[:h]
+
+    @staticmethod
+    def _vmeta(pg, site_pg, half_idx, site_pc, full_len, slice_len):
+        site_pc = max(int(site_pc or site_pg), site_pg)
+        vpc = site_pc * 2
+        if half_idx == 0 and full_len > 1:
+            vpc = max(vpc, pg + 1)
+        if site_pg >= site_pc and full_len <= 1:
+            # 末页仅 1 条时没有后半页，不虚报一页空列表
+            vpc = pg if half_idx == 0 else max(pg - 1, 1)
+        return {'page': pg, 'pagecount': max(vpc, 1),
+                'limit': slice_len, 'total': site_pc * full_len}
+
     @staticmethod
     def _norm_host(value):
         host = str(value or '').strip().rstrip('/')
@@ -523,30 +549,32 @@ class Spider(Spider):
 
     def homeVideoContent(self):
         items = self._parse_list(self._fetch('/xxoo'))
-        return {'list': items[:50] or [self._diag_item()]}
+        return {'list': self._half(items[:50], 0) or [self._diag_item()]}  # 首页先截50再减半
 
     def categoryContent(self, tid, pg=1, filter=False, extend=None):
         try:
             pg = max(1, int(pg))
         except Exception:
             pg = 1
-        path = ('/show/%s/page/%d/' % (tid, pg)) if str(tid).isdigit() \
-            else ('/cn/%s?page=%d' % (tid, pg))
+        site_pg, half_idx = self._vpage(pg)
+        path = ('/show/%s/page/%d/' % (tid, site_pg)) if str(tid).isdigit() \
+            else ('/cn/%s?page=%d' % (tid, site_pg))
         page = self._fetch(path)
         items = self._parse_list(page)
         if not items:
             return {'list': [self._diag_item()], 'page': pg,
-                    'pagecount': pg, 'limit': 12, 'total': 0}
+                    'pagecount': pg, 'limit': 1, 'total': 0}
         m = re.search(r'第\s*\d+\s*/\s*(\d+)\s*页', page or '')
-        pagecount = int(m.group(1)) if m else pg
+        site_pc = int(m.group(1)) if m else site_pg
         if str(tid).isdigit():
             pages = [int(x) for x in re.findall(
                 r'/show/%s/page/(\d+)/' % tid, page or '')]
             if pages:
-                pagecount = max(pages)
-        pagecount = max(pagecount, pg)
-        return {'list': items, 'page': pg, 'pagecount': pagecount,
-                'limit': len(items), 'total': pagecount * len(items)}
+                site_pc = max(pages)
+        sliced = self._half(items, half_idx)
+        return dict({'list': sliced},
+                    **self._vmeta(pg, site_pg, half_idx, site_pc,
+                                  len(items), len(sliced)))
 
     def _detail_one(self, vid):
         if vid == '__diag__':
@@ -607,19 +635,25 @@ class Spider(Spider):
             pg = max(1, int(pg))
         except Exception:
             pg = 1
-        path = '/s/?wd=' + quote(str(key)) + ('&page=%d' % pg if pg > 1 else '')
+        site_pg, half_idx = self._vpage(pg)
+        path = '/s/?wd=' + quote(str(key)) + \
+            ('&page=%d' % site_pg if site_pg > 1 else '')
         page = self._fetch(path)
         items = self._parse_list(page)
         if not items:
-            path = '/?q=' + quote(str(key)) + ('&page=%d' % pg if pg > 1 else '')
+            path = '/?q=' + quote(str(key)) + \
+                ('&page=%d' % site_pg if site_pg > 1 else '')
             page = self._fetch(path)
             items = self._parse_list(page)
         if not items:
             return {'list': [self._diag_item()], 'page': pg,
-                    'pagecount': pg, 'limit': 12, 'total': 0}
-        pagecount = pg + 1 if ('page=%d' % (pg + 1)) in (page or '') else pg
-        return {'list': items, 'page': pg, 'pagecount': pagecount,
-                'limit': len(items), 'total': pagecount * len(items)}
+                    'pagecount': pg, 'limit': 1, 'total': 0}
+        site_pc = site_pg + 1 if ('page=%d' % (site_pg + 1)) in (page or '') \
+            else site_pg
+        sliced = self._half(items, half_idx)
+        return dict({'list': sliced},
+                    **self._vmeta(pg, site_pg, half_idx, site_pc,
+                                  len(items), len(sliced)))
 
     def _is_media(self, url):
         p = urlparse(str(url or ''))

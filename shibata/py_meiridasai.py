@@ -1,12 +1,10 @@
 # -*- coding: utf-8 -*-
-# 每日大赛 TVBox py 源（极简请求层版）
-# 请求层原则（对齐 GitHub 成熟源写法）：单主 host 优先、失败才顺序
-# fallback 到下一个候选；timeout=(5,15) 宽松；无总时限、无拉黑/冷却/
-# 负缓存/熔断/预取/竞速/后台线程；每次请求都从主 host 开始，不记
-# 跨请求状态（旧版类级状态机+8s 总时限+短超时轮换，国内抖动时
-# 后续分类把时限烧在死镜像串行试错上、直转圈）。响应一律 with 关闭；
-# 页面与封面两个独立 Session，封面不占页面连接；封面无闸无队列，
-# 同步解密+有界 dict 缓存（200 条）。
+# 每日大赛 TVBox py 源（封面直出瘦身版）
+# 封面：图床 pic.* 为 AES 加密图（站方 JS 注释明示、无明文变体），
+# 绝不进 Python/localProxy 解密（旧版每分类 40 图逐张 fetch+纯
+# Python AES 占壳线程）；明文图直链直出，加密图 vod_pic 置空占位。
+# 列表减半至 20 条/页；分类/列表/详情只留必要字段。请求层：单主
+# host 优先、失败顺序 fallback，timeout=(5,15)，无状态机/预取/竞速。
 import html
 import json
 import re
@@ -16,7 +14,7 @@ from urllib.parse import quote, urlparse
 sys.path.append('..')
 from base.spider import Spider
 
-_AD_RE = re.compile(r'(广告|推广|棋牌|博彩|赌场|彩票|开户|注册送|下载APP|下载app|APP下载|官网导航|榜单TOP|发送邮件|获取最新地址|官方网址|最新地址|防走失|点击进入|福利群|加微信|加QQ|telegram|电报群)', re.I)
+_AD_RE = re.compile(r'(广告|推广|棋牌|博彩|赌场|彩票|开户|注册送|下载APP|下载app|APP下载|官网导航|发送邮件|获取最新地址|官方网址|最新地址|防走失|点击进入|福利群|加微信|加QQ|telegram|电报群|图文|APP下载|下载APP|安卓版|安装包|写真图集)', re.I)
 
 
 class Spider(Spider):
@@ -35,8 +33,6 @@ class Spider(Spider):
     _entry_hosts = ['https://mrdsa5.com', 'https://mrdst3.com']
     _overseas_hosts = ['https://www.mrds66.com', 'https://mrds.com']
     _hosts = _mirror_hosts + _entry_hosts + _overseas_hosts
-    IMG_KEY = b'f5d965df75336270'
-    IMG_IV = b'97b60394abc2fbe1'
     block_words = ('萝莉', '幼女', '未成年', '童颜', '少女', '学生',
                        '偷拍', '监控', '门事件', '换脸', '强奸',
                        'AI去衣', '去衣', '私拍流出', '私密视频流出', '视频泄密')
@@ -49,8 +45,6 @@ class Spider(Spider):
             ('hjds', '混剪PMV'), ('tgds', '原创投稿'), ('omjp', '欧美精品'),
             ('qwcs', '全网参赛'), ('aijc', 'AI剧场'),
         ]
-    _img_cache = {}        # 封面解密缓存（有界 200 条，超限删最旧）
-    _aes_tables = None       # 纯 Python AES 表只建一次
 
     def __init__(self):
         try:
@@ -60,7 +54,6 @@ class Spider(Spider):
         self.hosts = list(self._hosts)
         self.host = self.hosts[0]
         self.session = None
-        self.img_session = None
         self.headers = self._make_headers(self.host)
 
     def getName(self):
@@ -115,14 +108,12 @@ class Spider(Spider):
             import requests
             from requests.adapters import HTTPAdapter
             self.session = requests.Session()
-            self.img_session = requests.Session()
-            for sess, size in ((self.session, 10), (self.img_session, 20)):
-                adapter = HTTPAdapter(pool_connections=4, pool_maxsize=size,
-                                      max_retries=0)
-                sess.mount('https://', adapter)
-                sess.mount('http://', adapter)
+            adapter = HTTPAdapter(pool_connections=4, pool_maxsize=10,
+                                  max_retries=0)
+            self.session.mount('https://', adapter)
+            self.session.mount('http://', adapter)
         except ImportError:
-            self.session = self.img_session = None
+            self.session = None
 
     def isVideoFormat(self, url):
         return bool(re.search(r'\.(m3u8|mp4)(\?|$)', url or ''))
@@ -207,112 +198,24 @@ class Spider(Spider):
         return any(w in name for w in self.block_words) \
             or bool(_AD_RE.search(name))
 
-    def _proxy_pic(self, pic):
+    def _direct_pic(self, pic):
+        """封面直出不进 Python：明文图给直链让壳加载；加密图床
+        (pic.* /upload 路径，AES 密文、octet-stream)无明文变体，
+        置空占位，绝不 localProxy 解密占壳线程。"""
         pic = self._fix_url(pic)
         if not pic.startswith('http'):
-            return pic
-        try:
-            return self.proxyUrl({'type': 'img', 'url': pic})
-        except Exception:
-            pass
-        try:
-            proxy = self.getProxyUrl()
-        except Exception:
-            proxy = ''
-        if proxy:
-            sep = '&' if '?' in proxy else '?'
-            return proxy + sep + 'type=img&url=' + quote(pic, safe='')
+            return ''
+        p = urlparse(pic)
+        if p.netloc.startswith('pic.') or '/upload' in p.path \
+                or 'social-default' in p.path or '/social' in p.path:
+            return ''
         return pic
 
     @staticmethod
     def _fail_item(where=''):
-        return {'vod_id': 'diag',
-                 'vod_name': '⚠ 每日大赛加载失败（%s，下拉重试）' % (where or '分类'),
-                 'vod_pic': '', 'vod_remarks': '网络或镜像暂时不可用'}
+        return {'vod_id': 'diag', 'vod_pic': '',
+                 'vod_name': '⚠ 每日大赛加载失败（%s，下拉重试）' % (where or '分类')}
 
-    @staticmethod
-    def _aes_cbc_decrypt_pure(data, key, iv):
-            def mul(a,b):
-                r=0
-                while b:
-                    if b&1:r^=a
-                    a=((a<<1)^(0x1B if a&0x80 else 0))&0xFF;b>>=1
-                return r
-            def pw(a,e):
-                r=1
-                while e:
-                    if e&1:r=mul(r,a)
-                    a=mul(a,a);e>>=1
-                return r
-            cached = Spider._aes_tables
-            if cached is None:
-                sbox=[]
-                for i in range(256):
-                    inv=0 if i==0 else pw(i,254);s=inv
-                    for sh in (1,2,3,4):s^=((inv<<sh)|(inv>>(8-sh)))&0xFF
-                    sbox.append((s^0x63)&0xFF)
-                inv_sbox=[0]*256
-                for i,v in enumerate(sbox):inv_sbox[v]=i
-                Td=[[],[],[],[]]
-                for x in range(256):
-                    v=inv_sbox[x]
-                    a,b,c,d=mul(v,14),mul(v,9),mul(v,13),mul(v,11)
-                    Td[0].append(a<<24|b<<16|c<<8|d)
-                    Td[1].append(d<<24|a<<16|b<<8|c)
-                    Td[2].append(c<<24|d<<16|a<<8|b)
-                    Td[3].append(b<<24|c<<16|d<<8|a)
-                Spider._aes_tables=(sbox,inv_sbox,Td)
-            else:
-                sbox,inv_sbox,Td=cached
-            w=list(key);rcon=1
-            for i in range(4,44):
-                t=w[(i-1)*4:i*4]
-                if i%4==0:
-                    t=[sbox[t[1]]^rcon,sbox[t[2]],sbox[t[3]],sbox[t[0]]];rcon=mul(rcon,2)
-                for j in range(4):w.append(w[(i-4)*4+j]^t[j])
-            W=[int.from_bytes(bytes(w[i*4:i*4+4]),'big') for i in range(44)]
-            def im(x):
-                a,b,c,d=x>>24&255,x>>16&255,x>>8&255,x&255
-                return (mul(a,14)^mul(b,11)^mul(c,13)^mul(d,9))<<24|(mul(a,9)^mul(b,14)^mul(c,11)^mul(d,13))<<16|(mul(a,13)^mul(b,9)^mul(c,14)^mul(d,11))<<8|(mul(a,11)^mul(b,13)^mul(c,9)^mul(d,14))
-            rk=[W[40:]]+[[im(x) for x in W[r*4:r*4+4]] for r in range(9,0,-1)]+[W[:4]]
-            out=bytearray();prev=int.from_bytes(iv,'big')
-            T0,T1,T2,T3=Td
-            for off in range(0,len(data)-15,16):
-                blk=data[off:off+16]
-                s=[int.from_bytes(blk[j*4:j*4+4],'big')^rk[0][j] for j in range(4)]
-                for rnd in range(1,10):
-                    k=rk[rnd]
-                    s=[T0[s[j]>>24&255]^T1[s[(j-1)%4]>>16&255]^T2[s[(j-2)%4]>>8&255]^T3[s[(j-3)%4]&255]^k[j] for j in range(4)]
-                k=rk[10];pl=bytearray()
-                for j in range(4):
-                    word=bytes((inv_sbox[s[j]>>24&255],inv_sbox[s[(j-1)%4]>>16&255],inv_sbox[s[(j-2)%4]>>8&255],inv_sbox[s[(j-3)%4]&255]))
-                    pl+=(int.from_bytes(word,'big')^k[j]).to_bytes(4,'big')
-                cur=int.from_bytes(blk,'big')
-                out+=(int.from_bytes(pl,'big')^prev).to_bytes(16,'big');prev=cur
-            return bytes(out)
-    def _decrypt_img(self, data):
-            try:
-                try:
-                    from Crypto.Cipher import AES
-                    dec = AES.new(self.IMG_KEY, AES.MODE_CBC, self.IMG_IV).decrypt(data)
-                except ImportError:
-                    try:
-                        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-                        d = Cipher(algorithms.AES(self.IMG_KEY), modes.CBC(self.IMG_IV)).decryptor()
-                        dec = d.update(data) + d.finalize()
-                    except ImportError:
-                        # 壳内无 Crypto/cryptography 时纯 Python 兜底，
-                        # 否则加密封面在壳端全部不显示
-                        dec = self._aes_cbc_decrypt_pure(data, self.IMG_KEY, self.IMG_IV)
-                if dec[:3] == b'\xff\xd8\xff':
-                    end = dec.rfind(b'\xff\xd9')
-                    return dec[:end + 2] if end != -1 else dec
-                if dec[:8] == b'\x89PNG\r\n\x1a\n' or dec[:4] == b'GIF8' or (dec[:4] == b'RIFF' and dec[8:12] == b'WEBP'):
-                    pad = dec[-1]
-                    return dec[:-pad] if 0 < pad <= 16 else dec
-                return None
-            except Exception:
-                return None
     def _parse_list(self, page_html):
             page_html = page_html or ''
             items, seen = [], set()
@@ -332,7 +235,7 @@ class Spider(Spider):
             for level, pattern in enumerate(patterns):
                 for m in pattern.finditer(page_html):
                     try:
-                        if level < 2:
+                        if level < 3:
                             vid, pic, title = m.group(1), m.group(2), self._clean(m.group(3))
                         else:
                             vid, title, pic = m.group(1), self._clean(m.group(2)), m.group(3)
@@ -342,23 +245,21 @@ class Spider(Spider):
                         items.append({
                             'vod_id': vid,
                             'vod_name': title,
-                            'vod_pic': self._proxy_pic(pic),
-                            'vod_remarks': '',
+                            'vod_pic': self._direct_pic(pic),
                         })
                     except Exception:
                         continue
                 if len(items) >= 5:
                     break
-            return items
+            return items[:20]
     def homeContent(self, filter=False):
         # 秒回静态分类，不抓站
         return {'class': [{'type_id': t, 'type_name': n}
-                           for t, n in self.classes],
-                 'filters': {}, 'list': []}
+                           for t, n in self.classes]}
 
     def homeVideoContent(self):
         items = self._parse_list(self._fetch('/category/mrds/'))
-        return {'list': items[:40] or [self._fail_item('首页')]}
+        return {'list': items[:20] or [self._fail_item('首页')]}
 
     def categoryContent(self, tid, pg=1, filter=False, extend=None):
         pg = int(pg or 1)
@@ -370,9 +271,8 @@ class Spider(Spider):
         pagecount = max(pages) if pages else pg
         if not items:
             return {'list': [self._fail_item('分类' + str(tid))],
-                     'page': pg, 'pagecount': pg, 'limit': 1, 'total': 1}
-        return {'list': items, 'page': pg, 'pagecount': pagecount,
-                 'limit': len(items), 'total': pagecount * len(items)}
+                     'page': pg, 'pagecount': pg}
+        return {'list': items, 'page': pg, 'pagecount': pagecount}
 
     def _detail_m3u8(self, page):
             """详情页提取播放直链，本地解析秒出，不发播放前探测请求。
@@ -426,14 +326,34 @@ class Spider(Spider):
                             flat, re.I):
                         add(m.group(1))
             return urls
+    def _related_eps(self, page):
+        eps, seen = [], set()
+        for m in re.finditer(
+                r'href="/archives/(\d+)/"[^>]*>\s*(?:👉)?\s*点我查看详情帖',
+                page or ''):
+            vid = m.group(1)
+            if vid in seen:
+                continue
+            seen.add(vid)
+            before = self._clean(re.sub(
+                r'\s+', ' ', (page or '')[max(0, m.start() - 600):m.start()]))
+            tm = re.search(r'(TOP\d+)\s*(?:浏览量[:：][\d.]+[wk万]?)?\s*(.+)$',
+                           before)
+            name = ('%s %s' % (tm.group(1), tm.group(2))
+                    if tm else '第%d集' % (len(eps) + 1))
+            name = re.sub(r'[$#]', ' ', name).strip()[:40]
+            eps.append('%s$archive:%s' % (name, vid))
+            if len(eps) >= 30:
+                break
+        return eps
+
     def detailContent(self, ids=None):
         vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids \
             else str(ids or '')
         m = re.search(r'(\d+)', vid)
         if not m:
             return {'list': [{'vod_id': 'diag', 'vod_name': '⚠ 每日大赛诊断',
-                               'vod_pic': '', 'type_name': '每日大赛',
-                               'vod_year': '', 'vod_remarks': '下拉重试',
+                               'vod_pic': '', 'vod_remarks': '下拉重试',
                                'vod_content': '镜像暂时不可用，换网络或稍后再试。',
                                'vod_play_from': '', 'vod_play_url': ''}]}
         vid = m.group(1)
@@ -463,12 +383,14 @@ class Spider(Spider):
         urls = self._detail_m3u8(page)
         eps = ['%s$%s' % ('播放' if i == 1 else '播放%d' % i, u)
                for i, u in enumerate(urls, 1)]
+        if not eps:
+            # 榜单/合集帖不滤：内嵌关联详情帖作分集（archive:ID），
+            # 点播时 playerContent 再取该帖 m3u8，详情本身零额外请求
+            eps = self._related_eps(page)
         return {'list': [{
             'vod_id': vid,
             'vod_name': title or '每日大赛',
-            'vod_pic': self._proxy_pic(pic),
-            'type_name': '每日大赛',
-            'vod_year': '',
+            'vod_pic': self._direct_pic(pic),
             'vod_remarks': '' if eps else '暂无播放源',
             'vod_content': desc,
             'vod_play_from': '每日大赛' if eps else '',
@@ -481,17 +403,26 @@ class Spider(Spider):
         items = self._parse_list(page)
         if not items:
             return {'list': [self._fail_item('搜索')], 'page': pg,
-                     'pagecount': pg, 'limit': 1, 'total': 1}
+                     'pagecount': pg}
         pages = [int(x) for x in re.findall(r'/search/[^"\']*/(\d+)/', page)]
         pagecount = max(pages) if pages else (pg + 1 if len(items) >= 12 else pg)
-        return {'list': items, 'page': pg, 'pagecount': pagecount,
-                 'limit': len(items), 'total': pagecount * len(items)}
+        return {'list': items, 'page': pg, 'pagecount': pagecount}
 
     def playerContent(self, flag, id, vipFlags=None):
         # 直链直接 parse:0 交播放器，无任何探测请求
         play_id = str(id)
         header = json.dumps({'User-Agent': self.headers.get('User-Agent', ''),
                               'Referer': self.host + '/'})
+        if play_id.startswith('archive:'):
+            # 榜单分集：点播时一次请求取关联帖内嵌 m3u8 直链
+            vid = play_id.split(':', 1)[1]
+            urls = self._detail_m3u8(self._fetch('/archives/%s/' % vid))
+            if urls:
+                return {'parse': 0, 'playUrl': '', 'url': urls[0],
+                        'header': header}
+            return {'parse': 1, 'playUrl': '',
+                    'url': self.host + '/archives/%s/' % vid,
+                    'header': header}
         if re.search(r'\.(?:m3u8|mp4)(?:$|[?#])',
                      urlparse(play_id).path, re.I):
             return {'parse': 0, 'playUrl': '', 'url': play_id,
@@ -499,42 +430,5 @@ class Spider(Spider):
         return {'parse': 1, 'playUrl': '', 'url': play_id, 'header': header}
 
     def localProxy(self, param):
-        # 封面：无闸无队列无等待，同步取图+解密；明文图直出，
-        # 加密图 AES 解密；结果有界 dict 缓存。独立 img_session，
-        # 不占页面连接；响应 with 关闭。
-        try:
-            if (param or {}).get('type') != 'img':
-                return [404, 'text/plain', '', {}]
-            url = (param or {}).get('url', '')
-            if not url:
-                return [404, 'text/plain', '', {}]
-            hit = Spider._img_cache.get(url)
-            if hit:
-                return [200, hit[0], hit[1], {}]
-            if self.img_session is None:
-                self.init()
-            with self.img_session.get(url, headers=dict(self.headers),
-                                      timeout=(5, 15),
-                                      verify=False) as rsp:
-                if rsp.status_code != 200:
-                    return [404, 'text/plain', '', {}]
-                content = rsp.content or b''
-            if content and content[:3] != b'\xff\xd8\xff' \
-                    and content[:8] != b'\x89PNG\r\n\x1a\n' \
-                    and content[:4] not in (b'GIF8', b'RIFF'):
-                content = self._decrypt_img(content) or b''
-            if not content:
-                return [404, 'text/plain', '', {}]
-            ctype = 'image/jpeg'
-            if content[:8] == b'\x89PNG\r\n\x1a\n':
-                ctype = 'image/png'
-            elif content[:4] == b'GIF8':
-                ctype = 'image/gif'
-            elif content[:4] == b'RIFF' and content[8:12] == b'WEBP':
-                ctype = 'image/webp'
-            Spider._img_cache[url] = (ctype, content)
-            while len(Spider._img_cache) > 200:
-                Spider._img_cache.pop(next(iter(Spider._img_cache)))
-            return [200, ctype, content, {}]
-        except Exception:
-            return [404, 'text/plain', '', {}]
+        # 封面已直出/占位，Python 不再代理解密任何图片
+        return [404, 'text/plain', '', {}]
