@@ -1,0 +1,20 @@
+{
+  "spider": "https://muse.ai/files/1374741612397070/1200924356220576/iutg8u8tybz1glgiafglcoen/spider.jar;md5;a28962f7f5a4354ebb260876570f3cb8",
+  "sites": [
+    {
+      "key": "51chigua",
+      "name": "51吃瓜┃jar试点",
+      "type": 3,
+      "api": "csp_Chigua51",
+      "searchable": 1,
+      "quickSearch": 0,
+      "filterable": 0,
+      "changeable": 1,
+      "ext": "https://51cgf39.com",
+      "style": {
+        "type": "rect",
+        "ratio": 1.78
+      }
+    }
+  ]
+}
