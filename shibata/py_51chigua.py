@@ -249,44 +249,25 @@ class Spider(Spider):
     # vod_pic 加载。故优先基类 self.proxyUrl({'type':'img',
     # 'url':pic}) 生成串（siteKey 由壳注入最稳，空/错 siteKey
     # 路由 500），再把烘焙的 127.0.0.1 端口前缀转回 proxy://
-    # 使端口在加载时由壳改写（不怕端口变化）；末尾 &v=4 破
+    # 使端口在加载时由壳改写（不怕端口变化）；末尾 &v=5 破
     # 壳内失败集（同串失败一次进程内钉死永不重试，url 参数已
     # 编码，追加整串末尾不污染 url 值）。proxyUrl 不可用时
     # 才手拼 proxy:// 兜底。
     _PIC_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 
     def _proxy_img(self, pic):
-        try:
-            url = self.proxyUrl({'type': 'img', 'url': pic}) or ''
-        except Exception:
-            url = ''
-        if url:
-            url = str(url).strip()
-            # 烘焙端口 http://127.0.0.1:<port>/proxy?... 转
-            # proxy://...，加载时 Lw24.j 以当前端口改写回来
-            m = re.match(r'https?://127\.0\.0\.1:\d+/proxy\?(.+)$',
-                         url)
-            if m:
-                url = 'proxy://' + m.group(1)
-            if re.search(r'(?:^|[?&])v=\d+(?:&|$)', url):
-                url = re.sub(r'((?:^|[?&])v=)\d+', r'\g<1>4', url,
-                             count=1)
-            else:
-                url += ('&' if re.search(r'[?&=]', url) else '?') + 'v=4'
-            return url
-        site_key = getattr(self, 'siteKey', '') or ''
-        if site_key:
-            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=4'
-                    % (quote(str(site_key), safe=''),
-                       quote(pic, safe='')))
-        return self._direct_pic(pic)  # 代理不可用也不置空
+        # 审计P0：手拼 proxy://（壳加载时改写当前端口），不用 proxyUrl 烘焙串；
+        # siteKey 空时用接口 key '51chigua' 兜底，&v=5 破失败集。
+        site_key = getattr(self, 'siteKey', '') or '51chigua'
+        return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=5'
+                % (quote(str(site_key), safe=''), quote(pic, safe='')))
 
     def _direct_pic(self, pic):
         if (not pic or not pic.startswith('http')
                 or '@Referer=' in pic or '@User-Agent=' in pic):
             return pic or ''
-        # #v=4 只改串破失败集，fragment 不发往图床
-        return (pic + '#v=4@Referer=' + self.host + '/'
+        # #v=5 只改串破失败集，fragment 不发往图床
+        return (pic + '#v=5@Referer=' + self.host + '/'
                 + '@User-Agent=' + self._PIC_UA)
 
     def _pic(self, pic):
@@ -680,7 +661,7 @@ class Spider(Spider):
 
             def add(u):
                 u = html.unescape(str(u or '')).replace('\\/', '/').strip()
-                if '.m3u8' in u and u not in seen:
+                if ('.m3u8' in u or '.mp4' in u) and u not in seen:
                     seen.add(u)
                     urls.append(u)
 
@@ -699,13 +680,43 @@ class Spider(Spider):
                             add(v.get('url'))
             if not urls:
                 text = (page or '').replace('\\/', '/')
-                for m in re.finditer(r'"url"\s*:\s*"([^"]+\.m3u8[^"]*)"', text):
+                for m in re.finditer(r'"url"\s*:\s*"([^"]+\.(?:m3u8|mp4)[^"]*)"', text):
                     add(m.group(1))
                 if not urls:
-                    for m in re.finditer(r'(https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*)',
+                    for m in re.finditer(r'(https?://[^\s"\'<>]+\.(?:m3u8|mp4)[^\s"\'<>]*)',
                                          text):
                         add(m.group(1))
             return urls
+
+    def _related_eps(self, page, self_vid=''):
+        # 榜单/合集/求瓜帖页内无 m3u8，正文内嵌关联详情帖链接：
+        # 取 post-content 区域内 /archives/ID/ 链接作分集
+        # （archive:ID），点播时 playerContent 再取该帖直链。
+        # 不过滤榜单帖，关联帖全保留；排除导航招募/自链/页脚。
+        page = page or ''
+        start = page.find('post-content')
+        body = page[start:] if start >= 0 else page
+        # 正文结束标记：页脚「吃瓜爆料」分类链或猜你喜欢
+        for mark in ('猜你喜欢',):
+            end = body.find(mark)
+            if end > 0:
+                body = body[:end]
+        eps, seen = [], {str(self_vid), '187826', '144493', '241349'}
+        for m in re.finditer(
+                r'href="/archives/(\d+)/"[^>]*>([^<]{2,120})', body):
+            vid, text = m.group(1), self._clean(m.group(2))
+            if vid in seen:
+                continue
+            if '相关文章' in text or text in ('原创招募', '百万现金扶持',
+                                               '吃瓜爆料'):
+                continue
+            seen.add(vid)
+            name = re.sub(r'^[👉\s]*点我查看详情帖\s*', '', text)
+            name = re.sub(r'[$#]', ' ', name).strip()[:40] \
+                or '第%d集' % (len(eps) + 1)
+            eps.append('%s$archive:%s' % (name, vid))
+        return eps
+
     def detailContent(self, ids=None):
         vid = str(ids[0]) if isinstance(ids, (list, tuple)) and ids \
             else str(ids or '')
@@ -742,6 +753,9 @@ class Spider(Spider):
         urls = self._detail_m3u8(page)
         eps = ['%s$%s' % ('播放' if i == 1 else '播放%d' % i, u)
                for i, u in enumerate(urls, 1)]
+        if not eps:
+            # 榜单/合集帖不滤：关联详情帖作分集找播放源
+            eps = self._related_eps(page, vid)
         return {'list': [{
             'vod_id': vid,
             'vod_name': title or '51吃瓜',
@@ -770,6 +784,23 @@ class Spider(Spider):
         play_id = str(id)
         header = json.dumps({'User-Agent': self.headers.get('User-Agent', ''),
                               'Referer': self.host + '/'})
+        if play_id.startswith('archive:'):
+            # 榜单/合集分集：点播时取关联帖内嵌 m3u8 直链；
+            # 关联帖本身也是合集时再进一层取其首个关联帖
+            vid = play_id.split(':', 1)[1]
+            for _ in range(2):
+                page = self._fetch('/archives/%s/' % vid)
+                urls = self._detail_m3u8(page)
+                if urls:
+                    return {'parse': 0, 'playUrl': '', 'url': urls[0],
+                            'header': header}
+                eps = self._related_eps(page, vid)
+                if not eps:
+                    break
+                vid = eps[0].rsplit('archive:', 1)[1]
+            return {'parse': 1, 'playUrl': '',
+                    'url': self.host + '/archives/%s/' % vid,
+                    'header': header}
         if re.search(r'\.(?:m3u8|mp4)(?:$|[?#])',
                      urlparse(play_id).path, re.I):
             return {'parse': 0, 'playUrl': '', 'url': play_id,

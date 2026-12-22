@@ -237,35 +237,24 @@ class Spider(Spider):
 
     # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
     # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
-    # 端口（写死旧端口失效）；&v=4 破壳内失败集（同串失败一次
+    # 端口（写死旧端口失效）；&v=5 破壳内失败集（同串失败一次
     # 进程内永不重试）；proxyUrl() 优先，手拼 proxy:// 兜底，
     # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
     # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
     _PIC_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
     def _proxy_img(self, pic):
-        # proxyUrl() 优先：壳自知当前端口/siteKey，手拼 proxy:// 仅作
-        # proxyUrl 不可用时兜底；&v=4 换串破壳失败集（旧 v=3 串失败
-        # 一次进程内永不重试）。localProxy 单线程排队，handler 须
-        # 缓存命中秒回（见各源 localProxy 后端缓存+singleflight）。
-        try:
-            url = self.proxyUrl({'type': 'img', 'url': pic}) or ''
-        except Exception:
-            url = ''
-        if url:
-            return url + ('&' if ('?' in url or url.startswith('proxy://')) else '?') + 'v=4'
-        site_key = getattr(self, 'siteKey', '') or ''
-        if site_key:
-            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=4'
-                    % (urllib.parse.quote(str(site_key), safe=''),
-                       urllib.parse.quote(pic, safe='')))
-        return pic  # 代理不可用也不置空，保留原址
+        # 审计P0：手拼 proxy://（壳加载时改写当前端口），不用 proxyUrl 烘焙串；
+        # siteKey 空时用接口 key 'xvideos' 兜底，&v=5 破失败集。
+        site_key = getattr(self, 'siteKey', '') or 'xvideos'
+        return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=5'
+                % (urllib.parse.quote(str(site_key), safe=''), urllib.parse.quote(pic, safe='')))
 
     def _direct_pic(self, pic):
         if (not pic or not pic.startswith("http")
                 or "@Referer=" in pic or "@User-Agent=" in pic):
             return pic or ""
-        return (pic + "@Referer=" + self._cur_host() + "/"
+        return (pic + "#v=5@Referer=" + self._cur_host() + "/"
                 + "@User-Agent=" + self._PIC_UA)
 
     def _pic(self, pic):

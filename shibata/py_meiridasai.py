@@ -244,44 +244,25 @@ class Spider(Spider):
     # vod_pic 加载。故优先基类 self.proxyUrl({'type':'img',
     # 'url':pic}) 生成串（siteKey 由壳注入最稳，空/错 siteKey
     # 路由 500），再把烘焙的 127.0.0.1 端口前缀转回 proxy://
-    # 使端口在加载时由壳改写（不怕端口变化）；末尾 &v=4 破
+    # 使端口在加载时由壳改写（不怕端口变化）；末尾 &v=5 破
     # 壳内失败集（同串失败一次进程内钉死永不重试，url 参数已
     # 编码，追加整串末尾不污染 url 值）。proxyUrl 不可用时
     # 才手拼 proxy:// 兜底。
     _PIC_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 
     def _proxy_img(self, pic):
-        try:
-            url = self.proxyUrl({'type': 'img', 'url': pic}) or ''
-        except Exception:
-            url = ''
-        if url:
-            url = str(url).strip()
-            # 烘焙端口 http://127.0.0.1:<port>/proxy?... 转
-            # proxy://...，加载时 Lw24.j 以当前端口改写回来
-            m = re.match(r'https?://127\.0\.0\.1:\d+/proxy\?(.+)$',
-                         url)
-            if m:
-                url = 'proxy://' + m.group(1)
-            if re.search(r'(?:^|[?&])v=\d+(?:&|$)', url):
-                url = re.sub(r'((?:^|[?&])v=)\d+', r'\g<1>4', url,
-                             count=1)
-            else:
-                url += ('&' if re.search(r'[?&=]', url) else '?') + 'v=4'
-            return url
-        site_key = getattr(self, 'siteKey', '') or ''
-        if site_key:
-            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=4'
-                    % (quote(str(site_key), safe=''),
-                       quote(pic, safe='')))
-        return self._direct_pic(pic)  # 代理不可用也不置空
+        # 审计P0：手拼 proxy://（壳加载时改写当前端口），不用 proxyUrl 烘焙串；
+        # siteKey 空时用接口 key 'meiridasai' 兜底，&v=5 破失败集。
+        site_key = getattr(self, 'siteKey', '') or 'meiridasai'
+        return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=5'
+                % (quote(str(site_key), safe=''), quote(pic, safe='')))
 
     def _direct_pic(self, pic):
         if (not pic or not pic.startswith('http')
                 or '@Referer=' in pic or '@User-Agent=' in pic):
             return pic or ''
-        # #v=4 只改串破失败集，fragment 不发往图床
-        return (pic + '#v=4@Referer=' + self.host + '/'
+        # #v=5 只改串破失败集，fragment 不发往图床
+        return (pic + '#v=5@Referer=' + self.host + '/'
                 + '@User-Agent=' + self._PIC_UA)
 
     def _pic(self, pic):
