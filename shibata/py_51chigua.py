@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 # 51吃瓜 TVBox py 源（全量恢复版：列表不削减、封面 AES 解密恢复）
 # 列表返回站内整页全部条目（仅屏蔽词/广告过滤）；加密封面
-# proxyUrl({'type':'img','url':pic}) 生成串转 proxy:// 前缀
-# (端口由壳加载时改写) + localProxy 解密，优化见 _pic/_fetch_img。请求层：好 host 钉首位第一重试、失败顺序
+# proxyUrl({'type':'img','url':pic}) 返回 http://127 用生成串
+# (GoodBoy)，否则手拼 proxy:// (oktv/碎光) + localProxy 解密，优化见 _pic/_fetch_img。请求层：好 host 钉首位第一重试、失败顺序
 # fallback，页面/封面分池，无预取/竞速后台线程。
 import html
 import json
@@ -271,28 +271,37 @@ class Spider(Spider):
     # vod_pic 加载走 Lm22.e（Glide 模型构建），其首行调
     # Lw24.j 把 proxy:// 改写为 http://127.0.0.1:<当前端口>
     # /proxy? 再交 Glide；ImgUtil（海阔浏览器模块）不参与
-    # vod_pic 加载。故优先基类 self.proxyUrl({'type':'img',
-    # 'url':pic}) 生成串（siteKey 由壳注入最稳，空/错 siteKey
-    # 路由 500），再把烘焙的 127.0.0.1 端口前缀转回 proxy://
-    # 使端口在加载时由壳改写（不怕端口变化）；末尾 &v=5 破
-    # 壳内失败集（同串失败一次进程内钉死永不重试，url 参数已
-    # 编码，追加整串末尾不污染 url 值）。proxyUrl 不可用时
-    # 才手拼 proxy:// 兜底。
+    # vod_pic 加载。三壳适配：优先基类 self.proxyUrl(
+    # {'type':'img','url':pic})，返回 http://127 开头（GoodBoy）
+    # 直接用生成串+&v=6；无 proxyUrl/异常/非 http://127
+    # （oktv/碎光）手拼 proxy:// 由壳加载时改写当前端口。
+    # 末尾 &v=6 破壳内失败集（同串失败一次进程内钉死永不
+    # 重试，url 参数已编码，追加整串末尾不污染 url 值）。
     _PIC_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 
     def _proxy_img(self, pic):
-        # 审计P0：手拼 proxy://（壳加载时改写当前端口），不用 proxyUrl 烘焙串；
-        # siteKey 空时用接口 key '51chigua' 兜底，&v=5 破失败集。
+        # 三壳适配：GoodBoy 有 proxyUrl 且返回 http://127 开头
+        # 时直接用壳生成串+&v=6；oktv/碎光无 proxyUrl/异常/
+        # 非 http://127 返回时手拼 proxy://（壳加载时改写当前
+        # 端口），siteKey 空用接口 key '51chigua' 兜底，&v=6 破失败集。
+        try:
+            gen = getattr(self, 'proxyUrl', None)
+            if callable(gen):
+                made = gen({'type': 'img', 'url': pic})
+                if isinstance(made, str) and made.startswith('http://127'):
+                    return made + ('&v=6' if '?' in made else '?v=6')
+        except Exception:
+            pass
         site_key = getattr(self, 'siteKey', '') or '51chigua'
-        return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=5'
+        return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=6'
                 % (quote(str(site_key), safe=''), quote(pic, safe='')))
 
     def _direct_pic(self, pic):
         if (not pic or not pic.startswith('http')
                 or '@Referer=' in pic or '@User-Agent=' in pic):
             return pic or ''
-        # #v=5 只改串破失败集，fragment 不发往图床
-        return (pic + '#v=5@Referer=' + self.host + '/'
+        # #v=6 只改串破失败集，fragment 不发往图床
+        return (pic + '#v=6@Referer=' + self.host + '/'
                 + '@User-Agent=' + self._PIC_UA)
 
     def _pic(self, pic):

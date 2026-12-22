@@ -378,28 +378,37 @@ class Spider(Spider):
     # vod_pic 加载走 Lm22.e（Glide 模型构建，日志标签 ImgUtil），
     # 其首行调 Lw24.j 把 proxy:// 改写为 http://127.0.0.1:
     # <当前端口>/proxy? 再交 Glide；海阔浏览器模块的 ImgUtil
-    # 类不参与 vod_pic 加载。故优先基类 self.proxyUrl(
-    # {"type":"img","url":pic}) 生成串（siteKey 由壳注入最稳），
-    # 再把烘焙的 127.0.0.1 端口前缀转回 proxy:// 使端口在
-    # 加载时由壳改写（不怕端口变化/串被缓存）；末尾 &v=5 破
-    # 壳内失败集（同串失败一次进程内钉死永不重试，url 参数已
-    # 编码，追加整串末尾不污染 url 值）。proxyUrl 不可用时
-    # 才手拼 proxy:// 兜底。
+    # 类不参与 vod_pic 加载。三壳适配：优先基类
+    # self.proxyUrl({'type':'img','url':pic})，返回 http://127
+    # 开头（GoodBoy）直接用生成串+&v=6；无 proxyUrl/异常/
+    # 非 http://127（oktv/碎光）手拼 proxy:// 由壳加载时
+    # 改写当前端口。末尾 &v=6 破壳内失败集（同串失败一次
+    # 进程内钉死永不重试，url 已编码，追加末尾不污染 url）。
     _PIC_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
     def _proxy_img(self, pic):
-        # 审计P0：手拼 proxy://（壳加载时改写当前端口），不用 proxyUrl 烘焙串；
-        # siteKey 空时用接口 key '91porn' 兜底，&v=5 破失败集。
+        # 三壳适配：GoodBoy 有 proxyUrl 且返回 http://127 开头
+        # 时直接用壳生成串+&v=6；oktv/碎光无 proxyUrl/异常/
+        # 非 http://127 返回时手拼 proxy://（壳加载时改写当前
+        # 端口），siteKey 空用接口 key '91porn' 兜底，&v=6 破失败集。
+        try:
+            gen = getattr(self, 'proxyUrl', None)
+            if callable(gen):
+                made = gen({'type': 'img', 'url': pic})
+                if isinstance(made, str) and made.startswith('http://127'):
+                    return made + ('&v=6' if '?' in made else '?v=6')
+        except Exception:
+            pass
         site_key = getattr(self, 'siteKey', '') or '91porn'
-        return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=5'
+        return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=6'
                 % (urllib.parse.quote(str(site_key), safe=''), urllib.parse.quote(pic, safe='')))
 
     def _direct_pic(self, pic):
         if (not pic or not pic.startswith("http")
                 or "@Referer=" in pic or "@User-Agent=" in pic):
             return pic or ""
-        # #v=5 只改串破失败集，fragment 不发往图床
-        return (pic + "#v=5@Referer=" + self.host + "/"
+        # #v=6 只改串破失败集，fragment 不发往图床
+        return (pic + "#v=6@Referer=" + self.host + "/"
                 + "@User-Agent=" + self._PIC_UA)
 
     def _proxy_pic(self, pic):

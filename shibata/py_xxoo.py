@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
 """XXOO视频 TVBox/影视仓 Python 源（极简请求层）。
 
-成熟源写法：单主 host 优先（用户给的 MacCMS 镜像
-hexi-bqal-xleq.xxxooav-108.com，ext 可覆盖排第一），仅失败才顺序
-fallback 到 xxoo360.com，无拉黑/冷却/负缓存/熔断/预取/竞速/
+成熟源写法：单主 host 优先，仅失败才顺序 fallback，
+无拉黑/冷却/负缓存/熔断/预取/竞速/
 发现镜像/总时限截断；仅记住上次成功 host 下次排第一（全部候选
 仍依次试，死镜像不每分类重付连接等待）。
 timeout=(5,15) 连接/读分离：死镜像 5 秒切走，慢正文仍宽松。
@@ -56,9 +55,27 @@ def _make_session():
 
 
 class Spider(Spider):
-    host = 'https://hexi-bqal-xleq.xxxooav-108.com'
-    hosts = ['https://hexi-bqal-xleq.xxxooav-108.com',
+    # 2026-12-22 诊断卡：旧 hexi-bqal-xleq.xxxooav-108.com 与
+    # xxoo360.com 在用户国内网络 /show/236/page/1/ 失败（本机出口
+    # 旧域仍 200）。域名规律实测：xxxooav-{001,100,101,102,103,
+    # 105,106,107,108}.com 泛域名解析同站 MacCMS（任意子域前缀
+    # 可通，阿里/腾讯 DoH 解析一致干净，同 CDN 多 IP），页面内
+    # 永久链 www.xxxooav-001.com；xxxooav.com 为 Cloudflare
+    # 同内容异 CDN。池序：新鲜前缀+新编号打头（避旧子域 SNI/
+    # DNS 封锁），编号/前缀/CDN 多样化，旧域保留不撤、靠后兜底，
+    # xxoo360 原站结构最后。ext 仍可覆盖排第一（旧失效域除外，
+    # 见 init）。
+    host = 'https://tova-mira-kxqd.xxxooav-107.com'
+    hosts = ['https://tova-mira-kxqd.xxxooav-107.com',
+             'https://pqla-wzmd-hjks.xxxooav-108.com',
+             'https://www.xxxooav-106.com',
+             'https://sora-telu-mipq.xxxooav-105.com',
+             'https://www.xxxooav-103.com',
+             'https://www.xxxooav-001.com',
+             'https://hexi-bqal-xleq.xxxooav-108.com',
+             'https://xxxooav.com',
              'https://xxoo360.com']
+    _stale_ext = 'https://hexi-bqal-xleq.xxxooav-108.com'
     headers = {'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Pixel 7) '
                'AppleWebKit/537.36 (KHTML, like Gecko) '
                'Chrome/120.0.0.0 Mobile Safari/537.36',
@@ -127,6 +144,10 @@ class Spider(Spider):
                 cookie = str(cfg.get('cookie') or '')
         except Exception:
             ext_hosts, cookie = [], ''
+        # 接口旧 ext 若仍填已诊断失效的 hexi 域，不许钉死排第一
+        # 抵消新池序（它仍在池内靠后兜底，不撤下）；其余 ext 照常优先
+        ext_hosts = [h for h in ext_hosts
+                     if self._norm_host(h) != type(self)._stale_ext]
         ordered = []
         for value in ext_hosts + list(type(self).hosts):
             host = self._norm_host(value)
@@ -276,24 +297,34 @@ class Spider(Spider):
 
     # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
     # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
-    # 端口（写死旧端口失效）；&v=5 破壳内失败集（同串失败一次
+    # 端口（写死旧端口失效）；&v=6 破壳内失败集（同串失败一次
     # 进程内永不重试）；proxyUrl() 优先，手拼 proxy:// 兜底，
     # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
     # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
     _PIC_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 
     def _proxy_img(self, pic):
-        # 审计P0：手拼 proxy://（壳加载时改写当前端口），不用 proxyUrl 烘焙串；
-        # siteKey 空时用接口 key 'xxoo' 兜底，&v=5 破失败集。
+        # 三壳适配：GoodBoy 有 proxyUrl 且返回 http://127 开头
+        # 时直接用壳生成串+&v=6；oktv/碎光无 proxyUrl/异常/
+        # 非 http://127 返回时手拼 proxy://（壳加载时改写当前
+        # 端口），siteKey 空用接口 key 'xxoo' 兜底，&v=6 破失败集。
+        try:
+            gen = getattr(self, 'proxyUrl', None)
+            if callable(gen):
+                made = gen({'type': 'img', 'url': pic})
+                if isinstance(made, str) and made.startswith('http://127'):
+                    return made + ('&v=6' if '?' in made else '?v=6')
+        except Exception:
+            pass
         site_key = getattr(self, 'siteKey', '') or 'xxoo'
-        return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=5'
+        return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=6'
                 % (quote(str(site_key), safe=''), quote(pic, safe='')))
 
     def _direct_pic(self, pic):
         if (not pic or not pic.startswith('http')
                 or '@Referer=' in pic or '@User-Agent=' in pic):
             return pic or ''
-        return (pic + '#v=5@Referer=' + self._cur_host() + '/'
+        return (pic + '#v=6@Referer=' + self._cur_host() + '/'
                 + '@User-Agent=' + self._PIC_UA)
 
     def _proxy_pic(self, pic):

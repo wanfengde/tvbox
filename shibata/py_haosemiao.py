@@ -258,24 +258,34 @@ class Spider(Spider):
 
     # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
     # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
-    # 端口（写死旧端口失效）；&v=5 破壳内失败集（同串失败一次
+    # 端口（写死旧端口失效）；&v=6 破壳内失败集（同串失败一次
     # 进程内永不重试）；proxyUrl() 优先，手拼 proxy:// 兜底，
     # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
     # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
     _PIC_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
 
     def _proxy_img(self, pic):
-        # 审计P0：手拼 proxy://（壳加载时改写当前端口），不用 proxyUrl 烘焙串；
-        # siteKey 空时用接口 key 'haosemiao' 兜底，&v=5 破失败集。
+        # 三壳适配：GoodBoy 有 proxyUrl 且返回 http://127 开头
+        # 时直接用壳生成串+&v=6；oktv/碎光无 proxyUrl/异常/
+        # 非 http://127 返回时手拼 proxy://（壳加载时改写当前
+        # 端口），siteKey 空用接口 key 'haosemiao' 兜底，&v=6 破失败集。
+        try:
+            gen = getattr(self, 'proxyUrl', None)
+            if callable(gen):
+                made = gen({'type': 'img', 'url': pic})
+                if isinstance(made, str) and made.startswith('http://127'):
+                    return made + ('&v=6' if '?' in made else '?v=6')
+        except Exception:
+            pass
         site_key = getattr(self, 'siteKey', '') or 'haosemiao'
-        return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=5'
+        return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=6'
                 % (quote(str(site_key), safe=''), quote(pic, safe='')))
 
     def _direct_pic(self, pic):
         if (not pic or not pic.startswith('http')
                 or '@Referer=' in pic or '@User-Agent=' in pic):
             return pic or ''
-        return (pic + '#v=5@Referer=' + self._cur_host() + '/'
+        return (pic + '#v=6@Referer=' + self._cur_host() + '/'
                 + '@User-Agent=' + self._PIC_UA)
 
     def _pic(self, pic):
@@ -285,7 +295,7 @@ class Spider(Spider):
         # og:image、img/pic/cdn/jpg.hahacdn.com 与 hahacdn.com 裸域
         # 均不可达、img.omutf.com 同路径 404、provide API 已关闭，
         # 无可用封面图床/变体。故全部直链+@Referer/@User-Agent 后缀
-        # 由 Glide 并行加载，不进 proxy 堵队；v=5 破旧失败集。
+        # 由 Glide 并行加载，不进 proxy 堵队；v=6 破旧失败集。
         pic = html.unescape((pic or '').strip())
         if pic.startswith('//'):
             pic = 'https:' + pic
