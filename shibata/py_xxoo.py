@@ -241,23 +241,43 @@ class Spider(Spider):
             return self.host + url
         return url
 
+    # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
+    # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
+    # 端口（写死旧端口失效）；&v=2 破壳内失败集（同串失败一次
+    # 进程内永不重试）；siteKey 为空才 fallback proxyUrl()+v，
+    # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
+    # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
+    _PIC_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
+
+    def _proxy_img(self, pic):
+        site_key = getattr(self, 'siteKey', '') or ''
+        if site_key:
+            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=2'
+                    % (quote(str(site_key), safe=''),
+                       quote(pic, safe='')))
+        try:
+            url = self.proxyUrl({'type': 'img', 'url': pic}) or ''
+        except Exception:
+            url = ''
+        if url:
+            return url + ('&' if '?' in url else '?') + 'v=2'
+        return pic  # 代理不可用也不置空，保留原址
+
+    def _direct_pic(self, pic):
+        if (not pic or not pic.startswith('http')
+                or '@Referer=' in pic or '@User-Agent=' in pic):
+            return pic or ''
+        return (pic + '@Referer=' + self.host + '/'
+                + '@User-Agent=' + self._PIC_UA)
+
     def _proxy_pic(self, pic):
         # 镜像封面普通 jpg 直链直出；仅 eracdn 加密封面走 proxy 解密
         pic = self._fix_url(pic)
-        if not pic.startswith('http') or 'eracdn.com' not in pic:
+        if not pic.startswith('http'):
             return pic or ''
-        try:
-            return self.proxyUrl({'type': 'img', 'url': pic})
-        except Exception:
-            pass
-        try:
-            proxy = self.getProxyUrl()
-        except Exception:
-            proxy = ''
-        if proxy:
-            sep = '&' if '?' in proxy else '?'
-            return proxy + sep + 'type=img&url=' + quote(pic, safe='')
-        return pic
+        if 'eracdn.com' not in pic:
+            return self._direct_pic(pic)  # 普通 jpg 直链带头直出
+        return self._proxy_img(pic)
 
     @classmethod
     def _aes_tables_for(cls, key):
@@ -710,12 +730,15 @@ class Spider(Spider):
             param = param or {}
             ptype, url = param.get('type', ''), param.get('url', '')
             if ptype not in ('img', 'hls', 'ts', 'key') or not url:
-                return [404, 'text/plain', '', {}]
+                return [404, 'text/plain', b'', {}]
             if ptype == 'img':
                 content, ctype = self._fetch_img(url)
                 if not content:
-                    return [404, 'text/plain', '', {}]
-                return [200, ctype, content, {'Cache-Control': 'max-age=86400'}]
+                    return [404, 'text/plain', b'', {}]
+                content = bytes(content)
+                return [200, ctype, content,
+                        {'Cache-Control': 'max-age=86400',
+                         'Content-Length': str(len(content))}]
             with self.img_session.get(
                     url,
                     headers={'User-Agent': self.headers['User-Agent'],
@@ -734,14 +757,20 @@ class Spider(Spider):
                 ctype_hdr = rsp.headers.get('Content-Type',
                                             'application/octet-stream')
             if status != 200 or not content:
-                return [404, 'text/plain', '', {}]
+                return [404, 'text/plain', b'', {}]
             if ptype == 'hls':
                 try:
                     proxy = self.getProxyUrl()
                 except Exception:
                     proxy = ''
                 if not proxy:
-                    return [200, 'application/vnd.apple.mpegurl', content, {}]
+                    content = bytes(content)
+                    return [200, 'application/vnd.apple.mpegurl', content,
+                            {'Content-Length': str(len(content))}]
+                site_key = getattr(self, 'siteKey', '') or ''
+                if site_key and 'siteKey=' not in proxy:
+                    proxy += ('&' if '?' in proxy else '?') + \
+                        'siteKey=' + quote(str(site_key), safe='')
                 lines = []
                 for line in content.decode('utf-8', 'ignore').splitlines():
                     if line.startswith('#EXT-X-KEY') and 'URI="' in line:
@@ -754,11 +783,14 @@ class Spider(Spider):
                         line = '%s&type=ts&url=%s' % (
                             proxy, quote(urljoin(url, line.strip()), safe=''))
                     lines.append(line)
-                return [200, 'application/vnd.apple.mpegurl',
-                        '\n'.join(lines).encode('utf-8'), {}]
-            return [200, ctype_hdr, content, {}]
+                body = '\n'.join(lines).encode('utf-8')
+                return [200, 'application/vnd.apple.mpegurl', body,
+                        {'Content-Length': str(len(body))}]
+            content = bytes(content)
+            return [200, ctype_hdr, content,
+                    {'Content-Length': str(len(content))}]
         except Exception:
-            return [404, 'text/plain', '', {}]
+            return [404, 'text/plain', b'', {}]
 
     def isVideoFormat(self, url):
         return bool(re.search(r'\.(m3u8|mp4)(\?|$)', str(url or ''), re.I))

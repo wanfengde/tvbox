@@ -303,6 +303,35 @@ class Spider(Spider):
             return self.host + url
         return url
 
+    # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
+    # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
+    # 端口（写死旧端口失效）；&v=2 破壳内失败集（同串失败一次
+    # 进程内永不重试）；siteKey 为空才 fallback proxyUrl()+v，
+    # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
+    # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
+    _PIC_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+    def _proxy_img(self, pic):
+        site_key = getattr(self, "siteKey", "") or ""
+        if site_key:
+            return ("proxy://do=py&siteKey=%s&type=img&url=%s&v=2"
+                    % (urllib.parse.quote(str(site_key), safe=""),
+                       urllib.parse.quote(pic, safe="")))
+        try:
+            url = self.proxyUrl({"type": "img", "url": pic}) or ""
+        except Exception:
+            url = ""
+        if url:
+            return url + ("&" if "?" in url else "?") + "v=2"
+        return pic  # 代理不可用也不置空，保留原址
+
+    def _direct_pic(self, pic):
+        if (not pic or not pic.startswith("http")
+                or "@Referer=" in pic or "@User-Agent=" in pic):
+            return pic or ""
+        return (pic + "@Referer=" + self.host + "/"
+                + "@User-Agent=" + self._PIC_UA)
+
     def _proxy_pic(self, pic):
         pic = self._fix_url(pic)
         if not pic.startswith("http"):
@@ -311,20 +340,10 @@ class Spider(Spider):
         # 直链直出，不进 Python 占壳线程；加密图床走 proxy 解密
         p = urllib.parse.urlparse(pic)
         if p.netloc == "expose.eisees.com" and "auth=" in p.query:
+            # 详情明文图：爬虫 UA 后缀格式保留（值内无 @，壳提取后
+            # 作请求头）；不叠加 Referer，避免破坏已实测的取图方式
             return pic + "@User-Agent=facebookexternalhit/1.1"
-        try:
-            return self.proxyUrl({'type': 'img', 'url': pic})
-        except Exception:
-            pass
-        try:
-            proxy = self.getProxyUrl()
-        except Exception:
-            proxy = ""
-        if proxy:
-            sep = "&" if "?" in proxy else "?"
-            return (proxy + sep + "type=img&url="
-                    + urllib.parse.quote(pic, safe=""))
-        return pic
+        return self._proxy_img(pic)
 
     @classmethod
     def _aes_tables_build(cls, key):
@@ -607,7 +626,7 @@ class Spider(Spider):
         if not url.startswith("http"):
             return url
         extra = [(k, v) for k, v in (param or {}).items()
-                 if k not in ("type", "url", "siteKey", "do")
+                 if k not in ("type", "url", "siteKey", "do", "v")
                  and v not in ("", None)]
         have = set(re.findall(r"[?&]([^=&]+)=", url))
         extra = [(k, v) for k, v in extra if k not in have]
@@ -625,10 +644,10 @@ class Spider(Spider):
                 param = dict(urllib.parse.parse_qsl(param))
             param = param or {}
             if param.get("type") != "img":
-                return [404, "text/plain", "", {}]
+                return [404, "text/plain", b"", {}]
             url = self._proxy_param_url(param)
             if not url.startswith("http"):
-                return [404, "text/plain", "", {}]
+                return [404, "text/plain", b"", {}]
             cls = type(self)
             p = urllib.parse.urlparse(url)
             # 缓存键去查询串：auth_key 轮换仍命中同一封面
@@ -641,8 +660,10 @@ class Spider(Spider):
                     hit = cls._img_cache.get(key)
                     if hit:
                         cls._img_cache.move_to_end(key)
-                        return [200, hit[0], hit[1],
-                                {"Cache-Control": "max-age=86400"}]
+                        body = bytes(hit[1])
+                        return [200, hit[0], body,
+                                {"Cache-Control": "max-age=86400",
+                                 "Content-Length": str(len(body))}]
                     event = cls._img_inflight.get(key)
                     if event is None:
                         event = threading.Event()
@@ -695,9 +716,11 @@ class Spider(Spider):
                                    or cls._img_cache_bytes > 48 * 1024 * 1024):
                                 _, evicted = cls._img_cache.popitem(last=False)
                                 cls._img_cache_bytes -= len(evicted[1])
+                        content = bytes(content)
                         return [200, ctype, content,
-                                {"Cache-Control": "max-age=86400"}]
-                return [404, "text/plain", "", {}]
+                                {"Cache-Control": "max-age=86400",
+                                 "Content-Length": str(len(content))}]
+                return [404, "text/plain", b"", {}]
             finally:
                 if owner:
                     with cls._lock:
@@ -705,7 +728,7 @@ class Spider(Spider):
                             del cls._img_inflight[key]
                     event.set()
         except Exception:
-            return [404, "text/plain", "", {}]
+            return [404, "text/plain", b"", {}]
 
     # ---------- 列表解析 ----------
     def _parse_cards(self, page):

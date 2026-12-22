@@ -282,6 +282,40 @@ class Spider(Spider):
                 'vod_content': '\n'.join(lines),
                 'vod_play_from': '', 'vod_play_url': ''}
 
+    # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
+    # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
+    # 端口（写死旧端口失效）；&v=2 破壳内失败集（同串失败一次
+    # 进程内永不重试）；siteKey 为空才 fallback proxyUrl()+v，
+    # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
+    # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
+    _PIC_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
+
+    def _proxy_img(self, pic):
+        site_key = getattr(self, 'siteKey', '') or ''
+        if site_key:
+            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=2'
+                    % (quote(str(site_key), safe=''),
+                       quote(pic, safe='')))
+        try:
+            url = self.proxyUrl({'type': 'img', 'url': pic}) or ''
+        except Exception:
+            url = ''
+        if url:
+            return url + ('&' if '?' in url else '?') + 'v=2'
+        return pic  # 代理不可用也不置空，保留原址
+
+    def _direct_pic(self, pic):
+        if (not pic or not pic.startswith('http')
+                or '@Referer=' in pic or '@User-Agent=' in pic):
+            return pic or ''
+        return (pic + '@Referer=' + self.host + '/'
+                + '@User-Agent=' + self._PIC_UA)
+
+    def _pic(self, pic):
+        # 封面直出带 Referer/UA 后缀（单图可达 4.7MB，壳 Glide
+        # 流式加载/降采样/缓存，不走 localProxy 转发积压）
+        return self._direct_pic(self._fix_url(pic))
+
     def _parse_list(self, page_html):
         page_html = page_html or ''
         items, seen = [], set()
@@ -306,7 +340,7 @@ class Spider(Spider):
                         continue
                     seen.add(vid)
                     items.append({'vod_id': vid, 'vod_name': title,
-                                  'vod_pic': self._fix_url(pic),  # 封面直出
+                                  'vod_pic': self._pic(pic),  # 封面直出带头
                                   'vod_remarks': ''})
                 except Exception:
                     continue
@@ -374,7 +408,7 @@ class Spider(Spider):
                for i, u in enumerate(urls, 1)]
         return {'list': [{
             'vod_id': vid, 'vod_name': title or '海角社区',
-            'vod_pic': self._fix_url(pic), 'type_name': '海角社区',
+            'vod_pic': self._pic(pic), 'type_name': '海角社区',
             'vod_year': '', 'vod_remarks': '' if eps else '暂无播放源',
             'vod_content': self._clean(dm.group(1)) if dm else '',
             'vod_play_from': '海角社区' if eps else '',
@@ -418,7 +452,9 @@ class Spider(Spider):
         with self._cache_lock:
             hit = self._img_cache.get(url)
         if hit:
-            return [200, hit[0], hit[1], {}]
+            body = bytes(hit[1])
+            return [200, hit[0], body,
+                    {'Content-Length': str(len(body))}]
         try:
             with sess.get(url, headers=self.headers,
                           timeout=(3, 6), stream=True,
@@ -448,6 +484,8 @@ class Spider(Spider):
                         _k, _v = next(iter(self._img_cache.items()))
                         del self._img_cache[_k]
                         self._img_cache_bytes -= len(_v[1])
-            return [200, ctype, content, {}]
+            content = bytes(content)
+            return [200, ctype, content,
+                    {'Content-Length': str(len(content))}]
         except Exception:
             return [404, 'text/plain', b'', {}]

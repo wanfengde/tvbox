@@ -210,6 +210,39 @@ class Spider(Spider):
             return "https:" + url
         return urllib.parse.urljoin(self.host + "/", url)
 
+    # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
+    # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
+    # 端口（写死旧端口失效）；&v=2 破壳内失败集（同串失败一次
+    # 进程内永不重试）；siteKey 为空才 fallback proxyUrl()+v，
+    # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
+    # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
+    _PIC_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+
+    def _proxy_img(self, pic):
+        site_key = getattr(self, "siteKey", "") or ""
+        if site_key:
+            return ("proxy://do=py&siteKey=%s&type=img&url=%s&v=2"
+                    % (urllib.parse.quote(str(site_key), safe=""),
+                       urllib.parse.quote(pic, safe="")))
+        try:
+            url = self.proxyUrl({"type": "img", "url": pic}) or ""
+        except Exception:
+            url = ""
+        if url:
+            return url + ("&" if "?" in url else "?") + "v=2"
+        return pic  # 代理不可用也不置空，保留原址
+
+    def _direct_pic(self, pic):
+        if (not pic or not pic.startswith("http")
+                or "@Referer=" in pic or "@User-Agent=" in pic):
+            return pic or ""
+        return (pic + "@Referer=" + self.host + "/"
+                + "@User-Agent=" + self._PIC_UA)
+
+    def _pic(self, pic):
+        # CDN 直链带 Referer/UA 后缀直出，不进 Python
+        return self._direct_pic(pic)
+
     def _parse_list(self, page_html):
         videos, seen = [], set()
         for chunk in re.split(r'class="[^"]*thumb-block', page_html or "")[1:]:
@@ -237,7 +270,7 @@ class Spider(Spider):
                 continue
             seen.add(vod_id)
             videos.append({"vod_id": vod_id, "vod_name": title[:60],
-                           "vod_pic": pic,  # CDN 直链直出，不进 Python
+                           "vod_pic": self._pic(pic),  # CDN 直链带头直出，不进 Python
                            "vod_remarks": (html.unescape(dm.group(1)).strip()[:20]
                                            if dm else "")})
             if len(videos) >= self._LIST_LIMIT:
@@ -342,7 +375,7 @@ class Spider(Spider):
             sources.append(("MP4", mp4))
         return {"list": [{
             "vod_id": vod_id, "vod_name": title,
-            "vod_pic": pic, "vod_remarks": duration,  # 详情封面同样 CDN 直出
+            "vod_pic": self._pic(pic), "vod_remarks": duration,  # 详情封面同样 CDN 直出带头
             "vod_tag": ",".join(tags[:12]), "vod_content": title,
             "vod_play_from": "$$$".join(n for n, _ in sources),
             "vod_play_url": "$$$".join("#".join(u) for _, u in sources)}]}
@@ -358,7 +391,7 @@ class Spider(Spider):
     def localProxy(self, param):
         # 封面已全部 CDN 直出，不再经 Python 转发；旧缓存代理地址直接 404，
         # 绝不发起上游请求，封面洪水无法占用页面连接/线程。
-        return [404, "text/plain", "", {}]
+        return [404, "text/plain", b"", {}]
 
     def isVideoFormat(self, url):
         return bool(re.search(r"\.(m3u8|mp4)(\?|$)", str(url), re.I))

@@ -244,6 +244,35 @@ class Spider(Spider):
     _aes_tables = None
     _aes_backend = 'unset'
 
+    # 新壳（海阔/fongmi oktv5.6.0，Glide+OkHttp）封面适配：
+    # proxy:// 由壳换成 http://127.0.0.1:当前端口/proxy? 自动跟随
+    # 端口（写死旧端口失效）；&v=2 破壳内失败集（同串失败一次
+    # 进程内永不重试）；siteKey 为空才 fallback proxyUrl()+v，
+    # 绝不用无 siteKey 的 getProxyUrl()（会串话到别的源）。
+    # 直链封面带 @Referer/@User-Agent 后缀（值内无 @）。
+    _PIC_UA = 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'
+
+    def _proxy_img(self, pic):
+        site_key = getattr(self, 'siteKey', '') or ''
+        if site_key:
+            return ('proxy://do=py&siteKey=%s&type=img&url=%s&v=2'
+                    % (quote(str(site_key), safe=''),
+                       quote(pic, safe='')))
+        try:
+            url = self.proxyUrl({'type': 'img', 'url': pic}) or ''
+        except Exception:
+            url = ''
+        if url:
+            return url + ('&' if '?' in url else '?') + 'v=2'
+        return pic  # 代理不可用也不置空，保留原址
+
+    def _direct_pic(self, pic):
+        if (not pic or not pic.startswith('http')
+                or '@Referer=' in pic or '@User-Agent=' in pic):
+            return pic or ''
+        return (pic + '@Referer=' + self.host + '/'
+                + '@User-Agent=' + self._PIC_UA)
+
     def _pic(self, pic):
         pic = self._fix_url(pic)
         if not pic.startswith('http'):
@@ -252,23 +281,8 @@ class Spider(Spider):
         if 'social-default' in p.path:
             return ''  # 站方通用占位图，非真实封面
         if not (p.netloc.startswith('pic.') or '/upload' in p.path):
-            return pic  # 明文图直链，壳图片库加载
-        try:
-            return self.proxyUrl({'type': 'img', 'url': pic})
-        except Exception:
-            pass
-        try:
-            proxy = self.getProxyUrl() or ''
-        except Exception:
-            proxy = ''
-        if proxy:
-            sep = '&' if '?' in proxy else '?'
-            site_key = getattr(self, 'siteKey', '') or ''
-            if site_key and 'siteKey=' not in proxy:
-                proxy += sep + 'siteKey=' + quote(str(site_key), safe='')
-                sep = '&'
-            return proxy + sep + 'type=img&url=' + quote(pic, safe='')
-        return pic  # 代理不可用也不置空，保留原址
+            return self._direct_pic(pic)  # 明文图直链带头，壳图片库加载
+        return self._proxy_img(pic)
 
     @classmethod
     def _ensure_img_session(cls):
@@ -748,8 +762,10 @@ class Spider(Spider):
             return [404, 'text/plain', b'', {}]
         status, ctype, content = self._fetch_img(url)
         if status == 200 and content:
+            content = bytes(content)
             return [200, ctype, content,
-                    {'Cache-Control': 'max-age=86400'}]
+                    {'Cache-Control': 'max-age=86400',
+                     'Content-Length': str(len(content))}]
         if status == 503:
             # 快速失败不丢封面：no-store 不让壳缓存失败占位，
             # vod_pic 仍是 proxy 地址，重绑即重试
