@@ -67,6 +67,9 @@ class Spider(Spider):
         self._capture_proxies()
         self.session = None
         self.img_session = None
+        # 分页路由只需首页中的 pager 标记；实例内短缓存避免每次翻页
+        # 都再次读取第一页。内容页本身仍由 _fetch 的共享缓存负责。
+        self._category_first_pages = {}
         self.headers = self._make_headers(self.host)
 
     def getName(self):
@@ -150,8 +153,9 @@ class Spider(Spider):
 
     def _fetch(self, path):
         """一次请求出页面：从主 host 开始，连接失败/非 200/无效页
-        才顺序试下一个候选。无总时限、无状态记忆；下次请求仍从
-        主 host 开始，抖动恢复后同 host 直接重试成功。"""
+        才顺序试下一个候选。页面回退有一个尽力而为的总预算，避免
+        坏镜像把所有候选串成长等待；requests 的 connect/read timeout
+        仍不是绝对的墙钟总时限（DNS、底层 socket 等可能额外耗时）。"""
         if self.session is None:
             self.init()
         if self.session is None:
@@ -170,16 +174,24 @@ class Spider(Spider):
         queue = list(self.hosts)
         tried = set()
         retried_good = False
+        # 预算是本次页面回退的软上限；每次请求按剩余时间收紧参数，
+        # 同时给慢网保留足够的读取时间。候选顺序和全部候选均保留。
+        deadline = time.time() + 20.0
         while queue:
+            remaining = deadline - time.time()
+            if remaining <= 0.25:
+                break
             host = queue.pop(0)
             if host in tried:
                 continue
             tried.add(host)
             try:
+                connect_timeout = min(4.0, max(0.25, remaining))
+                read_timeout = min(10.0, max(0.25, remaining))
                 with self.session.get(
                         host + path,
                         headers=dict(self.headers, Referer=host + '/'),
-                        timeout=(5, 15), verify=False,
+                        timeout=(connect_timeout, read_timeout), verify=False,
                         proxies=self.session.proxies or None) as rsp:
                     if rsp.status_code != 200:
                         # 好 host 遇 502/503/429 抖动原地重试一次，
@@ -708,7 +720,15 @@ class Spider(Spider):
         else:
             # Page-one pager markup determines the preferred route; when absent,
             # try the legacy /{page}/ route and then the /page/{page}/ route.
-            first_page = self._fetch(base)
+            # Keep the pager source per instance for a short time: callers that
+            # request pages 2, 3, ... should not re-read page one each time.
+            now = time.time()
+            first_hit = self._category_first_pages.get(tid)
+            if first_hit and first_hit[0] > now:
+                first_page = first_hit[1]
+            else:
+                first_page = self._fetch(base)
+                self._category_first_pages[tid] = (now + 45, first_page or '')
             page, items = '', []
             for route in self._category_page_routes(tid, pg, first_page):
                 candidate = self._fetch(route)
@@ -901,10 +921,10 @@ class Spider(Spider):
         # https%3A%2F%2F... 时 unquote 至 http 开头；已是
         # http 的不解，避免误伤路径/签名里合法的 %XX
         for _ in range(3):
-            if url.startswith('http') or '%' not in url:
+            if url.startswith(('http://', 'https://')) or '%' not in url:
                 break
             url = unquote(url)
-        if not url.startswith('http'):
+        if not url.startswith(('http://', 'https://')):
             return fail
         status, ctype, content = self._fetch_img(url)
         if status == 200 and content:
